@@ -1,0 +1,95 @@
+mod config;
+
+use std::net::SocketAddr;
+
+use axum::response::Redirect;
+use axum::routing::get;
+use clap::Parser;
+use jf_api::routes::{dlna, plugins};
+use jf_api::{build_router, AppState};
+use tokio::net::TcpListener;
+use tower_http::services::{ServeDir, ServeFile};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+use crate::config::{CliArgs, ServerConfig};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info,sqlx=warn")),
+        )
+        .init();
+
+    // Initialize native FFmpeg (libavformat/libavcodec/libavutil) once at startup.
+    jf_media::ensure_ffmpeg_init();
+
+    let args = CliArgs::parse();
+    let cfg = ServerConfig::load(&args)?;
+
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let db_path = cfg.data_dir.join("jellyfin.db");
+    let db = jf_db::connect(&db_path).await?;
+    let server_id = db
+        .get_config("server_id")
+        .await?
+        .unwrap_or_else(jf_db::new_id);
+
+    let plugins_dir = cfg.data_dir.join("plugins");
+    match plugins::discover_plugins(&db, &plugins_dir).await {
+        Ok(n) if n > 0 => info!(count = n, "discovered local plugins"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "plugin discovery failed"),
+    }
+
+    let hwaccel = cfg.parsed_hwaccel();
+    let state = AppState::with_options(
+        db,
+        cfg.data_dir.clone(),
+        hwaccel,
+        cfg.tmdb_api_key.clone(),
+    );
+
+    if cfg.enable_dlna {
+        dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);
+    }
+
+    let mut app = build_router(state.clone());
+
+    if let Some(web_dir) = &cfg.web_dir {
+        if web_dir.is_dir() {
+            info!(dir = %web_dir.display(), "serving Rust WASM web frontend at /web");
+            let index = web_dir.join("index.html");
+            let service = ServeDir::new(web_dir).fallback(ServeFile::new(index));
+            app = app
+                .route("/", get(|| async { Redirect::temporary("/web/index.html") }))
+                .route("/web", get(|| async { Redirect::temporary("/web/index.html") }))
+                .nest_service("/web", service);
+        } else {
+            warn!(dir = %web_dir.display(), "configured web_dir does not exist");
+        }
+    }
+
+    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    info!(
+        %addr,
+        server_id = %server_id,
+        hwaccel = ?hwaccel,
+        data_dir = %cfg.data_dir.display(),
+        "Jellyfin Rust server listening"
+    );
+
+    let cleanup_state = state.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("shutting down Jellyfin Rust server");
+            cleanup_state.transcode.cleanup_all().await;
+        })
+        .await?;
+
+    Ok(())
+}

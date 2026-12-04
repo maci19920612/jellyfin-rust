@@ -1,0 +1,39 @@
+pub mod dlna;
+pub mod images;
+pub mod items;
+pub mod library;
+pub mod livetv;
+pub mod metadata;
+pub mod playback;
+pub mod plugins;
+pub mod sessions;
+pub mod shows;
+pub mod startup;
+pub mod system;
+pub mod tasks;
+pub mod users;
+
+use axum::Router;
+
+use crate::state::AppState;
+use crate::{syncplay, ws};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .merge(system::routes())
+        .merge(startup::routes())
+        .merge(users::routes())
+        .merge(library::routes())
+        .merge(items::routes())
+        .merge(shows::routes())
+        .merge(images::routes())
+        .merge(playback::routes())
+        .merge(sessions::routes())
+        .merge(metadata::routes())
+        .merge(tasks::routes())
+        .merge(ws::routes())
+        .merge(syncplay::routes())
+        .merge(livetv::routes())
+        .merge(dlna::routes())
+        .merge(plugins::routes())
+}

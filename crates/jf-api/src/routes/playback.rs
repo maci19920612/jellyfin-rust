@@ -1,0 +1,326 @@
+use std::path::Path as FsPath;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get};
+use axum::{Json, Router};
+use http::{header, HeaderMap, StatusCode};
+use jf_db::new_id;
+use jf_media::{
+    build_master_playlist, discover_external_subtitles, extract_embedded_subtitle_vtt,
+    load_external_subtitle_vtt, start_fmp4_stream, HlsParams,
+};
+use serde::Deserialize;
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::dto::{build_media_source, PlaybackInfoResponseDto};
+use crate::error::ApiError;
+use crate::extractors::AuthUser;
+use crate::state::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/Items/{item_id}/PlaybackInfo",
+            get(playback_info).post(playback_info),
+        )
+        .route("/Videos/{item_id}/stream", get(stream_video))
+        .route("/Videos/{item_id}/stream.{container}", get(stream_video_ext))
+        .route("/Videos/{item_id}/transcode.mp4", get(transcode_fmp4))
+        .route("/Videos/{item_id}/master.m3u8", get(hls_master_playlist))
+        .route(
+            "/Videos/{item_id}/hls/{play_session_id}/{filename}",
+            get(hls_file),
+        )
+        .route("/Videos/ActiveEncodings", delete(stop_active_encoding))
+        .route(
+            "/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
+            get(get_subtitle),
+        )
+        .route("/Audio/{item_id}/stream", get(stream_audio))
+        .route("/Audio/{item_id}/stream.{container}", get(stream_audio_ext))
+        .route("/Audio/{item_id}/universal", get(stream_audio))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HlsQuery {
+    #[serde(alias = "PlaySessionId")]
+    play_session_id: Option<String>,
+    #[serde(alias = "VideoBitrate")]
+    video_bitrate: Option<u32>,
+    #[serde(alias = "AudioBitrate")]
+    audio_bitrate: Option<u32>,
+    #[serde(alias = "MaxWidth")]
+    max_width: Option<u32>,
+    #[serde(alias = "MaxHeight")]
+    max_height: Option<u32>,
+    #[serde(alias = "StartTimeTicks")]
+    start_time_ticks: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopEncodingQuery {
+    #[serde(alias = "PlaySessionId")]
+    play_session_id: Option<String>,
+}
+
+async fn playback_info(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<PlaybackInfoResponseDto>, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+
+    let media_sources = if item.path.is_some() {
+        vec![build_media_source(&item)]
+    } else {
+        vec![]
+    };
+
+    Ok(Json(PlaybackInfoResponseDto {
+        media_sources,
+        play_session_id: new_id(),
+    }))
+}
+
+async fn transcode_fmp4(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(q): Query<HlsQuery>,
+) -> Result<Response, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let input_path = item
+        .path
+        .as_deref()
+        .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
+
+    let is_h264 = item
+        .media_streams()
+        .iter()
+        .any(|s| s.stream_type == "Video" && s.codec.as_deref() == Some("h264"));
+    let start_secs = q.start_time_ticks.map(|t| t as f64 / 10_000_000.0);
+
+    let rx = start_fmp4_stream(
+        FsPath::new(input_path),
+        is_h264,
+        state.transcode.default_hwaccel(),
+        start_secs,
+        q.max_height,
+    );
+
+    let stream = ReceiverStream::new(rx);
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap())
+}
+
+async fn hls_master_playlist(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(q): Query<HlsQuery>,
+) -> Result<Response, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let _ = item
+        .path
+        .as_deref()
+        .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
+
+    let play_session_id = q.play_session_id.unwrap_or_else(new_id);
+    let playlist = build_master_playlist(
+        &item.id,
+        &play_session_id,
+        q.video_bitrate.unwrap_or(4_000_000),
+        q.max_width.unwrap_or(1920),
+        q.max_height.unwrap_or(1080),
+    );
+    Ok((
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "application/vnd.apple.mpegurl; charset=utf-8",
+        )],
+        playlist,
+    )
+        .into_response())
+}
+
+async fn hls_file(
+    State(state): State<AppState>,
+    Path((item_id, play_session_id, filename)): Path<(String, String, String)>,
+    Query(q): Query<HlsQuery>,
+) -> Result<Response, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let input_path = item
+        .path
+        .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
+
+    if filename == "main.m3u8" {
+        let params = HlsParams {
+            video_bitrate: q.video_bitrate.unwrap_or(4_000_000),
+            audio_bitrate: q.audio_bitrate.unwrap_or(192_000),
+            max_width: q.max_width,
+            max_height: q.max_height.or(Some(1080)),
+            hwaccel: state.transcode.default_hwaccel(),
+            segment_seconds: 4,
+            start_time_secs: q.start_time_ticks.map(|t| t as f64 / 10_000_000.0),
+        };
+        state
+            .transcode
+            .ensure_hls_session(&play_session_id, FsPath::new(&input_path), &params)
+            .await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
+    }
+
+    let file_path = state
+        .transcode
+        .session_file_path(&play_session_id, &filename)
+        .ok_or_else(|| ApiError::BadRequest("Invalid HLS filename".to_string()))?;
+
+    let bytes = tokio::fs::read(&file_path)
+        .await
+        .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
+
+    let content_type = if filename.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl; charset=utf-8"
+    } else if filename.ends_with(".ts") {
+        "video/mp2t"
+    } else {
+        "application/octet-stream"
+    };
+
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, content_type)], bytes).into_response())
+}
+
+async fn stop_active_encoding(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<StopEncodingQuery>,
+) -> Result<StatusCode, ApiError> {
+    if let Some(psid) = q.play_session_id {
+        state.transcode.stop_session(&psid).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_subtitle(
+    State(state): State<AppState>,
+    Path((item_id, _media_source_id, index, _format)): Path<(String, String, i32, String)>,
+) -> Result<Response, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let path_str = item
+        .path
+        .as_deref()
+        .ok_or_else(|| ApiError::NotFound("Item has no media file".to_string()))?;
+    let media_path = FsPath::new(path_str);
+
+    let embedded_streams = item.media_streams();
+    let base_ext_idx = embedded_streams
+        .iter()
+        .map(|s| s.index)
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+
+    let vtt = if index >= base_ext_idx {
+        let externals = discover_external_subtitles(media_path);
+        let sub = externals
+            .get((index - base_ext_idx) as usize)
+            .ok_or_else(|| ApiError::NotFound("Subtitle track not found".to_string()))?;
+        load_external_subtitle_vtt(&sub.path)
+            .await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
+    } else {
+        extract_embedded_subtitle_vtt(media_path, index)
+            .await
+            .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
+    };
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+        vtt,
+    )
+        .into_response())
+}
+
+async fn stream_item(
+    state: &AppState,
+    item_id: &str,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let path_str = item
+        .path
+        .ok_or_else(|| ApiError::NotFound("Item has no playable media file".to_string()))?;
+    jf_media::stream_file(FsPath::new(&path_str), headers)
+        .await
+        .map_err(|_| ApiError::NotFound("Media file not found on disk".to_string()))
+}
+
+async fn stream_video(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    stream_item(&state, &item_id, &headers).await
+}
+
+async fn stream_video_ext(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path((item_id, _container)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    stream_item(&state, &item_id, &headers).await
+}
+
+async fn stream_audio(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    stream_item(&state, &item_id, &headers).await
+}
+
+async fn stream_audio_ext(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path((item_id, _container)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    stream_item(&state, &item_id, &headers).await
+}

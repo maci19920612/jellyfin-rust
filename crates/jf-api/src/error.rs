@@ -1,0 +1,51 @@
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use http::StatusCode;
+use serde_json::json;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ApiError {
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("forbidden")]
+    Forbidden,
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("auth error: {0}")]
+    Auth(#[from] jf_auth::AuthError),
+    #[error("database error: {0}")]
+    Db(#[from] sqlx::Error),
+    #[error("internal error: {0}")]
+    Internal(#[from] anyhow::Error),
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match &self {
+            ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
+            ApiError::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
+            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
+            ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            ApiError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
+            ApiError::Auth(jf_auth::AuthError::InvalidCredentials) => {
+                (StatusCode::UNAUTHORIZED, "Invalid username or password".to_string())
+            }
+            ApiError::Auth(jf_auth::AuthError::Unauthorized) => {
+                (StatusCode::UNAUTHORIZED, "Unauthorized".to_string())
+            }
+            ApiError::Auth(jf_auth::AuthError::UserDisabled) => {
+                (StatusCode::FORBIDDEN, "User is disabled".to_string())
+            }
+            ApiError::Auth(_) | ApiError::Db(_) | ApiError::Internal(_) => {
+                tracing::error!(error = %self, "internal API error");
+                (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
+            }
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    }
+}

@@ -1,0 +1,115 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use chrono::Utc;
+use jf_db::Db;
+use jf_media::{HwAccel, TranscodeManager};
+use serde_json::json;
+use tracing::{error, info};
+
+use crate::syncplay::SyncPlayManager;
+use crate::tasks::TaskManager;
+use crate::ws::WsHub;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub data_dir: PathBuf,
+    pub server_version: String,
+    pub transcode: TranscodeManager,
+    pub ws_hub: WsHub,
+    pub tasks: TaskManager,
+    pub syncplay: SyncPlayManager,
+    pub tmdb_api_key: Option<String>,
+    scan_in_progress: Arc<AtomicBool>,
+}
+
+impl AppState {
+    pub fn new(db: Db, data_dir: PathBuf) -> Self {
+        Self::with_options(db, data_dir, HwAccel::None, None)
+    }
+
+    pub fn with_options(
+        db: Db,
+        data_dir: PathBuf,
+        hwaccel: HwAccel,
+        tmdb_api_key: Option<String>,
+    ) -> Self {
+        let transcode_dir = data_dir.join("transcodes");
+        Self {
+            db,
+            data_dir,
+            server_version: "10.10.0".to_string(),
+            transcode: TranscodeManager::new(transcode_dir, hwaccel),
+            ws_hub: WsHub::new(),
+            tasks: TaskManager::new(),
+            syncplay: SyncPlayManager::new(),
+            tmdb_api_key,
+            scan_in_progress: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn trigger_library_scan(&self) -> bool {
+        if self
+            .scan_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let db = self.db.clone();
+        let ws = self.ws_hub.clone();
+        let flag = self.scan_in_progress.clone();
+        tokio::spawn(async move {
+            info!("starting background library scan");
+            match jf_library::scan_all_libraries(&db).await {
+                Ok(summary) => {
+                    info!(
+                        libraries = summary.libraries_scanned,
+                        upserted = summary.items_upserted,
+                        removed = summary.items_removed,
+                        "background library scan complete"
+                    );
+                    ws.broadcast(
+                        "LibraryChanged",
+                        Some(json!({
+                            "ItemsUpdated": summary.items_upserted,
+                            "ItemsRemoved": summary.items_removed
+                        })),
+                    );
+                }
+                Err(err) => error!(error = %err, "background library scan failed"),
+            }
+            flag.store(false, Ordering::SeqCst);
+        });
+        true
+    }
+
+    pub fn run_scheduled_task(&self, task_id: &str) {
+        let id = task_id.to_string();
+        let state = self.clone();
+        tokio::spawn(async move {
+            if !state.tasks.mark_running(&id).await {
+                return;
+            }
+            let started = Utc::now().to_rfc3339();
+            let err = match id.as_str() {
+                "RefreshLibrary" => jf_library::scan_all_libraries(&state.db)
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+                "CleanTranscodeDirectory" => {
+                    state.transcode.cleanup_all().await;
+                    None
+                }
+                _ => Some(format!("Unknown task {id}")),
+            };
+            state.tasks.mark_finished(&id, started, err).await;
+            let list = state.tasks.list().await;
+            state
+                .ws_hub
+                .broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
+        });
+    }
+}

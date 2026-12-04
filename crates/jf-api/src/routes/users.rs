@@ -1,0 +1,328 @@
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http::{HeaderMap, StatusCode};
+use jf_db::ApiKeyRow;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::dto::{AuthenticationResultDto, QueryResult, SessionInfoDto, UserDto};
+use crate::error::ApiError;
+use crate::extractors::{extract_client_info, AuthUser};
+use crate::state::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/Users/Public", get(public_users))
+        .route("/Users/AuthenticateByName", post(authenticate_by_name))
+        .route("/Sessions/Logout", post(logout))
+        .route("/Users", get(list_users))
+        .route("/Users/Me", get(get_me))
+        .route("/Users/New", post(create_user))
+        .route("/Users/{user_id}", get(get_user).delete(delete_user))
+        .route("/Users/{user_id}/Policy", post(update_user_policy))
+        .route("/Auth/Keys", get(list_api_keys).post(create_api_key))
+        .route("/Auth/Keys/{key}", axum::routing::delete(revoke_api_key))
+        .route("/Devices", get(list_devices).delete(delete_device))
+        .route("/QuickConnect/Enabled", get(quick_connect_enabled))
+        .route(
+            "/DisplayPreferences/{display_preferences_id}",
+            get(get_display_prefs).post(update_display_prefs),
+        )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AuthenticateByNameBody {
+    #[serde(alias = "username")]
+    username: String,
+    #[serde(default, alias = "pw", alias = "password")]
+    pw: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateUserBody {
+    #[serde(alias = "name")]
+    name: String,
+    #[serde(default, alias = "password")]
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdatePolicyBody {
+    #[serde(default, alias = "isAdministrator")]
+    is_administrator: bool,
+    #[serde(default, alias = "isDisabled")]
+    is_disabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateKeyQuery {
+    app: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteDeviceQuery {
+    id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DisplayPrefsQuery {
+    client: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct DeviceInfoDto {
+    id: String,
+    name: String,
+    app_name: String,
+    app_version: String,
+    last_user_id: String,
+    date_last_activity: String,
+}
+
+async fn public_users(State(state): State<AppState>) -> Result<Json<Vec<UserDto>>, ApiError> {
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    let users = state.db.list_users().await?;
+    Ok(Json(
+        users
+            .iter()
+            .filter(|u| !u.is_disabled)
+            .map(|u| UserDto::from_row(u, &server_id))
+            .collect(),
+    ))
+}
+
+async fn authenticate_by_name(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AuthenticateByNameBody>,
+) -> Result<Json<AuthenticationResultDto>, ApiError> {
+    let client_info = extract_client_info(&headers, None);
+    let (user, session) =
+        jf_auth::authenticate_by_name(&state.db, &body.username, &body.pw, &client_info).await?;
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+
+    Ok(Json(AuthenticationResultDto {
+        user: UserDto::from_row(&user, &server_id),
+        session_info: SessionInfoDto::from_rows(&session, &user, &server_id),
+        access_token: session.token,
+        server_id,
+    }))
+}
+
+async fn logout(auth: AuthUser, State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+    state.db.delete_session_by_token(&auth.session.token).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_users(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<UserDto>>, ApiError> {
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    let users = state.db.list_users().await?;
+    Ok(Json(
+        users.iter().map(|u| UserDto::from_row(u, &server_id)).collect(),
+    ))
+}
+
+async fn get_me(auth: AuthUser, State(state): State<AppState>) -> Result<Json<UserDto>, ApiError> {
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    Ok(Json(UserDto::from_row(&auth.user, &server_id)))
+}
+
+async fn get_user(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+) -> Result<Json<UserDto>, ApiError> {
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    let user = state
+        .db
+        .get_user_by_id(&user_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
+    Ok(Json(UserDto::from_row(&user, &server_id)))
+}
+
+async fn create_user(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<CreateUserBody>,
+) -> Result<Json<UserDto>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("Username is required".to_string()));
+    }
+    if state.db.get_user_by_name(name).await?.is_some() {
+        return Err(ApiError::Conflict(format!("User '{name}' already exists")));
+    }
+    let user = jf_auth::create_user(&state.db, name, &body.password, false).await?;
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    Ok(Json(UserDto::from_row(&user, &server_id)))
+}
+
+async fn update_user_policy(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    Json(body): Json<UpdatePolicyBody>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state
+        .db
+        .update_user_policy(&user_id, body.is_administrator, body.is_disabled)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_user(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    if !state.db.delete_user(&user_id).await? {
+        return Err(ApiError::NotFound(format!("User {user_id} not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_api_keys(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<ApiKeyRow>>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let items = state.db.list_api_keys().await?;
+    let total = items.len() as i64;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn create_api_key(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<CreateKeyQuery>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let token = jf_auth::generate_token();
+    state.db.create_api_key(&q.app, &token).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_api_key(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state.db.delete_api_key(&key).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_devices(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<DeviceInfoDto>>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let sessions = state.db.list_sessions().await?;
+    let items: Vec<DeviceInfoDto> = sessions
+        .into_iter()
+        .map(|s| DeviceInfoDto {
+            id: s.device_id,
+            name: s.device_name,
+            app_name: s.client,
+            app_version: s.app_version,
+            last_user_id: s.user_id,
+            date_last_activity: s.last_activity_date,
+        })
+        .collect();
+    let total = items.len() as i64;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn delete_device(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DeleteDeviceQuery>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state.db.delete_device_sessions(&q.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn quick_connect_enabled(State(state): State<AppState>) -> Result<Json<bool>, ApiError> {
+    let enabled = state
+        .db
+        .get_config("quick_connect_enabled")
+        .await?
+        .as_deref()
+        == Some("true");
+    Ok(Json(enabled))
+}
+
+async fn get_display_prefs(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<DisplayPrefsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let client = q.client.as_deref().unwrap_or("emby");
+    if let Some(raw) = state
+        .db
+        .get_display_preferences(&id, &auth.user.id, client)
+        .await?
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        return Ok(Json(val));
+    }
+    Ok(Json(json!({
+        "Id": id,
+        "Client": client,
+        "CustomPrefs": {}
+    })))
+}
+
+async fn update_display_prefs(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<DisplayPrefsQuery>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    let client = q.client.as_deref().unwrap_or("emby");
+    let raw = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+    state
+        .db
+        .set_display_preferences(&id, &auth.user.id, client, &raw)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

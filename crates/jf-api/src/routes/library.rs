@@ -1,0 +1,270 @@
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http::StatusCode;
+use serde::Deserialize;
+
+use crate::dto::{BaseItemDto, QueryResult, VirtualFolderInfoDto};
+use crate::error::ApiError;
+use crate::extractors::{AuthUser, MaybeAuthUser};
+use crate::state::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/Library/VirtualFolders",
+            get(list_virtual_folders)
+                .post(add_virtual_folder)
+                .delete(remove_virtual_folder),
+        )
+        .route(
+            "/Library/VirtualFolders/Paths",
+            post(add_media_path).delete(remove_media_path),
+        )
+        .route("/Library/VirtualFolders/Name", post(rename_virtual_folder))
+        .route("/Library/MediaFolders", get(user_views))
+        .route("/Library/Refresh", post(refresh_library))
+        .route("/UserViews", get(user_views))
+        .route("/Users/{user_id}/Views", get(user_views_for_user))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddVirtualFolderQuery {
+    #[serde(alias = "Name")]
+    name: String,
+    #[serde(alias = "CollectionType")]
+    collection_type: Option<String>,
+    #[serde(default, alias = "RefreshLibrary")]
+    refresh_library: bool,
+    #[serde(default, alias = "Paths")]
+    paths: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AddVirtualFolderBody {
+    #[serde(default, alias = "libraryOptions")]
+    library_options: Option<LibraryOptionsBody>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct LibraryOptionsBody {
+    #[serde(default, alias = "pathInfos")]
+    path_infos: Vec<PathInfoBody>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PathInfoBody {
+    #[serde(alias = "path")]
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveVirtualFolderQuery {
+    #[serde(alias = "Name")]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct AddPathBody {
+    #[serde(alias = "name")]
+    name: String,
+    #[serde(alias = "path")]
+    path: Option<String>,
+    #[serde(alias = "pathInfo")]
+    path_info: Option<PathInfoBody>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemovePathQuery {
+    #[serde(alias = "Name")]
+    name: String,
+    #[serde(alias = "Path")]
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenameQuery {
+    #[serde(alias = "Name")]
+    name: String,
+    #[serde(alias = "NewName")]
+    new_name: String,
+}
+
+async fn require_admin_or_wizard(
+    state: &AppState,
+    maybe_auth: &MaybeAuthUser,
+) -> Result<(), ApiError> {
+    if !state.db.is_startup_wizard_completed().await? {
+        return Ok(());
+    }
+    match &maybe_auth.0 {
+        Some(auth) if auth.user.is_admin => Ok(()),
+        Some(_) => Err(ApiError::Forbidden),
+        None => Err(ApiError::Unauthorized),
+    }
+}
+
+async fn list_virtual_folders(
+    maybe_auth: MaybeAuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<VirtualFolderInfoDto>>, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth).await?;
+    let libs = state.db.list_libraries().await?;
+    Ok(Json(
+        libs.iter().map(VirtualFolderInfoDto::from_row).collect(),
+    ))
+}
+
+async fn add_virtual_folder(
+    maybe_auth: MaybeAuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<AddVirtualFolderQuery>,
+    body: Option<Json<AddVirtualFolderBody>>,
+) -> Result<StatusCode, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth).await?;
+    let mut paths = Vec::new();
+    if let Some(p) = q.paths {
+        for part in p.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                paths.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(Json(b)) = body
+        && let Some(opts) = b.library_options
+    {
+        for info in opts.path_infos {
+            if !info.path.trim().is_empty() && !paths.contains(&info.path) {
+                paths.push(info.path);
+            }
+        }
+    }
+
+    let collection_type = q
+        .collection_type
+        .unwrap_or_else(|| "mixed".to_string())
+        .to_ascii_lowercase();
+    state
+        .db
+        .create_library(q.name.trim(), &collection_type, &paths)
+        .await?;
+
+    if q.refresh_library {
+        state.trigger_library_scan();
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_virtual_folder(
+    maybe_auth: MaybeAuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<RemoveVirtualFolderQuery>,
+) -> Result<StatusCode, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth).await?;
+    state.db.delete_library_by_name(&q.name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn add_media_path(
+    maybe_auth: MaybeAuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<AddPathBody>,
+) -> Result<StatusCode, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth).await?;
+    let lib = state
+        .db
+        .get_library_by_name(&body.name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Library '{}' not found", body.name)))?;
+    let new_path = body
+        .path
+        .or_else(|| body.path_info.map(|p| p.path))
+        .ok_or_else(|| ApiError::BadRequest("Path is required".to_string()))?;
+    let mut paths = lib.paths();
+    if !paths.contains(&new_path) {
+        paths.push(new_path);
+        state.db.update_library_paths(&lib.id, &paths).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_media_path(
+    maybe_auth: MaybeAuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<RemovePathQuery>,
+) -> Result<StatusCode, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth).await?;
+    let lib = state
+        .db
+        .get_library_by_name(&q.name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Library '{}' not found", q.name)))?;
+    let paths: Vec<String> = lib.paths().into_iter().filter(|p| p != &q.path).collect();
+    state.db.update_library_paths(&lib.id, &paths).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rename_virtual_folder(
+    maybe_auth: MaybeAuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<RenameQuery>,
+) -> Result<StatusCode, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth).await?;
+    let lib = state
+        .db
+        .get_library_by_name(&q.name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Library '{}' not found", q.name)))?;
+    state.db.rename_library(&lib.id, &q.new_name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn refresh_library(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state.trigger_library_scan();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn user_views(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    build_views(&state).await
+}
+
+async fn user_views_for_user(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(_user_id): Path<String>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    build_views(&state).await
+}
+
+async fn build_views(state: &AppState) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    let libs = state.db.list_libraries().await?;
+    let items: Vec<BaseItemDto> = libs
+        .iter()
+        .map(|l| BaseItemDto::from_library_view(l, &server_id))
+        .collect();
+    let total = items.len() as i64;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}

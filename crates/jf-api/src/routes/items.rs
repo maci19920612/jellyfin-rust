@@ -1,0 +1,628 @@
+use std::path::Path as FsPath;
+
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use http::StatusCode;
+use jf_db::{ItemQuery, ItemRow, MediaSegmentDto};
+use jf_metadata::parse_lrc_str;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::dto::{BaseItemDto, QueryResult};
+use crate::error::ApiError;
+use crate::extractors::AuthUser;
+use crate::state::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/Items", get(query_items))
+        .route("/Users/{user_id}/Items", get(query_items_for_user))
+        .route("/Items/Latest", get(latest_items))
+        .route("/Users/{user_id}/Items/Latest", get(latest_items_for_user))
+        .route("/UserItems/Resume", get(resume_items))
+        .route("/Users/{user_id}/Items/Resume", get(resume_items_for_user))
+        .route("/Items/Counts", get(item_counts))
+        .route("/Items/Filters", get(item_filters))
+        .route("/Items/Filters2", get(item_filters))
+        .route("/Search/Hints", get(search_hints))
+        .route("/Genres", get(list_genres))
+        .route("/MusicGenres", get(list_genres))
+        .route("/Studios", get(list_studios))
+        .route("/Years", get(list_years))
+        .route("/Persons", get(list_persons))
+        .route("/Artists", get(list_artists))
+        .route("/Artists/AlbumArtists", get(list_artists))
+        .route("/MediaSegments/{item_id}", get(media_segments))
+        .route("/Audio/{item_id}/Lyrics", get(item_lyrics))
+        .route("/Playlists", post(create_playlist))
+        .route("/Playlists/{playlist_id}/Items", get(get_playlist_items).post(add_playlist_items))
+        .route("/Collections", post(create_collection))
+        .route("/Collections/{collection_id}/Items", post(add_collection_items))
+        .route("/Items/{item_id}", get(get_item).delete(delete_item))
+        .route("/Users/{user_id}/Items/{item_id}", get(get_item_for_user))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemsQueryParams {
+    #[serde(alias = "ParentId")]
+    pub parent_id: Option<String>,
+    #[serde(default, alias = "Recursive")]
+    pub recursive: bool,
+    #[serde(alias = "IncludeItemTypes")]
+    pub include_item_types: Option<String>,
+    #[serde(alias = "ExcludeItemTypes")]
+    pub exclude_item_types: Option<String>,
+    #[serde(alias = "SearchTerm")]
+    pub search_term: Option<String>,
+    #[serde(alias = "SortBy")]
+    pub sort_by: Option<String>,
+    #[serde(alias = "SortOrder")]
+    pub sort_order: Option<String>,
+    #[serde(alias = "StartIndex")]
+    pub start_index: Option<i64>,
+    #[serde(alias = "Limit")]
+    pub limit: Option<i64>,
+    #[serde(alias = "IsFavorite")]
+    pub is_favorite: Option<bool>,
+    #[serde(alias = "IsPlayed")]
+    pub is_played: Option<bool>,
+    #[serde(alias = "Filters")]
+    pub filters: Option<String>,
+    #[serde(alias = "Genres")]
+    pub genres: Option<String>,
+    #[serde(alias = "Years")]
+    pub years: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LatestQueryParams {
+    #[serde(alias = "ParentId")]
+    parent_id: Option<String>,
+    #[serde(alias = "IncludeItemTypes")]
+    include_item_types: Option<String>,
+    #[serde(alias = "Limit")]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchHintsQuery {
+    #[serde(alias = "SearchTerm")]
+    search_term: Option<String>,
+    #[serde(alias = "Limit")]
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ItemCountsDto {
+    movie_count: i64,
+    series_count: i64,
+    episode_count: i64,
+    artist_count: i64,
+    album_count: i64,
+    song_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreatePlaylistBody {
+    #[serde(alias = "name")]
+    name: String,
+    #[serde(default, alias = "ids")]
+    ids: Vec<String>,
+    #[serde(default = "default_video", alias = "mediaType")]
+    media_type: String,
+}
+
+fn default_video() -> String {
+    "Video".to_string()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IdsQuery {
+    ids: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCollectionQuery {
+    name: String,
+    ids: Option<String>,
+}
+
+fn split_csv(val: Option<String>) -> Vec<String> {
+    val.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub async fn hydrate_items(
+    state: &AppState,
+    user_id: &str,
+    rows: &[ItemRow],
+) -> Result<Vec<BaseItemDto>, ApiError> {
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let images_map = state.db.get_images_for_items(&ids).await?;
+    let user_data_map = state.db.get_user_data_for_items(user_id, &ids).await?;
+
+    let dtos = rows
+        .iter()
+        .map(|row| {
+            let imgs = images_map.get(&row.id).map(|v| v.as_slice());
+            let ud = user_data_map
+                .get(&row.id)
+                .cloned()
+                .unwrap_or_else(|| jf_db::UserItemDataRow::empty(user_id.to_string(), row.id.clone()));
+            BaseItemDto::from_item(row, &server_id, imgs, Some(&ud))
+        })
+        .collect();
+    Ok(dtos)
+}
+
+async fn run_item_query(
+    state: &AppState,
+    user_id: &str,
+    params: ItemsQueryParams,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let mut is_favorite = params.is_favorite;
+    let mut is_played = params.is_played;
+    for f in split_csv(params.filters) {
+        match f.to_ascii_lowercase().as_str() {
+            "isfavorite" => is_favorite = Some(true),
+            "isplayed" => is_played = Some(true),
+            "isunplayed" => is_played = Some(false),
+            _ => {}
+        }
+    }
+    let years: Vec<i32> = split_csv(params.years)
+        .into_iter()
+        .filter_map(|y| y.parse::<i32>().ok())
+        .collect();
+
+    let query = ItemQuery {
+        parent_id: params.parent_id,
+        recursive: params.recursive,
+        include_item_types: split_csv(params.include_item_types),
+        exclude_item_types: split_csv(params.exclude_item_types),
+        search_term: params.search_term,
+        is_favorite,
+        is_played,
+        user_id: Some(user_id.to_string()),
+        genres: split_csv(params.genres),
+        years,
+        sort_by: params.sort_by,
+        sort_order: params.sort_order,
+        start_index: params.start_index,
+        limit: params.limit,
+        ..Default::default()
+    };
+
+    let (rows, total) = state.db.query_items(&query).await?;
+    let items = hydrate_items(state, user_id, &rows).await?;
+
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: params.start_index.unwrap_or(0),
+    }))
+}
+
+async fn query_items(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(params): Query<ItemsQueryParams>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    run_item_query(&state, &auth.user.id, params).await
+}
+
+async fn query_items_for_user(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(_user_id): Path<String>,
+    Query(params): Query<ItemsQueryParams>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    run_item_query(&state, &auth.user.id, params).await
+}
+
+async fn resume_items(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(params): Query<ItemsQueryParams>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let limit = params.limit.unwrap_or(12);
+    let rows = state.db.list_resume_items(&auth.user.id, limit).await?;
+    let total = rows.len() as i64;
+    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn resume_items_for_user(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(_user_id): Path<String>,
+    Query(params): Query<ItemsQueryParams>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let limit = params.limit.unwrap_or(12);
+    let rows = state.db.list_resume_items(&auth.user.id, limit).await?;
+    let total = rows.len() as i64;
+    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn fetch_single_item(
+    state: &AppState,
+    user_id: &str,
+    item_id: &str,
+) -> Result<Json<BaseItemDto>, ApiError> {
+    let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    if let Some(lib) = state.db.get_library_by_id(item_id).await? {
+        return Ok(Json(BaseItemDto::from_library_view(&lib, &server_id)));
+    }
+    let item = state
+        .db
+        .get_item_by_id(item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let imgs = state.db.get_item_images(&item.id).await?;
+    let ud = state.db.get_user_item_data(user_id, &item.id).await?;
+    Ok(Json(BaseItemDto::from_item(
+        &item,
+        &server_id,
+        Some(&imgs),
+        Some(&ud),
+    )))
+}
+
+async fn get_item(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<BaseItemDto>, ApiError> {
+    fetch_single_item(&state, &auth.user.id, &item_id).await
+}
+
+async fn get_item_for_user(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path((_user_id, item_id)): Path<(String, String)>,
+) -> Result<Json<BaseItemDto>, ApiError> {
+    fetch_single_item(&state, &auth.user.id, &item_id).await
+}
+
+async fn delete_item(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    if !state.db.delete_item(&item_id).await? {
+        return Err(ApiError::NotFound(format!("Item {item_id} not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn latest_items(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(params): Query<LatestQueryParams>,
+) -> Result<Json<Vec<BaseItemDto>>, ApiError> {
+    let include = split_csv(params.include_item_types);
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let rows = state
+        .db
+        .get_latest_items(params.parent_id.as_deref(), &include, limit)
+        .await?;
+    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    Ok(Json(items))
+}
+
+async fn latest_items_for_user(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(_user_id): Path<String>,
+    Query(params): Query<LatestQueryParams>,
+) -> Result<Json<Vec<BaseItemDto>>, ApiError> {
+    latest_items(auth, State(state), Query(params)).await
+}
+
+async fn item_counts(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<ItemCountsDto>, ApiError> {
+    let count_type = |t: &'static str| {
+        let db = state.db.clone();
+        async move {
+            let (_, total) = db
+                .query_items(&ItemQuery {
+                    include_item_types: vec![t.to_string()],
+                    limit: Some(0),
+                    ..Default::default()
+                })
+                .await?;
+            Ok::<i64, sqlx::Error>(total)
+        }
+    };
+    Ok(Json(ItemCountsDto {
+        movie_count: count_type("Movie").await?,
+        series_count: count_type("Series").await?,
+        episode_count: count_type("Episode").await?,
+        artist_count: count_type("MusicArtist").await?,
+        album_count: count_type("MusicAlbum").await?,
+        song_count: count_type("Audio").await?,
+    }))
+}
+
+async fn item_filters(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let genres = state.db.list_distinct_json_field("genres_json").await?;
+    let years = state.db.list_distinct_years().await?;
+    Ok(Json(json!({
+        "Genres": genres,
+        "Years": years,
+        "OfficialRatings": [],
+        "Tags": []
+    })))
+}
+
+async fn search_hints(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<SearchHintsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (rows, total) = state
+        .db
+        .query_items(&ItemQuery {
+            search_term: q.search_term,
+            limit: Some(q.limit.unwrap_or(20).clamp(1, 100)),
+            ..Default::default()
+        })
+        .await?;
+    let hints: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "ItemId": r.id,
+                "Id": r.id,
+                "Name": r.name,
+                "Type": r.item_type,
+                "ProductionYear": r.production_year,
+                "RunTimeTicks": r.runtime_ticks
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "SearchHints": hints, "TotalRecordCount": total })))
+}
+
+async fn list_genres(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<Value>>, ApiError> {
+    let vals = state.db.list_distinct_json_field("genres_json").await?;
+    let total = vals.len() as i64;
+    let items = vals
+        .into_iter()
+        .map(|g| json!({ "Name": g, "Type": "Genre" }))
+        .collect();
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn list_studios(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<Value>>, ApiError> {
+    let vals = state.db.list_distinct_json_field("studios_json").await?;
+    let total = vals.len() as i64;
+    let items = vals
+        .into_iter()
+        .map(|s| json!({ "Name": s, "Type": "Studio" }))
+        .collect();
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn list_years(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<Value>>, ApiError> {
+    let vals = state.db.list_distinct_years().await?;
+    let total = vals.len() as i64;
+    let items = vals
+        .into_iter()
+        .map(|y| json!({ "Name": y.to_string(), "Type": "Year" }))
+        .collect();
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn list_persons(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<Value>>, ApiError> {
+    let vals = state.db.list_distinct_json_field("people_json").await?;
+    let total = vals.len() as i64;
+    let items = vals
+        .into_iter()
+        .map(|p| json!({ "Name": p, "Type": "Person" }))
+        .collect();
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn list_artists(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let (rows, total) = state
+        .db
+        .query_items(&ItemQuery {
+            include_item_types: vec!["MusicArtist".to_string()],
+            ..Default::default()
+        })
+        .await?;
+    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn media_segments(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<QueryResult<MediaSegmentDto>>, ApiError> {
+    let items = state.db.list_media_segments(&item_id).await?;
+    let total = items.len() as i64;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn item_lyrics(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<jf_metadata::LyricDto>, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let path_str = item
+        .path
+        .as_deref()
+        .ok_or_else(|| ApiError::NotFound("Item has no path".into()))?;
+    let lrc_path = FsPath::new(path_str).with_extension("lrc");
+    let content = tokio::fs::read_to_string(&lrc_path)
+        .await
+        .map_err(|_| ApiError::NotFound("No lyrics file found".into()))?;
+    Ok(Json(parse_lrc_str(&content)))
+}
+
+async fn create_playlist(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<CreatePlaylistBody>,
+) -> Result<Json<Value>, ApiError> {
+    let pl = state
+        .db
+        .create_playlist(&body.name, &auth.user.id, &body.media_type, &body.ids)
+        .await?;
+    Ok(Json(json!({ "Id": pl.id })))
+}
+
+async fn get_playlist_items(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(playlist_id): Path<String>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let pl = state
+        .db
+        .get_playlist(&playlist_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Playlist not found".into()))?;
+    let mut rows = Vec::new();
+    for id in pl.item_ids() {
+        if let Some(item) = state.db.get_item_by_id(&id).await? {
+            rows.push(item);
+        }
+    }
+    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let total = items.len() as i64;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
+}
+
+async fn add_playlist_items(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(playlist_id): Path<String>,
+    Query(q): Query<IdsQuery>,
+) -> Result<StatusCode, ApiError> {
+    let pl = state
+        .db
+        .get_playlist(&playlist_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Playlist not found".into()))?;
+    let mut ids = pl.item_ids();
+    for id in split_csv(q.ids) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    state.db.update_playlist_items(&pl.id, &ids).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn create_collection(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<CreateCollectionQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let col = state
+        .db
+        .create_collection(&q.name, &split_csv(q.ids))
+        .await?;
+    Ok(Json(json!({ "Id": col.id })))
+}
+
+async fn add_collection_items(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(collection_id): Path<String>,
+    Query(q): Query<IdsQuery>,
+) -> Result<StatusCode, ApiError> {
+    let col = state
+        .db
+        .get_collection(&collection_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Collection not found".into()))?;
+    let mut ids = col.item_ids();
+    for id in split_csv(q.ids) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    state.db.update_collection_items(&col.id, &ids).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

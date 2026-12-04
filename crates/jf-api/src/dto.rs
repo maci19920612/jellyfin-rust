@@ -1,0 +1,514 @@
+use std::collections::HashMap;
+
+use jf_db::{
+    ChapterInfo, ItemImageRow, ItemRow, LibraryRow, MediaStreamInfo, SessionRow, UserItemDataRow,
+    UserRow,
+};
+use jf_model::stable_tag_hash;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PublicSystemInfo {
+    pub local_address: String,
+    pub server_name: String,
+    pub version: String,
+    pub product_name: String,
+    pub operating_system: String,
+    pub id: String,
+    pub startup_wizard_completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SystemInfo {
+    pub local_address: String,
+    pub server_name: String,
+    pub version: String,
+    pub product_name: String,
+    pub operating_system: String,
+    pub id: String,
+    pub startup_wizard_completed: bool,
+    pub supports_library_monitor: bool,
+    pub can_self_restart: bool,
+    pub can_launch_web_browser: bool,
+    pub has_pending_restart: bool,
+    pub is_shutting_down: bool,
+    pub has_update_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BrandingOptions {
+    pub login_disclaimer: String,
+    pub custom_css: String,
+    pub splashscreen_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserPolicyDto {
+    pub is_administrator: bool,
+    pub is_hidden: bool,
+    pub is_disabled: bool,
+    pub enable_all_folders: bool,
+    pub enable_media_playback: bool,
+    pub enable_audio_playback_transcoding: bool,
+    pub enable_video_playback_transcoding: bool,
+    pub enable_playback_remuxing: bool,
+    pub enable_remote_access: bool,
+    pub authentication_provider_id: String,
+    pub password_reset_provider_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserConfigurationDto {
+    pub play_default_audio_track: bool,
+    pub display_missing_episodes: bool,
+    pub subtitle_mode: String,
+    pub enable_local_password: bool,
+    pub ordered_views: Vec<String>,
+    pub latest_items_excludes: Vec<String>,
+    pub my_media_excludes: Vec<String>,
+    pub hide_played_in_latest: bool,
+    pub remember_audio_selections: bool,
+    pub remember_subtitle_selections: bool,
+    pub enable_next_episode_auto_play: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserDto {
+    pub name: String,
+    pub server_id: String,
+    pub id: String,
+    pub has_password: bool,
+    pub has_configured_password: bool,
+    pub has_configured_easy_password: bool,
+    pub enable_auto_login: bool,
+    pub last_login_date: Option<String>,
+    pub last_activity_date: Option<String>,
+    pub configuration: UserConfigurationDto,
+    pub policy: UserPolicyDto,
+}
+
+impl UserDto {
+    pub fn from_row(row: &UserRow, server_id: &str) -> Self {
+        let has_pw = !row.password_hash.is_empty();
+        Self {
+            name: row.name.clone(),
+            server_id: server_id.to_string(),
+            id: row.id.clone(),
+            has_password: has_pw,
+            has_configured_password: has_pw,
+            has_configured_easy_password: false,
+            enable_auto_login: false,
+            last_login_date: row.last_login_date.clone(),
+            last_activity_date: row.last_activity_date.clone(),
+            configuration: UserConfigurationDto {
+                play_default_audio_track: true,
+                display_missing_episodes: false,
+                subtitle_mode: "Default".to_string(),
+                enable_local_password: false,
+                ordered_views: vec![],
+                latest_items_excludes: vec![],
+                my_media_excludes: vec![],
+                hide_played_in_latest: true,
+                remember_audio_selections: true,
+                remember_subtitle_selections: true,
+                enable_next_episode_auto_play: true,
+            },
+            policy: UserPolicyDto {
+                is_administrator: row.is_admin,
+                is_hidden: false,
+                is_disabled: row.is_disabled,
+                enable_all_folders: true,
+                enable_media_playback: true,
+                enable_audio_playback_transcoding: true,
+                enable_video_playback_transcoding: true,
+                enable_playback_remuxing: true,
+                enable_remote_access: true,
+                authentication_provider_id:
+                    "Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider"
+                        .to_string(),
+                password_reset_provider_id:
+                    "Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider"
+                        .to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct SessionInfoDto {
+    pub id: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub client: String,
+    pub last_activity_date: String,
+    pub device_name: String,
+    pub device_id: String,
+    pub application_version: String,
+    pub is_active: bool,
+    pub supports_media_control: bool,
+    pub supports_remote_control: bool,
+    pub server_id: String,
+}
+
+impl SessionInfoDto {
+    pub fn from_rows(session: &SessionRow, user: &UserRow, server_id: &str) -> Self {
+        Self {
+            id: session.id.clone(),
+            user_id: user.id.clone(),
+            user_name: user.name.clone(),
+            client: session.client.clone(),
+            last_activity_date: session.last_activity_date.clone(),
+            device_name: session.device_name.clone(),
+            device_id: session.device_id.clone(),
+            application_version: session.app_version.clone(),
+            is_active: true,
+            supports_media_control: false,
+            supports_remote_control: false,
+            server_id: server_id.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AuthenticationResultDto {
+    pub user: UserDto,
+    pub session_info: SessionInfoDto,
+    pub access_token: String,
+    pub server_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct VirtualFolderInfoDto {
+    pub name: String,
+    pub locations: Vec<String>,
+    pub collection_type: Option<String>,
+    pub item_id: String,
+    pub refresh_status: String,
+}
+
+impl VirtualFolderInfoDto {
+    pub fn from_row(lib: &LibraryRow) -> Self {
+        Self {
+            name: lib.name.clone(),
+            locations: lib.paths(),
+            collection_type: Some(lib.collection_type.clone()),
+            item_id: lib.id.clone(),
+            refresh_status: "Idle".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserItemDataDto {
+    pub playback_position_ticks: i64,
+    pub play_count: i64,
+    pub is_favorite: bool,
+    pub played: bool,
+    pub key: String,
+    pub last_played_date: Option<String>,
+}
+
+impl UserItemDataDto {
+    pub fn from_row(row: &UserItemDataRow) -> Self {
+        Self {
+            playback_position_ticks: row.playback_position_ticks,
+            play_count: row.play_count,
+            is_favorite: row.is_favorite,
+            played: row.played,
+            key: row.item_id.clone(),
+            last_played_date: row.last_played_date.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct MediaSourceInfoDto {
+    pub protocol: String,
+    pub id: String,
+    pub path: Option<String>,
+    #[serde(rename = "Type")]
+    pub source_type: String,
+    pub container: Option<String>,
+    pub size: Option<i64>,
+    pub name: String,
+    pub run_time_ticks: Option<i64>,
+    pub supports_transcoding: bool,
+    pub supports_direct_stream: bool,
+    pub supports_direct_play: bool,
+    pub is_remote: bool,
+    pub media_streams: Vec<MediaStreamInfo>,
+    pub direct_stream_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcoding_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcoding_sub_protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcoding_container: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BaseItemDto {
+    pub name: String,
+    pub server_id: String,
+    pub id: String,
+    pub sort_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub production_year: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub premiere_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_index_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<String>,
+    pub genres: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<ChapterInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub community_rating: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub official_rating: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_time_ticks: Option<i64>,
+    pub is_folder: bool,
+    #[serde(rename = "Type")]
+    pub item_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    pub image_tags: HashMap<String, String>,
+    pub backdrop_image_tags: Vec<String>,
+    pub date_created: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_data: Option<UserItemDataDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media_sources: Vec<MediaSourceInfoDto>,
+}
+
+impl BaseItemDto {
+    pub fn from_item(
+        row: &ItemRow,
+        server_id: &str,
+        images: Option<&[ItemImageRow]>,
+        user_data: Option<&UserItemDataRow>,
+    ) -> Self {
+        let is_folder = matches!(
+            row.item_type.as_str(),
+            "Series" | "Season" | "MusicArtist" | "MusicAlbum" | "Folder" | "CollectionFolder"
+        );
+        let media_type = match row.item_type.as_str() {
+            "Movie" | "Episode" | "Video" => Some("Video".to_string()),
+            "Audio" => Some("Audio".to_string()),
+            _ => None,
+        };
+
+        let mut image_tags = HashMap::new();
+        let mut backdrop_image_tags = Vec::new();
+        if let Some(imgs) = images {
+            for img in imgs {
+                let tag = stable_tag_hash(&img.path);
+                if img.image_type.eq_ignore_ascii_case("Backdrop") {
+                    backdrop_image_tags.push(tag);
+                } else {
+                    image_tags.insert(img.image_type.clone(), tag);
+                }
+            }
+        }
+
+        let media_sources = if !is_folder && row.path.is_some() {
+            vec![build_media_source(row)]
+        } else {
+            vec![]
+        };
+
+        Self {
+            name: row.name.clone(),
+            server_id: server_id.to_string(),
+            id: row.id.clone(),
+            sort_name: row.sort_name.clone(),
+            original_title: row.original_title.clone(),
+            overview: row.overview.clone(),
+            path: row.path.clone(),
+            container: row.container.clone(),
+            production_year: row.production_year,
+            premiere_date: row.premiere_date.clone(),
+            index_number: row.index_number,
+            parent_index_number: row.parent_index_number,
+            parent_id: row.parent_id.clone().or_else(|| Some(row.library_id.clone())),
+            series_id: row.series_id.clone(),
+            series_name: row.series_name.clone(),
+            season_id: row.season_id.clone(),
+            album_id: row.album_id.clone(),
+            album: row.album_name.clone(),
+            artists: row.artist_names(),
+            genres: row.genres(),
+            chapters: row.chapters(),
+            community_rating: row.community_rating,
+            official_rating: row.official_rating.clone(),
+            run_time_ticks: row.runtime_ticks,
+            is_folder,
+            item_type: row.item_type.clone(),
+            collection_type: None,
+            media_type,
+            image_tags,
+            backdrop_image_tags,
+            date_created: row.date_created.clone(),
+            user_data: user_data.map(UserItemDataDto::from_row),
+            media_sources,
+        }
+    }
+
+    pub fn from_library_view(lib: &LibraryRow, server_id: &str) -> Self {
+        Self {
+            name: lib.name.clone(),
+            server_id: server_id.to_string(),
+            id: lib.id.clone(),
+            sort_name: lib.name.to_ascii_lowercase(),
+            original_title: None,
+            overview: None,
+            path: lib.paths().into_iter().next(),
+            container: None,
+            production_year: None,
+            premiere_date: None,
+            index_number: None,
+            parent_index_number: None,
+            parent_id: None,
+            series_id: None,
+            series_name: None,
+            season_id: None,
+            album_id: None,
+            album: None,
+            artists: vec![],
+            genres: vec![],
+            chapters: vec![],
+            community_rating: None,
+            official_rating: None,
+            run_time_ticks: None,
+            is_folder: true,
+            item_type: "CollectionFolder".to_string(),
+            collection_type: Some(lib.collection_type.clone()),
+            media_type: None,
+            image_tags: HashMap::new(),
+            backdrop_image_tags: vec![],
+            date_created: lib.created_at.clone(),
+            user_data: None,
+            media_sources: vec![],
+        }
+    }
+}
+
+pub fn build_media_source(row: &ItemRow) -> MediaSourceInfoDto {
+    let is_audio = row.item_type == "Audio";
+    let stream_url = if is_audio {
+        format!("/Audio/{}/stream?static=true", row.id)
+    } else {
+        format!("/Videos/{}/stream?static=true", row.id)
+    };
+
+    let mut media_streams = row.media_streams();
+    if let Some(ref path_str) = row.path {
+        let base_idx = media_streams
+            .iter()
+            .map(|s| s.index)
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        for (offset, ext_sub) in
+            jf_media::discover_external_subtitles(std::path::Path::new(path_str))
+                .into_iter()
+                .enumerate()
+        {
+            let lang = ext_sub.language.clone();
+            let display_title = ext_sub.title.clone().or_else(|| match &lang {
+                Some(l) => Some(format!("{} ({})", l.to_ascii_uppercase(), ext_sub.codec)),
+                None => Some(format!("External ({})", ext_sub.codec)),
+            });
+            media_streams.push(MediaStreamInfo {
+                codec: Some(ext_sub.codec),
+                stream_type: "Subtitle".to_string(),
+                index: base_idx + offset as i32,
+                language: lang,
+                title: display_title.clone(),
+                display_title,
+                width: None,
+                height: None,
+                bit_rate: None,
+                channels: None,
+                sample_rate: None,
+                is_default: ext_sub.is_default,
+                is_forced: ext_sub.is_forced,
+                is_external: true,
+            });
+        }
+    }
+
+    MediaSourceInfoDto {
+        protocol: "File".to_string(),
+        id: row.id.clone(),
+        path: row.path.clone(),
+        source_type: "Default".to_string(),
+        container: row.container.clone(),
+        size: row.size_bytes,
+        name: row.name.clone(),
+        run_time_ticks: row.runtime_ticks,
+        supports_transcoding: !is_audio,
+        supports_direct_stream: true,
+        supports_direct_play: true,
+        is_remote: false,
+        media_streams,
+        direct_stream_url: stream_url,
+        transcoding_url: (!is_audio)
+            .then(|| format!("/Videos/{}/master.m3u8?MediaSourceId={}", row.id, row.id)),
+        transcoding_sub_protocol: (!is_audio).then(|| "hls".to_string()),
+        transcoding_container: (!is_audio).then(|| "ts".to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct QueryResult<T> {
+    pub items: Vec<T>,
+    pub total_record_count: i64,
+    pub start_index: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PlaybackInfoResponseDto {
+    pub media_sources: Vec<MediaSourceInfoDto>,
+    pub play_session_id: String,
+}
