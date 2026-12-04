@@ -1,0 +1,13 @@
+[package]
+name = "jf-auth"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+argon2.workspace = true
+chrono.workspace = true
+jf-db.workspace = true
+rand.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

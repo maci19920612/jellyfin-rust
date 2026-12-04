@@ -1,0 +1,535 @@
+use chrono::Utc;
+use jf_model::MediaSegmentDto;
+
+use crate::models::{
+    ActivityLogRow, ApiKeyRow, CollectionRow, EpgProviderRow, LiveTvChannelRow, LiveTvProgramRow,
+    LiveTvRecordingRow, LiveTvTimerRow, PlaylistRow, PluginRow, TunerHostRow,
+};
+use crate::{new_id, normalize_id, Db};
+
+impl Db {
+    // ---- API Keys ----
+
+    pub async fn create_api_key(&self, app_name: &str, token: &str) -> Result<ApiKeyRow, sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO api_keys (access_token, app_name, date_created) VALUES (?, ?, ?)",
+        )
+        .bind(token)
+        .bind(app_name)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        Ok(ApiKeyRow {
+            access_token: token.to_string(),
+            app_name: app_name.to_string(),
+            date_created: now,
+        })
+    }
+
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyRow>, sqlx::Error> {
+        sqlx::query_as::<_, ApiKeyRow>("SELECT * FROM api_keys ORDER BY date_created DESC")
+            .fetch_all(self.pool())
+            .await
+    }
+
+    pub async fn get_api_key(&self, token: &str) -> Result<Option<ApiKeyRow>, sqlx::Error> {
+        sqlx::query_as::<_, ApiKeyRow>("SELECT * FROM api_keys WHERE access_token = ?")
+            .bind(token)
+            .fetch_optional(self.pool())
+            .await
+    }
+
+    pub async fn delete_api_key(&self, token: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM api_keys WHERE access_token = ?")
+            .bind(token)
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ---- Activity Log ----
+
+    pub async fn add_activity_log(
+        &self,
+        name: &str,
+        log_type: &str,
+        user_id: Option<&str>,
+        item_id: Option<&str>,
+        overview: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO activity_log (name, overview, short_overview, log_type, item_id, user_id, date_created, severity)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'Information')",
+        )
+        .bind(name)
+        .bind(overview)
+        .bind(overview)
+        .bind(log_type)
+        .bind(item_id.map(normalize_id))
+        .bind(user_id.map(normalize_id))
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_activity_log(
+        &self,
+        start_index: i64,
+        limit: i64,
+    ) -> Result<(Vec<ActivityLogRow>, i64), sqlx::Error> {
+        let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM activity_log")
+            .fetch_one(self.pool())
+            .await?;
+        let rows = sqlx::query_as::<_, ActivityLogRow>(
+            "SELECT * FROM activity_log ORDER BY id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(limit)
+        .bind(start_index)
+        .fetch_all(self.pool())
+        .await?;
+        Ok((rows, total.0))
+    }
+
+    // ---- Display Preferences ----
+
+    pub async fn get_display_preferences(
+        &self,
+        id: &str,
+        user_id: &str,
+        client: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT prefs_json FROM display_preferences WHERE id = ? AND user_id = ? AND client = ?",
+        )
+        .bind(id)
+        .bind(normalize_id(user_id))
+        .bind(client)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    pub async fn set_display_preferences(
+        &self,
+        id: &str,
+        user_id: &str,
+        client: &str,
+        prefs_json: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO display_preferences (id, user_id, client, prefs_json) VALUES (?, ?, ?, ?)
+             ON CONFLICT(id, user_id, client) DO UPDATE SET prefs_json = excluded.prefs_json",
+        )
+        .bind(id)
+        .bind(normalize_id(user_id))
+        .bind(client)
+        .bind(prefs_json)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    // ---- Playlists & Collections ----
+
+    pub async fn create_playlist(
+        &self,
+        name: &str,
+        owner_user_id: &str,
+        media_type: &str,
+        item_ids: &[String],
+    ) -> Result<PlaylistRow, sqlx::Error> {
+        let id = new_id();
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(item_ids).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "INSERT INTO playlists (id, name, owner_user_id, media_type, item_ids_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(normalize_id(owner_user_id))
+        .bind(media_type)
+        .bind(&json)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        self.get_playlist(&id).await?.ok_or(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn get_playlist(&self, id: &str) -> Result<Option<PlaylistRow>, sqlx::Error> {
+        sqlx::query_as::<_, PlaylistRow>("SELECT * FROM playlists WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(self.pool())
+            .await
+    }
+
+    pub async fn update_playlist_items(
+        &self,
+        id: &str,
+        item_ids: &[String],
+    ) -> Result<(), sqlx::Error> {
+        let json = serde_json::to_string(item_ids).unwrap_or_else(|_| "[]".into());
+        sqlx::query("UPDATE playlists SET item_ids_json = ? WHERE id = ?")
+            .bind(json)
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_collection(
+        &self,
+        name: &str,
+        item_ids: &[String],
+    ) -> Result<CollectionRow, sqlx::Error> {
+        let id = new_id();
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(item_ids).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "INSERT INTO collections (id, name, item_ids_json, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(&json)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        self.get_collection(&id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn get_collection(&self, id: &str) -> Result<Option<CollectionRow>, sqlx::Error> {
+        sqlx::query_as::<_, CollectionRow>("SELECT * FROM collections WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(self.pool())
+            .await
+    }
+
+    pub async fn update_collection_items(
+        &self,
+        id: &str,
+        item_ids: &[String],
+    ) -> Result<(), sqlx::Error> {
+        let json = serde_json::to_string(item_ids).unwrap_or_else(|_| "[]".into());
+        sqlx::query("UPDATE collections SET item_ids_json = ? WHERE id = ?")
+            .bind(json)
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    // ---- Media Segments ----
+
+    pub async fn list_media_segments(&self, item_id: &str) -> Result<Vec<MediaSegmentDto>, sqlx::Error> {
+        let rows: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT id, item_id, segment_type, start_ticks, end_ticks FROM media_segments WHERE item_id = ? ORDER BY start_ticks ASC",
+        )
+        .bind(normalize_id(item_id))
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, item_id, segment_type, start_ticks, end_ticks)| MediaSegmentDto {
+                id,
+                item_id,
+                segment_type,
+                start_ticks,
+                end_ticks,
+            })
+            .collect())
+    }
+
+    // ---- Distinct Facets (Genres / Studios / Years / People) ----
+
+    pub async fn list_distinct_json_field(&self, column: &str) -> Result<Vec<String>, sqlx::Error> {
+        let sql = match column {
+            "genres_json" => "SELECT genres_json FROM items WHERE genres_json != '[]'",
+            "studios_json" => "SELECT studios_json FROM items WHERE studios_json != '[]'",
+            "people_json" => "SELECT people_json FROM items WHERE people_json != '[]'",
+            _ => return Ok(vec![]),
+        };
+        let rows: Vec<(String,)> = sqlx::query_as(sql).fetch_all(self.pool()).await?;
+        let mut set = std::collections::BTreeSet::new();
+        for (raw,) in rows {
+            if let Ok(vals) = serde_json::from_str::<Vec<String>>(&raw) {
+                for v in vals {
+                    if !v.trim().is_empty() {
+                        set.insert(v);
+                    }
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    pub async fn list_distinct_years(&self) -> Result<Vec<i32>, sqlx::Error> {
+        let rows: Vec<(i32,)> = sqlx::query_as(
+            "SELECT DISTINCT production_year FROM items WHERE production_year IS NOT NULL ORDER BY production_year DESC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    // ---- Live TV ----
+
+    pub async fn create_tuner_host(
+        &self,
+        tuner_type: &str,
+        url: &str,
+        friendly_name: Option<&str>,
+    ) -> Result<TunerHostRow, sqlx::Error> {
+        let id = new_id();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO tuner_hosts (id, tuner_type, url, friendly_name, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(tuner_type)
+        .bind(url)
+        .bind(friendly_name)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        sqlx::query_as::<_, TunerHostRow>("SELECT * FROM tuner_hosts WHERE id = ?")
+            .bind(&id)
+            .fetch_one(self.pool())
+            .await
+    }
+
+    pub async fn list_tuner_hosts(&self) -> Result<Vec<TunerHostRow>, sqlx::Error> {
+        sqlx::query_as::<_, TunerHostRow>("SELECT * FROM tuner_hosts ORDER BY created_at ASC")
+            .fetch_all(self.pool())
+            .await
+    }
+
+    pub async fn delete_tuner_host(&self, id: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM tuner_hosts WHERE id = ?")
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn create_epg_provider(
+        &self,
+        provider_type: &str,
+        path_or_url: &str,
+    ) -> Result<EpgProviderRow, sqlx::Error> {
+        let id = new_id();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO epg_providers (id, provider_type, path_or_url, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(provider_type)
+        .bind(path_or_url)
+        .bind(&now)
+        .execute(self.pool())
+        .await?;
+        sqlx::query_as::<_, EpgProviderRow>("SELECT * FROM epg_providers WHERE id = ?")
+            .bind(&id)
+            .fetch_one(self.pool())
+            .await
+    }
+
+    pub async fn replace_channels_for_tuner(
+        &self,
+        tuner_host_id: &str,
+        channels: &[LiveTvChannelRow],
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM live_tv_channels WHERE tuner_host_id = ?")
+            .bind(tuner_host_id)
+            .execute(self.pool())
+            .await?;
+        for ch in channels {
+            sqlx::query(
+                "INSERT INTO live_tv_channels (id, tuner_host_id, name, channel_number, stream_url, logo_url, group_title, tvg_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&ch.id)
+            .bind(tuner_host_id)
+            .bind(&ch.name)
+            .bind(&ch.channel_number)
+            .bind(&ch.stream_url)
+            .bind(&ch.logo_url)
+            .bind(&ch.group_title)
+            .bind(&ch.tvg_id)
+            .execute(self.pool())
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_live_tv_channels(&self) -> Result<Vec<LiveTvChannelRow>, sqlx::Error> {
+        sqlx::query_as::<_, LiveTvChannelRow>(
+            "SELECT * FROM live_tv_channels ORDER BY COALESCE(channel_number, name) ASC",
+        )
+        .fetch_all(self.pool())
+        .await
+    }
+
+    pub async fn get_live_tv_channel(&self, id: &str) -> Result<Option<LiveTvChannelRow>, sqlx::Error> {
+        sqlx::query_as::<_, LiveTvChannelRow>("SELECT * FROM live_tv_channels WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(self.pool())
+            .await
+    }
+
+    pub async fn list_live_tv_programs(
+        &self,
+        channel_id: Option<&str>,
+    ) -> Result<Vec<LiveTvProgramRow>, sqlx::Error> {
+        match channel_id {
+            Some(cid) => {
+                sqlx::query_as::<_, LiveTvProgramRow>(
+                    "SELECT * FROM live_tv_programs WHERE channel_id = ? ORDER BY start_date ASC",
+                )
+                .bind(normalize_id(cid))
+                .fetch_all(self.pool())
+                .await
+            }
+            None => {
+                sqlx::query_as::<_, LiveTvProgramRow>(
+                    "SELECT * FROM live_tv_programs ORDER BY start_date ASC LIMIT 500",
+                )
+                .fetch_all(self.pool())
+                .await
+            }
+        }
+    }
+
+    pub async fn create_live_tv_timer(
+        &self,
+        channel_id: &str,
+        program_id: Option<&str>,
+        name: &str,
+        start_date: &str,
+        end_date: &str,
+    ) -> Result<LiveTvTimerRow, sqlx::Error> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO live_tv_timers (id, channel_id, program_id, name, start_date, end_date, status)
+             VALUES (?, ?, ?, ?, ?, ?, 'New')",
+        )
+        .bind(&id)
+        .bind(normalize_id(channel_id))
+        .bind(program_id.map(normalize_id))
+        .bind(name)
+        .bind(start_date)
+        .bind(end_date)
+        .execute(self.pool())
+        .await?;
+        sqlx::query_as::<_, LiveTvTimerRow>("SELECT * FROM live_tv_timers WHERE id = ?")
+            .bind(&id)
+            .fetch_one(self.pool())
+            .await
+    }
+
+    pub async fn list_live_tv_timers(&self) -> Result<Vec<LiveTvTimerRow>, sqlx::Error> {
+        sqlx::query_as::<_, LiveTvTimerRow>("SELECT * FROM live_tv_timers ORDER BY start_date ASC")
+            .fetch_all(self.pool())
+            .await
+    }
+
+    pub async fn delete_live_tv_timer(&self, id: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM live_tv_timers WHERE id = ?")
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_live_tv_recordings(&self) -> Result<Vec<LiveTvRecordingRow>, sqlx::Error> {
+        sqlx::query_as::<_, LiveTvRecordingRow>(
+            "SELECT * FROM live_tv_recordings ORDER BY start_date DESC",
+        )
+        .fetch_all(self.pool())
+        .await
+    }
+
+    // ---- Plugins ----
+
+    pub async fn upsert_plugin(&self, plugin: &PluginRow) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO plugins (id, name, version, description, status, entry_path, config_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                version = excluded.version,
+                description = excluded.description,
+                status = excluded.status,
+                entry_path = excluded.entry_path,
+                config_json = excluded.config_json",
+        )
+        .bind(&plugin.id)
+        .bind(&plugin.name)
+        .bind(&plugin.version)
+        .bind(&plugin.description)
+        .bind(&plugin.status)
+        .bind(&plugin.entry_path)
+        .bind(&plugin.config_json)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_plugins(&self) -> Result<Vec<PluginRow>, sqlx::Error> {
+        sqlx::query_as::<_, PluginRow>("SELECT * FROM plugins ORDER BY name ASC")
+            .fetch_all(self.pool())
+            .await
+    }
+
+    pub async fn set_plugin_status(&self, id: &str, status: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("UPDATE plugins SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_plugin(&self, id: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM plugins WHERE id = ?")
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::connect_in_memory;
+
+    #[tokio::test]
+    async fn api_keys_activity_log_and_playlists_crud() {
+        let db = connect_in_memory().await.unwrap();
+        let key = db.create_api_key("Sonarr", "tok_sonarr_1").await.unwrap();
+        assert_eq!(key.app_name, "Sonarr");
+        assert!(db.get_api_key("tok_sonarr_1").await.unwrap().is_some());
+        assert!(db.delete_api_key("tok_sonarr_1").await.unwrap());
+
+        db.add_activity_log("User login", "AuthenticationSucceeded", None, None, Some("admin"))
+            .await
+            .unwrap();
+        let (logs, total) = db.list_activity_log(0, 10).await.unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(logs[0].name, "User login");
+
+        let pl = db
+            .create_playlist("Favorites Mix", "user1", "Video", &["item1".into()])
+            .await
+            .unwrap();
+        assert_eq!(pl.item_ids(), vec!["item1"]);
+        db.update_playlist_items(&pl.id, &["item1".into(), "item2".into()])
+            .await
+            .unwrap();
+        assert_eq!(db.get_playlist(&pl.id).await.unwrap().unwrap().item_ids().len(), 2);
+    }
+}

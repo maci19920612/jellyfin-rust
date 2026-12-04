@@ -1,0 +1,300 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+use crate::video::clean_title;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeParseResult {
+    pub series_name: Option<String>,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    pub ending_episode_number: Option<i32>,
+    pub title: Option<String>,
+    pub air_date: Option<(i32, u32, u32)>,
+}
+
+/// Port of `Emby.Naming.TV.SeasonPathParser`.
+pub fn parse_season_dir(dir_name: &str) -> Option<i32> {
+    let trimmed = dir_name.trim();
+    if trimmed.eq_ignore_ascii_case("specials") {
+        return Some(0);
+    }
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)^(?:season|s)[\s\._-]*(\d{1,4})$").unwrap());
+    re.captures(trimmed).and_then(|c| c[1].parse::<i32>().ok())
+}
+
+/// Port of `Emby.Naming.TV.EpisodePathParser.Parse`.
+pub fn parse_episode_path(path: &str) -> Option<EpisodeParseResult> {
+    let p = Path::new(path);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    let parent_season = p
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(parse_season_dir);
+
+    // 1. SxxExx / Sxx x Exx / SxxxxExxx (with optional multi-episode -Eyy)
+    static SXXEXX_RE: OnceLock<Regex> = OnceLock::new();
+    let sxxexx = SXXEXX_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?P<series>.*?)[\s\._-]*S(?P<season>\d{1,4})[\s\._x-]*E(?P<ep>\d{1,4})(?:[\s\._-]*[xE]?(?P<end_ep>\d{1,4}))?(?:[\s\._-]*(?P<title>.*))?$",
+        )
+        .unwrap()
+    });
+    if let Some(caps) = sxxexx.captures(stem) {
+        let series = clean_title(caps.name("series").map(|m| m.as_str()).unwrap_or(""));
+        let season = caps["season"].parse::<i32>().ok();
+        let ep = caps["ep"].parse::<i32>().ok();
+        let end_ep = caps
+            .name("end_ep")
+            .and_then(|m| m.as_str().parse::<i32>().ok());
+        let title = clean_title(caps.name("title").map(|m| m.as_str()).unwrap_or(""));
+        return Some(EpisodeParseResult {
+            series_name: (!series.is_empty()).then_some(series),
+            season_number: season.or(parent_season),
+            episode_number: ep,
+            ending_episode_number: end_ep,
+            title: (!title.is_empty()).then_some(title),
+            air_date: None,
+        });
+    }
+
+    // 2. "Season X Episode Y"
+    static SEASON_EP_RE: OnceLock<Regex> = OnceLock::new();
+    let season_ep = SEASON_EP_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?P<series>.*?)[\s\._-]*Season[\s\._-]+(?P<season>\d{1,4})[\s\._-]+Episode[\s\._-]+(?P<ep>\d{1,4})(?:[\s\._-]*(?P<title>.*))?$",
+        )
+        .unwrap()
+    });
+    if let Some(caps) = season_ep.captures(stem) {
+        let series = clean_title(caps.name("series").map(|m| m.as_str()).unwrap_or(""));
+        let season = caps["season"].parse::<i32>().ok();
+        let ep = caps["ep"].parse::<i32>().ok();
+        let title = clean_title(caps.name("title").map(|m| m.as_str()).unwrap_or(""));
+        return Some(EpisodeParseResult {
+            series_name: (!series.is_empty()).then_some(series),
+            season_number: season.or(parent_season),
+            episode_number: ep,
+            ending_episode_number: None,
+            title: (!title.is_empty()).then_some(title),
+            air_date: None,
+        });
+    }
+
+    // 3. 1x03 / 02x03-04-15 / S01x02 / 2009x02
+    static X_RE: OnceLock<Regex> = OnceLock::new();
+    let x_re = X_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?P<series>.*?)[\s\._-]*S?(?P<season>\d{1,4})x(?P<ep>\d{1,4})(?:[\s\._-]*(?:x|E|\d+x)?(?P<end_ep>\d{1,4}))*(?:[\s\._-]*(?P<title>.*))?$",
+        )
+        .unwrap()
+    });
+    if let Some(caps) = x_re.captures(stem) {
+        let season = caps["season"].parse::<i32>().ok();
+        let ep = caps["ep"].parse::<i32>().ok();
+        let is_resolution = matches!((season, ep), (Some(s), Some(e)) if s >= 320 && e >= 240);
+        if !is_resolution {
+            let series = clean_title(caps.name("series").map(|m| m.as_str()).unwrap_or(""));
+            let title = clean_title(caps.name("title").map(|m| m.as_str()).unwrap_or(""));
+            return Some(EpisodeParseResult {
+                series_name: (!series.is_empty()).then_some(series),
+                season_number: season.or(parent_season),
+                episode_number: ep,
+                ending_episode_number: None,
+                title: (!title.is_empty()).then_some(title),
+                air_date: None,
+            });
+        }
+    }
+
+    // 4. Daily episode: YYYY-MM-DD or YYYY.MM.DD
+    static DAILY_RE: OnceLock<Regex> = OnceLock::new();
+    let daily_re = DAILY_RE.get_or_init(|| {
+        Regex::new(
+            r"^(?P<series>.*?)[\s\._-]+(?P<y>(?:19|20)\d{2})[\.-](?P<m>\d{2})[\.-](?P<d>\d{2})(?:[\s\._-]*(?P<title>.*))?$",
+        )
+        .unwrap()
+    });
+    if let Some(caps) = daily_re.captures(stem) {
+        let series = clean_title(caps.name("series").map(|m| m.as_str()).unwrap_or(""));
+        let y = caps["y"].parse::<i32>().ok()?;
+        let m = caps["m"].parse::<u32>().ok()?;
+        let d = caps["d"].parse::<u32>().ok()?;
+        let title = clean_title(caps.name("title").map(|m| m.as_str()).unwrap_or(""));
+        return Some(EpisodeParseResult {
+            series_name: (!series.is_empty()).then_some(series),
+            season_number: parent_season.or(Some(y)),
+            episode_number: None,
+            ending_episode_number: None,
+            title: (!title.is_empty()).then_some(title),
+            air_date: Some((y, m, d)),
+        });
+    }
+
+    // 5. Explicit "Episode 16" / ".E07."
+    static EP_WORD_RE: OnceLock<Regex> = OnceLock::new();
+    let ep_word = EP_WORD_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[\s\._-])(?:Episode[\s\._-]+|E)(?P<ep>\d{1,4})(?:[\s\._-]|$)").unwrap()
+    });
+    if let Some(caps) = ep_word.captures(stem) {
+        let ep = caps["ep"].parse::<i32>().ok();
+        return Some(EpisodeParseResult {
+            series_name: None,
+            season_number: parent_season,
+            episode_number: ep,
+            ending_episode_number: None,
+            title: None,
+            air_date: None,
+        });
+    }
+
+    // 6. Anime bracketed episode number e.g. `[VCB-Studio] Title [21][1080p]`
+    static ANIME_BRACKET_RE: OnceLock<Regex> = OnceLock::new();
+    let anime_bracket = ANIME_BRACKET_RE.get_or_init(|| {
+        Regex::new(r"\[(?P<ep>\d{2,4})\]").unwrap()
+    });
+    if let Some(caps) = anime_bracket.captures(stem) {
+        let ep = caps["ep"].parse::<i32>().ok();
+        return Some(EpisodeParseResult {
+            series_name: None,
+            season_number: parent_season,
+            episode_number: ep,
+            ending_episode_number: None,
+            title: None,
+            air_date: None,
+        });
+    }
+
+    // 7. Anime / absolute "Show Name - 136 [720p]" or "Case Closed - 317"
+    static DASH_NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let dash_num = DASH_NUM_RE.get_or_init(|| {
+        Regex::new(r"^(?P<series>.+?)\s+-\s+(?P<ep>\d{1,4})(?:\s*[\[\(]|$)").unwrap()
+    });
+    if let Some(caps) = dash_num.captures(stem) {
+        let ep = caps["ep"].parse::<i32>().ok();
+        let series = clean_title(&caps["series"]);
+        return Some(EpisodeParseResult {
+            series_name: (!series.is_empty()).then_some(series),
+            season_number: parent_season,
+            episode_number: ep,
+            ending_episode_number: None,
+            title: None,
+            air_date: None,
+        });
+    }
+
+    // 8. Leading number in a Season folder: `Season 2/02 - blah`, `Season 2/02.avi`, `Season 2/16 Some Title`, `Season 2/2. Infestation`
+    if parent_season.is_some() {
+        static LEAD_NUM_RE: OnceLock<Regex> = OnceLock::new();
+        let lead_num = LEAD_NUM_RE.get_or_init(|| {
+            Regex::new(r"^(?P<ep>\d{1,4})(?:[\s\._-]+(?P<title>.*))?$").unwrap()
+        });
+        if let Some(caps) = lead_num.captures(stem.trim()) {
+            let ep = caps["ep"].parse::<i32>().ok();
+            let title = clean_title(caps.name("title").map(|m| m.as_str()).unwrap_or(""));
+            return Some(EpisodeParseResult {
+                series_name: None,
+                season_number: parent_season,
+                episode_number: ep,
+                ending_episode_number: None,
+                title: (!title.is_empty()).then_some(title),
+                air_date: None,
+            });
+        }
+
+        // Trailing number: `Season 21/One Piece 1001`, `Season 1/seriesname 05`
+        static TRAIL_NUM_RE: OnceLock<Regex> = OnceLock::new();
+        let trail_num = TRAIL_NUM_RE.get_or_init(|| {
+            Regex::new(r"^(?P<series>.+?)\s+(?P<ep>\d{1,4})$").unwrap()
+        });
+        if let Some(caps) = trail_num.captures(stem.trim()) {
+            let ep = caps["ep"].parse::<i32>().ok();
+            let series = clean_title(&caps["series"]);
+            return Some(EpisodeParseResult {
+                series_name: (!series.is_empty()).then_some(series),
+                season_number: parent_season,
+                episode_number: ep,
+                ending_episode_number: None,
+                title: None,
+                air_date: None,
+            });
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Ported directly from Jellyfin.Naming.Tests/TV/EpisodeNumberTests.cs
+    #[test]
+    fn ported_episode_number_tests() {
+        let cases: &[(&str, i32)] = &[
+            ("Season 21/One Piece 1001", 1001),
+            ("Watchmen (2019)/Watchmen 1x03 [WEBDL-720p][EAC3 5.1][h264][-TBS] - She Was Killed by Space Junk.mkv", 3),
+            ("The Daily Show/The Daily Show 25x22 - [WEBDL-720p][AAC 2.0][x264] Noah Baumbach-TBS.mkv", 22),
+            ("Castle Rock 2x01 Que el rio siga su curso [WEB-DL HULU 1080p h264 Dual DD5.1 Subs].mkv", 1),
+            ("After Life 1x06 Episodio 6 [WEB-DL NF 1080p h264 Dual DD 5.1 Sub].mkv", 6),
+            ("Season 02/S02E03 blah.avi", 3),
+            ("Season 2/02x03 - 02x04 - 02x15 - Ep Name.mp4", 3),
+            ("Season 1/01x02 blah.avi", 2),
+            ("Season 1/S01x02 blah.avi", 2),
+            ("Season 1/S01E02 blah.avi", 2),
+            ("Season 1/S01xE02 blah.avi", 2),
+            ("Season 1/seriesname S01E02 blah.avi", 2),
+            ("Season 2/Episode - 16.avi", 16),
+            ("Season 2/Episode 16.avi", 16),
+            ("Season 2/Episode 16 - Some Title.avi", 16),
+            ("Season 2/16 Some Title.avi", 16),
+            ("Season 2/7 - 12 Angry Men.avi", 7),
+            ("Season 25/The Simpsons.S25E09.Steal this episode.mp4", 9),
+            ("Season 1/Elementary - S01E23-E24-E26 - The Woman.mp4", 23),
+            ("Season 2009/S2009E02 blah.avi", 2),
+            ("Season 1/02 - blah.avi", 2),
+            ("Season 2/02.avi", 2),
+            ("Season 2/2. Infestation.avi", 2),
+            ("Running Man/Running Man S2017E368.mkv", 368),
+            ("Season 2/[HorribleSubs] Hunter X Hunter - 136 [720p].mkv", 136),
+            ("Log Horizon 2/[HorribleSubs] Log Horizon 2 - 03 [720p].mkv", 3),
+            ("Season 1/seriesname 05.mkv", 5),
+            ("[BBT-RMX] Ranma ½ - 154 [50AC421A].mkv", 154),
+            ("Season 2/Episode 21 - 94 Meetings.mp4", 21),
+            ("/The.Legend.of.Condor.Heroes.2017.V2.web-dl/The.Legend.of.Condor.Heroes.2017.E07.V2.mkv", 7),
+            ("Season 3/The Series Season 3 Episode 9 - The title.avi", 9),
+            ("Season 3/The Series S3 E9 - The title.avi", 9),
+            ("Season 3/S003 E009.avi", 9),
+            ("Season 3/Season 3 Episode 9.avi", 9),
+            ("[VCB-Studio] Re Zero kara Hajimeru Isekai Seikatsu [21][Ma10p_1080p][x265_flac].mkv", 21),
+            ("[CASO&Sumisora][Oda_Nobuna_no_Yabou][04][BDRIP][1920x1080].mp4", 4),
+            ("Case Closed (1996-2007)/Case Closed - 317.mkv", 317),
+            ("Season 2/Hunter X Hunter - 101.mkv", 101),
+            ("Season 1/Show Name - 1234 [720p].mkv", 1234),
+            ("Sample Show/Season 05/Sample Show S05E05 Episode Title 720p WEB-DL H264.mkv", 5),
+        ];
+
+        for (path, expected_ep) in cases {
+            let parsed = parse_episode_path(path).unwrap_or_else(|| panic!("failed to parse: {path}"));
+            assert_eq!(parsed.episode_number, Some(*expected_ep), "path={path}");
+        }
+    }
+
+    #[test]
+    fn parses_daily_and_seasons() {
+        assert_eq!(parse_season_dir("Season 05"), Some(5));
+        assert_eq!(parse_season_dir("Specials"), Some(0));
+        assert_eq!(parse_season_dir("Season 2009"), Some(2009));
+
+        let daily = parse_episode_path("The Daily Show 2020-05-14 Guest Name.mkv").unwrap();
+        assert_eq!(daily.air_date, Some((2020, 5, 14)));
+        assert_eq!(daily.series_name.as_deref(), Some("The Daily Show"));
+    }
+}

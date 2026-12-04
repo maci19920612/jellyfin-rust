@@ -1,0 +1,8 @@
+[package]
+name = "jf-naming"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true

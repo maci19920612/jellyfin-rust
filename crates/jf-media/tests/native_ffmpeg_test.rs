@@ -1,0 +1,95 @@
+use std::path::PathBuf;
+use std::process::Command;
+
+use jf_media::{
+    extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg, probe_file,
+    start_fmp4_stream, HlsParams, HwAccel, TranscodeManager,
+};
+
+#[tokio::test]
+async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
+    let dir = std::env::temp_dir().join(format!("jf-native-e2e-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mkv_path = dir.join("sample.mkv");
+    let srt_path = dir.join("sub.srt");
+    std::fs::write(&srt_path, "1\n00:00:00,500 --> 00:00:02,500\nNative libav subtitle\n").unwrap();
+
+    // Generate a 3s MKV fixture with H.264 + EAC3 5.1 + SubRip
+    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=3:size=1280x720:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3:sample_rate=48000",
+            "-i",
+        ])
+        .arg(&srt_path)
+        .args([
+            "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "eac3", "-ac", "6", "-c:s", "srt",
+        ])
+        .arg(&mkv_path)
+        .status()
+        .expect("failed to generate test fixture");
+    assert!(status.success());
+
+    // 1. Native probe
+    let probed = probe_file(&mkv_path).await.expect("probe_file failed");
+    assert_eq!(probed.container.as_deref(), Some("matroska"));
+    assert!(probed.runtime_ticks.unwrap_or(0) > 20_000_000);
+
+    // 2. Native keyframes
+    let kf = extract_keyframes(&mkv_path).await.expect("extract_keyframes failed");
+    assert!(!kf.keyframe_ticks.is_empty());
+
+    // 3. Native JPEG thumbnail
+    let thumb = dir.join("thumb.jpg");
+    assert!(extract_thumbnail_jpeg(&mkv_path, &thumb).await);
+    assert!(std::fs::read(&thumb).unwrap().starts_with(&[0xFF, 0xD8]));
+
+    // 4. Native embedded subtitle -> WebVTT
+    let vtt = extract_embedded_subtitle_vtt(&mkv_path, 2).await.unwrap();
+    assert!(vtt.contains("WEBVTT") && vtt.contains("Native libav subtitle"));
+
+    // 5. Native fMP4 remux (H.264 copy + EAC3 -> AAC stereo)
+    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None);
+    let mut remux_bytes = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        remux_bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let out_remux = dir.join("remux.mp4");
+    std::fs::write(&out_remux, &remux_bytes).unwrap();
+    let pr = probe_file(&out_remux).await.unwrap();
+    assert!(pr.streams.iter().any(|s| s.codec.as_deref() == Some("h264")));
+    assert!(pr.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
+
+    // 6. Native fMP4 transcode (720p -> 480p) with VideoToolbox fallback + seek
+    let mut rx2 = start_fmp4_stream(&mkv_path, false, HwAccel::VideoToolbox, Some(1.0), Some(480));
+    let mut trans_bytes = Vec::new();
+    while let Some(chunk) = rx2.recv().await {
+        trans_bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let out_trans = dir.join("trans480.mp4");
+    std::fs::write(&out_trans, &trans_bytes).unwrap();
+    let pt = probe_file(&out_trans).await.unwrap();
+    assert!(pt.streams.iter().any(|s| s.height == Some(480)));
+    assert!(pt.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
+
+    // 7. Native HLS muxer
+    let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+    let session_dir = mgr
+        .ensure_hls_session("sess1", &mkv_path, &HlsParams::default())
+        .await
+        .expect("native HLS session failed");
+    assert!(session_dir.join("main.m3u8").is_file());
+    mgr.cleanup_all().await;
+
+    let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
+}

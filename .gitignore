@@ -1,0 +1,8 @@
+/target
+/data
+/crates/jf-web/dist
+/crates/jf-web/target
+.DS_Store
+*.db
+*.db-shm
+*.db-wal

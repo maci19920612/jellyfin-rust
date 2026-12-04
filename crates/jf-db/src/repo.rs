@@ -1,0 +1,884 @@
+use std::collections::HashMap;
+
+use chrono::Utc;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
+
+use crate::models::{
+    ItemImageRow, ItemQuery, ItemRow, LibraryRow, SessionRow, UserItemDataRow, UserRow,
+};
+use crate::{new_id, normalize_id};
+
+#[derive(Debug, Clone)]
+pub struct Db {
+    pool: SqlitePool,
+}
+
+impl Db {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub async fn ensure_defaults(&self) -> Result<(), sqlx::Error> {
+        let defaults = [
+            ("server_id", new_id()),
+            ("server_name", "Jellyfin Rust".to_string()),
+            ("startup_wizard_completed", "false".to_string()),
+            ("ui_culture", "en-US".to_string()),
+            ("metadata_country", "US".to_string()),
+            ("metadata_language", "en".to_string()),
+            ("quick_connect_enabled", "true".to_string()),
+        ];
+        for (k, v) in defaults {
+            if self.get_config(k).await?.is_none() {
+                self.set_config(k, &v).await?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Server Config ----
+
+    pub async fn get_config(&self, key: &str) -> Result<Option<String>, sqlx::Error> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM server_config WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    pub async fn set_config(&self, key: &str, value: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO server_config (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn is_startup_wizard_completed(&self) -> Result<bool, sqlx::Error> {
+        Ok(self.get_config("startup_wizard_completed").await?.as_deref() == Some("true"))
+    }
+
+    // ---- Users ----
+
+    pub async fn create_user(
+        &self,
+        name: &str,
+        password_hash: &str,
+        is_admin: bool,
+    ) -> Result<UserRow, sqlx::Error> {
+        let id = new_id();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO users (id, name, password_hash, is_admin, is_disabled, created_at)
+             VALUES (?, ?, ?, ?, 0, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(password_hash)
+        .bind(is_admin)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_user_by_id(&id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn get_user_by_id(&self, id: &str) -> Result<Option<UserRow>, sqlx::Error> {
+        sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn get_user_by_name(&self, name: &str) -> Result<Option<UserRow>, sqlx::Error> {
+        sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE name = ? COLLATE NOCASE")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<UserRow>, sqlx::Error> {
+        sqlx::query_as::<_, UserRow>("SELECT * FROM users ORDER BY name ASC")
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    pub async fn update_user_password(
+        &self,
+        user_id: &str,
+        password_hash: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(password_hash)
+            .bind(normalize_id(user_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_user_policy(
+        &self,
+        user_id: &str,
+        is_admin: bool,
+        is_disabled: bool,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE users SET is_admin = ?, is_disabled = ? WHERE id = ?")
+            .bind(is_admin)
+            .bind(is_disabled)
+            .bind(normalize_id(user_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_user_login(&self, user_id: &str) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE users SET last_login_date = ?, last_activity_date = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&now)
+            .bind(normalize_id(user_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_user(&self, user_id: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(normalize_id(user_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ---- Sessions ----
+
+    pub async fn create_session(
+        &self,
+        user_id: &str,
+        token: &str,
+        client: &str,
+        device_name: &str,
+        device_id: &str,
+        app_version: &str,
+    ) -> Result<SessionRow, sqlx::Error> {
+        let id = new_id();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO sessions (id, token, user_id, client, device_name, device_id, app_version, last_activity_date)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(token)
+        .bind(normalize_id(user_id))
+        .bind(client)
+        .bind(device_name)
+        .bind(device_id)
+        .bind(app_version)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_session_by_token(token)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn get_session_by_token(&self, token: &str) -> Result<Option<SessionRow>, sqlx::Error> {
+        sqlx::query_as::<_, SessionRow>("SELECT * FROM sessions WHERE token = ?")
+            .bind(token)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionRow>, sqlx::Error> {
+        sqlx::query_as::<_, SessionRow>(
+            "SELECT * FROM sessions ORDER BY last_activity_date DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    pub async fn touch_session(&self, session_id: &str) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE sessions SET last_activity_date = ? WHERE id = ?")
+            .bind(&now)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_session_playback(
+        &self,
+        session_id: &str,
+        item_id: Option<&str>,
+        position_ticks: i64,
+        is_paused: bool,
+    ) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE sessions
+             SET now_playing_item_id = ?, position_ticks = ?, is_paused = ?, last_activity_date = ?
+             WHERE id = ?",
+        )
+        .bind(item_id.map(normalize_id))
+        .bind(position_ticks)
+        .bind(is_paused)
+        .bind(&now)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_session_by_token(&self, token: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM sessions WHERE token = ?")
+            .bind(token)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_device_sessions(&self, device_id: &str) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM sessions WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    // ---- Libraries ----
+
+    pub async fn create_library(
+        &self,
+        name: &str,
+        collection_type: &str,
+        paths: &[String],
+    ) -> Result<LibraryRow, sqlx::Error> {
+        let id = new_id();
+        let now = Utc::now().to_rfc3339();
+        let paths_json = serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query(
+            "INSERT INTO libraries (id, name, collection_type, paths_json, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(collection_type)
+        .bind(&paths_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_library_by_id(&id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn list_libraries(&self) -> Result<Vec<LibraryRow>, sqlx::Error> {
+        sqlx::query_as::<_, LibraryRow>("SELECT * FROM libraries ORDER BY name ASC")
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    pub async fn get_library_by_id(&self, id: &str) -> Result<Option<LibraryRow>, sqlx::Error> {
+        sqlx::query_as::<_, LibraryRow>("SELECT * FROM libraries WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn get_library_by_name(&self, name: &str) -> Result<Option<LibraryRow>, sqlx::Error> {
+        sqlx::query_as::<_, LibraryRow>("SELECT * FROM libraries WHERE name = ? COLLATE NOCASE")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn update_library_paths(
+        &self,
+        id: &str,
+        paths: &[String],
+    ) -> Result<(), sqlx::Error> {
+        let paths_json = serde_json::to_string(paths).unwrap_or_else(|_| "[]".to_string());
+        sqlx::query("UPDATE libraries SET paths_json = ? WHERE id = ?")
+            .bind(paths_json)
+            .bind(normalize_id(id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rename_library(&self, id: &str, new_name: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE libraries SET name = ? WHERE id = ?")
+            .bind(new_name)
+            .bind(normalize_id(id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_library_by_name(&self, name: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM libraries WHERE name = ? COLLATE NOCASE")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ---- Items ----
+
+    pub async fn upsert_item(&self, item: &ItemRow) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO items (
+                id, parent_id, library_id, item_type, name, sort_name, original_title,
+                overview, path, container, production_year, premiere_date, index_number,
+                parent_index_number, series_id, series_name, season_id, album_id, album_name,
+                artist_names_json, genres_json, studios_json, people_json, chapters_json,
+                community_rating, official_rating, runtime_ticks, media_streams_json,
+                size_bytes, date_created, date_modified
+             ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                parent_id = excluded.parent_id,
+                library_id = excluded.library_id,
+                item_type = excluded.item_type,
+                name = excluded.name,
+                sort_name = excluded.sort_name,
+                original_title = excluded.original_title,
+                overview = excluded.overview,
+                path = excluded.path,
+                container = excluded.container,
+                production_year = excluded.production_year,
+                premiere_date = excluded.premiere_date,
+                index_number = excluded.index_number,
+                parent_index_number = excluded.parent_index_number,
+                series_id = excluded.series_id,
+                series_name = excluded.series_name,
+                season_id = excluded.season_id,
+                album_id = excluded.album_id,
+                album_name = excluded.album_name,
+                artist_names_json = excluded.artist_names_json,
+                genres_json = excluded.genres_json,
+                studios_json = excluded.studios_json,
+                people_json = excluded.people_json,
+                chapters_json = excluded.chapters_json,
+                community_rating = excluded.community_rating,
+                official_rating = excluded.official_rating,
+                runtime_ticks = excluded.runtime_ticks,
+                media_streams_json = excluded.media_streams_json,
+                size_bytes = excluded.size_bytes,
+                date_modified = excluded.date_modified",
+        )
+        .bind(&item.id)
+        .bind(&item.parent_id)
+        .bind(&item.library_id)
+        .bind(&item.item_type)
+        .bind(&item.name)
+        .bind(&item.sort_name)
+        .bind(&item.original_title)
+        .bind(&item.overview)
+        .bind(&item.path)
+        .bind(&item.container)
+        .bind(item.production_year)
+        .bind(&item.premiere_date)
+        .bind(item.index_number)
+        .bind(item.parent_index_number)
+        .bind(&item.series_id)
+        .bind(&item.series_name)
+        .bind(&item.season_id)
+        .bind(&item.album_id)
+        .bind(&item.album_name)
+        .bind(&item.artist_names_json)
+        .bind(&item.genres_json)
+        .bind(&item.studios_json)
+        .bind(&item.people_json)
+        .bind(&item.chapters_json)
+        .bind(item.community_rating)
+        .bind(&item.official_rating)
+        .bind(item.runtime_ticks)
+        .bind(&item.media_streams_json)
+        .bind(item.size_bytes)
+        .bind(&item.date_created)
+        .bind(&item.date_modified)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_item_by_id(&self, id: &str) -> Result<Option<ItemRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemRow>("SELECT * FROM items WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn get_item_by_path(&self, path: &str) -> Result<Option<ItemRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemRow>("SELECT * FROM items WHERE path = ?")
+            .bind(path)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn delete_item(&self, id: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM items WHERE id = ?")
+            .bind(normalize_id(id))
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn find_container_item(
+        &self,
+        library_id: &str,
+        item_type: &str,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<Option<ItemRow>, sqlx::Error> {
+        match parent_id {
+            Some(pid) => {
+                sqlx::query_as::<_, ItemRow>(
+                    "SELECT * FROM items
+                     WHERE library_id = ? AND item_type = ? AND parent_id = ? AND name = ? COLLATE NOCASE",
+                )
+                .bind(library_id)
+                .bind(item_type)
+                .bind(pid)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await
+            }
+            None => {
+                sqlx::query_as::<_, ItemRow>(
+                    "SELECT * FROM items
+                     WHERE library_id = ? AND item_type = ? AND parent_id IS NULL AND name = ? COLLATE NOCASE",
+                )
+                .bind(library_id)
+                .bind(item_type)
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await
+            }
+        }
+    }
+
+    pub async fn query_items(&self, q: &ItemQuery) -> Result<(Vec<ItemRow>, i64), sqlx::Error> {
+        let mut count_qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT COUNT(*) FROM items i ");
+        let mut select_qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT i.* FROM items i ");
+
+        let needs_user_join = q.is_favorite.is_some() || q.is_played.is_some();
+        if needs_user_join && let Some(ref uid) = q.user_id {
+            let norm_uid = normalize_id(uid);
+            count_qb
+                .push("LEFT JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ")
+                .push_bind(norm_uid.clone())
+                .push(" ");
+            select_qb
+                .push("LEFT JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ")
+                .push_bind(norm_uid)
+                .push(" ");
+        }
+
+        count_qb.push("WHERE 1=1");
+        select_qb.push("WHERE 1=1");
+
+        apply_filters(&mut count_qb, q);
+        apply_filters(&mut select_qb, q);
+
+        let sort_dir = match q.sort_order.as_deref().map(|s| s.to_lowercase()).as_deref() {
+            Some("descending") | Some("desc") => "DESC",
+            _ => "ASC",
+        };
+        let order_clause = match q.sort_by.as_deref().unwrap_or("SortName") {
+            "DateCreated" => format!("i.date_created {sort_dir}, i.sort_name ASC"),
+            "PremiereDate" | "ProductionYear" => {
+                format!("COALESCE(i.production_year, 0) {sort_dir}, i.sort_name ASC")
+            }
+            "IndexNumber" | "ParentIndexNumber" => {
+                format!("COALESCE(i.parent_index_number, 0) {sort_dir}, COALESCE(i.index_number, 0) {sort_dir}, i.sort_name ASC")
+            }
+            "CommunityRating" => {
+                format!("COALESCE(i.community_rating, 0) {sort_dir}, i.sort_name ASC")
+            }
+            "Runtime" => format!("COALESCE(i.runtime_ticks, 0) {sort_dir}, i.sort_name ASC"),
+            "Random" => "RANDOM()".to_string(),
+            _ => format!("i.sort_name {sort_dir}"),
+        };
+        select_qb.push(" ORDER BY ").push(order_clause);
+
+        if let Some(limit) = q.limit {
+            select_qb.push(" LIMIT ").push_bind(limit);
+            if let Some(start) = q.start_index {
+                select_qb.push(" OFFSET ").push_bind(start);
+            }
+        } else if let Some(start) = q.start_index {
+            select_qb.push(" LIMIT -1 OFFSET ").push_bind(start);
+        }
+
+        let total: (i64,) = count_qb.build_query_as().fetch_one(&self.pool).await?;
+        let items: Vec<ItemRow> = select_qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok((items, total.0))
+    }
+
+    pub async fn get_latest_items(
+        &self,
+        parent_id: Option<&str>,
+        include_types: &[String],
+        limit: i64,
+    ) -> Result<Vec<ItemRow>, sqlx::Error> {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT * FROM items WHERE 1=1");
+        if let Some(pid) = parent_id {
+            let norm = normalize_id(pid);
+            qb.push(" AND (library_id = ")
+                .push_bind(norm.clone())
+                .push(" OR parent_id = ")
+                .push_bind(norm)
+                .push(")");
+        }
+        if !include_types.is_empty() {
+            qb.push(" AND item_type IN (");
+            let mut sep = qb.separated(", ");
+            for t in include_types {
+                sep.push_bind(t.clone());
+            }
+            qb.push(")");
+        } else {
+            qb.push(" AND item_type IN ('Movie', 'Series', 'MusicAlbum', 'Audio', 'Episode')");
+        }
+        qb.push(" ORDER BY date_created DESC LIMIT ").push_bind(limit);
+        qb.build_query_as().fetch_all(&self.pool).await
+    }
+
+    pub async fn delete_missing_paths(
+        &self,
+        library_id: &str,
+        present_paths: &[String],
+    ) -> Result<u64, sqlx::Error> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, path FROM items WHERE library_id = ? AND path IS NOT NULL")
+                .bind(library_id)
+                .fetch_all(&self.pool)
+                .await?;
+        let present: std::collections::HashSet<&str> =
+            present_paths.iter().map(|s| s.as_str()).collect();
+        let mut removed = 0u64;
+        for (id, path) in rows {
+            if !present.contains(path.as_str()) {
+                sqlx::query("DELETE FROM items WHERE id = ?")
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    // ---- Images ----
+
+    pub async fn upsert_item_image(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        path: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO item_images (item_id, image_type, path) VALUES (?, ?, ?)
+             ON CONFLICT(item_id, image_type) DO UPDATE SET path = excluded.path",
+        )
+        .bind(item_id)
+        .bind(image_type)
+        .bind(path)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_item_image(
+        &self,
+        item_id: &str,
+        image_type: &str,
+    ) -> Result<Option<ItemImageRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemImageRow>(
+            "SELECT * FROM item_images WHERE item_id = ? AND image_type = ? COLLATE NOCASE",
+        )
+        .bind(normalize_id(item_id))
+        .bind(image_type)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    pub async fn get_item_images(&self, item_id: &str) -> Result<Vec<ItemImageRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemImageRow>("SELECT * FROM item_images WHERE item_id = ?")
+            .bind(normalize_id(item_id))
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    pub async fn get_images_for_items(
+        &self,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, Vec<ItemImageRow>>, sqlx::Error> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT * FROM item_images WHERE item_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in item_ids {
+            sep.push_bind(id.clone());
+        }
+        qb.push(")");
+        let rows: Vec<ItemImageRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let mut map: HashMap<String, Vec<ItemImageRow>> = HashMap::new();
+        for row in rows {
+            map.entry(row.item_id.clone()).or_default().push(row);
+        }
+        Ok(map)
+    }
+
+    // ---- User Item Data ----
+
+    pub async fn get_user_item_data(
+        &self,
+        user_id: &str,
+        item_id: &str,
+    ) -> Result<UserItemDataRow, sqlx::Error> {
+        let uid = normalize_id(user_id);
+        let iid = normalize_id(item_id);
+        let row = sqlx::query_as::<_, UserItemDataRow>(
+            "SELECT * FROM user_item_data WHERE user_id = ? AND item_id = ?",
+        )
+        .bind(&uid)
+        .bind(&iid)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.unwrap_or_else(|| UserItemDataRow::empty(uid, iid)))
+    }
+
+    pub async fn get_user_data_for_items(
+        &self,
+        user_id: &str,
+        item_ids: &[String],
+    ) -> Result<HashMap<String, UserItemDataRow>, sqlx::Error> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let uid = normalize_id(user_id);
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT * FROM user_item_data WHERE user_id = ");
+        qb.push_bind(uid);
+        qb.push(" AND item_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in item_ids {
+            sep.push_bind(id.clone());
+        }
+        qb.push(")");
+        let rows: Vec<UserItemDataRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|r| (r.item_id.clone(), r)).collect())
+    }
+
+    pub async fn upsert_user_item_data(
+        &self,
+        data: &UserItemDataRow,
+    ) -> Result<UserItemDataRow, sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO user_item_data (user_id, item_id, played, play_count, is_favorite, playback_position_ticks, last_played_date)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+                played = excluded.played,
+                play_count = excluded.play_count,
+                is_favorite = excluded.is_favorite,
+                playback_position_ticks = excluded.playback_position_ticks,
+                last_played_date = excluded.last_played_date",
+        )
+        .bind(&data.user_id)
+        .bind(&data.item_id)
+        .bind(data.played)
+        .bind(data.play_count)
+        .bind(data.is_favorite)
+        .bind(data.playback_position_ticks)
+        .bind(&data.last_played_date)
+        .execute(&self.pool)
+        .await?;
+        self.get_user_item_data(&data.user_id, &data.item_id).await
+    }
+
+    pub async fn set_item_played(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        played: bool,
+    ) -> Result<UserItemDataRow, sqlx::Error> {
+        let mut data = self.get_user_item_data(user_id, item_id).await?;
+        data.played = played;
+        if played {
+            data.play_count = (data.play_count + 1).max(1);
+            data.playback_position_ticks = 0;
+            data.last_played_date = Some(Utc::now().to_rfc3339());
+        }
+        self.upsert_user_item_data(&data).await
+    }
+
+    pub async fn set_item_favorite(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        is_favorite: bool,
+    ) -> Result<UserItemDataRow, sqlx::Error> {
+        let mut data = self.get_user_item_data(user_id, item_id).await?;
+        data.is_favorite = is_favorite;
+        self.upsert_user_item_data(&data).await
+    }
+
+    pub async fn update_playback_position(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        position_ticks: i64,
+        runtime_ticks: Option<i64>,
+    ) -> Result<UserItemDataRow, sqlx::Error> {
+        let mut data = self.get_user_item_data(user_id, item_id).await?;
+        data.last_played_date = Some(Utc::now().to_rfc3339());
+        if let Some(rt) = runtime_ticks
+            && rt > 0
+            && position_ticks * 100 >= rt * 90
+        {
+            data.played = true;
+            data.play_count = (data.play_count + 1).max(1);
+            data.playback_position_ticks = 0;
+            return self.upsert_user_item_data(&data).await;
+        }
+        data.playback_position_ticks = position_ticks;
+        self.upsert_user_item_data(&data).await
+    }
+
+    pub async fn list_resume_items(
+        &self,
+        user_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ItemRow>, sqlx::Error> {
+        let uid = normalize_id(user_id);
+        sqlx::query_as::<_, ItemRow>(
+            "SELECT i.* FROM items i
+             INNER JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ?
+             WHERE u.playback_position_ticks > 0 AND u.played = 0
+             ORDER BY u.last_played_date DESC
+             LIMIT ?",
+        )
+        .bind(uid)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+    }
+}
+
+fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
+    if let Some(ref lib_id) = q.library_id {
+        qb.push(" AND i.library_id = ")
+            .push_bind(normalize_id(lib_id));
+    }
+    if let Some(ref parent_id) = q.parent_id {
+        let norm = normalize_id(parent_id);
+        if q.recursive {
+            qb.push(" AND (i.library_id = ")
+                .push_bind(norm.clone())
+                .push(" OR i.parent_id = ")
+                .push_bind(norm.clone())
+                .push(" OR i.series_id = ")
+                .push_bind(norm.clone())
+                .push(" OR i.season_id = ")
+                .push_bind(norm.clone())
+                .push(" OR i.album_id = ")
+                .push_bind(norm)
+                .push(")");
+        } else {
+            qb.push(" AND (i.parent_id = ")
+                .push_bind(norm.clone())
+                .push(" OR (i.parent_id IS NULL AND i.library_id = ")
+                .push_bind(norm)
+                .push("))");
+        }
+    }
+    if !q.include_item_types.is_empty() {
+        qb.push(" AND i.item_type IN (");
+        let mut sep = qb.separated(", ");
+        for t in &q.include_item_types {
+            sep.push_bind(t.clone());
+        }
+        qb.push(")");
+    }
+    if !q.exclude_item_types.is_empty() {
+        qb.push(" AND i.item_type NOT IN (");
+        let mut sep = qb.separated(", ");
+        for t in &q.exclude_item_types {
+            sep.push_bind(t.clone());
+        }
+        qb.push(")");
+    }
+    if let Some(ref term) = q.search_term
+        && !term.is_empty()
+    {
+        let pattern = format!("%{}%", term);
+        qb.push(" AND (i.name LIKE ")
+            .push_bind(pattern.clone())
+            .push(" COLLATE NOCASE OR i.original_title LIKE ")
+            .push_bind(pattern)
+            .push(" COLLATE NOCASE)");
+    }
+    if let Some(ref sid) = q.series_id {
+        qb.push(" AND i.series_id = ").push_bind(normalize_id(sid));
+    }
+    if let Some(ref sid) = q.season_id {
+        qb.push(" AND i.season_id = ").push_bind(normalize_id(sid));
+    }
+    if let Some(ref aid) = q.album_id {
+        qb.push(" AND i.album_id = ").push_bind(normalize_id(aid));
+    }
+    if let Some(fav) = q.is_favorite {
+        if fav {
+            qb.push(" AND COALESCE(u.is_favorite, 0) = 1");
+        } else {
+            qb.push(" AND COALESCE(u.is_favorite, 0) = 0");
+        }
+    }
+    if let Some(played) = q.is_played {
+        if played {
+            qb.push(" AND COALESCE(u.played, 0) = 1");
+        } else {
+            qb.push(" AND COALESCE(u.played, 0) = 0");
+        }
+    }
+    for genre in &q.genres {
+        let pattern = format!("%\"{}\"%", genre);
+        qb.push(" AND i.genres_json LIKE ")
+            .push_bind(pattern)
+            .push(" COLLATE NOCASE");
+    }
+    if !q.years.is_empty() {
+        qb.push(" AND i.production_year IN (");
+        let mut sep = qb.separated(", ");
+        for y in &q.years {
+            sep.push_bind(*y);
+        }
+        qb.push(")");
+    }
+}

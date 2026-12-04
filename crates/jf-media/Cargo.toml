@@ -1,0 +1,19 @@
+[package]
+name = "jf-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+ffmpeg-next.workspace = true
+http.workspace = true
+jf-model.workspace = true
+jf-naming.workspace = true
+mime_guess.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
