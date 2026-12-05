@@ -549,7 +549,9 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
         },
         None => html! {
             <div class="jf-player-root">
-                <div style="color:#a8a8a8;">{"Loading media..."}</div>
+                <div class="jf-player-spinner-wrap" role="status" aria-label="Loading media">
+                    <div class="jf-player-spinner" />
+                </div>
             </div>
         },
     }

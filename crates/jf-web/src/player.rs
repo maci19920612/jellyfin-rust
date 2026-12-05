@@ -296,6 +296,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             .unwrap_or(0.0)
     });
     let is_paused = use_state(|| false);
+    let is_buffering = use_state(|| true);
     let volume = use_state(|| 1.0_f64);
     let muted = use_state(|| false);
     let playback_rate = use_state(|| 1.0_f64);
@@ -419,6 +420,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
         *base_offset,
         *audio_idx,
     );
+
+    // Show loading spinner whenever a new stream URL begins loading
+    {
+        let is_buffering = is_buffering.clone();
+        use_effect_with(stream_url.clone(), move |_| {
+            is_buffering.set(true);
+            || ()
+        });
+    }
 
     let subtitle_streams: Vec<MediaStreamDto> = streams
         .iter()
@@ -802,6 +812,45 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let is_paused = is_paused.clone();
                     move |_| is_paused.set(true)
                 })}
+                onloadstart={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    move |_| is_buffering.set(true)
+                })}
+                onwaiting={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    move |_| is_buffering.set(true)
+                })}
+                onstalled={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    move |_| is_buffering.set(true)
+                })}
+                onseeking={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    move |_| is_buffering.set(true)
+                })}
+                oncanplay={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    move |_| is_buffering.set(false)
+                })}
+                onplaying={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    move |_| is_buffering.set(false)
+                })}
+                onseeked={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && v.ready_state() >= 3
+                        {
+                            is_buffering.set(false);
+                        }
+                    }
+                })}
+                onerror={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    move |_| is_buffering.set(false)
+                })}
                 onclick={Callback::from({
                     let toggle_play = toggle_play.clone();
                     let open_menu = open_menu.clone();
@@ -852,6 +901,18 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     }
                 }
             </video>
+
+            {
+                if *is_buffering {
+                    html! {
+                        <div class="jf-player-spinner-wrap" role="status" aria-label="Loading stream">
+                            <div class="jf-player-spinner" />
+                        </div>
+                    }
+                } else {
+                    html! {}
+                }
+            }
 
             <div class={classes!("jf-osd-top", osd_cls)}>
                 <button class="jf-osd-title-btn" onclick={Callback::from({
