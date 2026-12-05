@@ -1,5 +1,7 @@
 /target
 /data
+/app_data
+/media
 /crates/jf-web/dist
 /crates/jf-web/target
 .DS_Store
