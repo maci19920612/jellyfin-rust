@@ -2334,6 +2334,72 @@ input, select { font: inherit; color: var(--text); }
   line-height: 1.45;
 }
 
+/* Directory Chooser (official Jellyfin media volume browser) */
+.jf-dir-chooser {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.jf-dir-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--accent, #00a4dc);
+}
+
+.jf-dir-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.jf-dir-input {
+  flex: 1;
+  border: 1.5px solid var(--accent, #00a4dc);
+  background: #252525;
+}
+
+.jf-dir-list {
+  background: #252525;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  overflow-y: auto;
+  max-height: 240px;
+}
+
+.jf-dir-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  font-size: 13.5px;
+  color: #e4e4e4;
+  text-align: left;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  transition: background 0.14s;
+}
+
+.jf-dir-row:last-child {
+  border-bottom: none;
+}
+
+.jf-dir-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.jf-dir-arrow {
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 15px;
+}
+
+.jf-dir-empty {
+  padding: 14px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
 .jf-admin-table-shell {
   background: #1a1a1a;
   border: 1px solid rgba(255, 255, 255, 0.08);

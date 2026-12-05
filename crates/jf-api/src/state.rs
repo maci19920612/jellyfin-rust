@@ -16,6 +16,7 @@ use crate::ws::WsHub;
 pub struct AppState {
     pub db: Db,
     pub data_dir: PathBuf,
+    pub media_dir: PathBuf,
     pub server_version: String,
     pub transcode: TranscodeManager,
     pub ws_hub: WsHub,
@@ -40,6 +41,7 @@ impl AppState {
         Self {
             db,
             data_dir,
+            media_dir: PathBuf::from("/"),
             server_version: "10.10.0".to_string(),
             transcode: TranscodeManager::new(transcode_dir, hwaccel),
             ws_hub: WsHub::new(),
@@ -48,6 +50,11 @@ impl AppState {
             tmdb_api_key,
             scan_in_progress: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_media_dir(mut self, media_dir: PathBuf) -> Self {
+        self.media_dir = media_dir;
+        self
     }
 
     pub fn trigger_library_scan(&self) -> bool {

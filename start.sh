@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${JF_PORT:-8096}"
-DATA_DIR="${JF_DATA_DIR:-$ROOT_DIR/data}"
+DATA_DIR="${JF_DATA_DIR:-$ROOT_DIR/app_data}"
 MEDIA_DIR="${JF_MEDIA_DIR:-$HOME/Downloads}"
 HWACCEL="${JF_HWACCEL:-videotoolbox}"
 
@@ -20,6 +20,7 @@ echo "==> Starting Jellyfin Rust server on http://127.0.0.1:${PORT} ..."
   --host 0.0.0.0 \
   --port "$PORT" \
   --data-dir "$DATA_DIR" \
+  --media-dir "$MEDIA_DIR" \
   --web-dir "$ROOT_DIR/crates/jf-web/dist" \
   --hwaccel "$HWACCEL" \
   --enable-dlna &

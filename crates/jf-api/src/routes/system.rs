@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/Localization/Countries", get(countries))
         .route("/Environment/Drives", get(drives))
         .route("/Environment/DirectoryContents", get(directory_contents))
+        .route("/Environment/ParentPath", get(parent_path))
 }
 
 async fn health() -> &'static str {
@@ -364,38 +365,122 @@ struct FsEntryDto {
     entry_type: String,
 }
 
-async fn drives(_auth: AuthUser) -> Json<Vec<FsEntryDto>> {
-    Json(vec![FsEntryDto {
-        name: "/".to_string(),
-        path: "/".to_string(),
-        entry_type: "Directory".to_string(),
-    }])
+fn canonical_media_root(state: &AppState) -> std::path::PathBuf {
+    std::fs::canonicalize(&state.media_dir).unwrap_or_else(|_| state.media_dir.clone())
 }
 
-#[derive(Debug, Deserialize)]
+async fn drives(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<FsEntryDto>>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let root = canonical_media_root(&state);
+    let root_str = root.to_string_lossy().to_string();
+    let mut entries = vec![FsEntryDto {
+        name: root_str.clone(),
+        path: root_str,
+        entry_type: "Directory".to_string(),
+    }];
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        let mut subdirs: Vec<FsEntryDto> = rd
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    let fname = e.file_name().to_string_lossy().to_string();
+                    if fname.starts_with('.') {
+                        return None;
+                    }
+                    let full = p.to_string_lossy().to_string();
+                    Some(FsEntryDto {
+                        name: full.clone(),
+                        path: full,
+                        entry_type: "Directory".to_string(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        subdirs.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+        entries.extend(subdirs);
+    }
+    Ok(Json(entries))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DirQuery {
+    #[serde(default)]
     path: String,
+    #[serde(default, alias = "includeFiles")]
+    include_files: bool,
 }
 
 async fn directory_contents(
     auth: AuthUser,
+    State(state): State<AppState>,
     Query(q): Query<DirQuery>,
 ) -> Result<Json<Vec<FsEntryDto>>, ApiError> {
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    let root = canonical_media_root(&state);
+    let requested = if q.path.trim().is_empty() {
+        root.clone()
+    } else {
+        std::path::PathBuf::from(q.path.trim())
+    };
+    let canon_target = std::fs::canonicalize(&requested)
+        .map_err(|_| ApiError::NotFound(format!("Directory {} not found", requested.display())))?;
+    if !canon_target.starts_with(&root) {
+        return Err(ApiError::Forbidden);
+    }
+
     let mut entries = Vec::new();
-    let rd = std::fs::read_dir(&q.path)
-        .map_err(|_| ApiError::NotFound(format!("Directory {} not found", q.path)))?;
+    let rd = std::fs::read_dir(&canon_target)
+        .map_err(|_| ApiError::NotFound(format!("Directory {} not found", canon_target.display())))?;
     for e in rd.filter_map(Result::ok) {
         let p = e.path();
-        let entry_type = if p.is_dir() { "Directory" } else { "File" };
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_dir = p.is_dir();
+        if !is_dir && !q.include_files {
+            continue;
+        }
         entries.push(FsEntryDto {
-            name: e.file_name().to_string_lossy().to_string(),
+            name,
             path: p.to_string_lossy().to_string(),
-            entry_type: entry_type.to_string(),
+            entry_type: if is_dir { "Directory" } else { "File" }.to_string(),
         });
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     Ok(Json(entries))
+}
+
+async fn parent_path(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DirQuery>,
+) -> Result<Json<Option<String>>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let root = canonical_media_root(&state);
+    let requested = std::path::PathBuf::from(q.path.trim());
+    let Ok(canon) = std::fs::canonicalize(&requested) else {
+        return Ok(Json(None));
+    };
+    if canon == root || !canon.starts_with(&root) {
+        return Ok(Json(None));
+    }
+    let parent = canon
+        .parent()
+        .filter(|p| p.starts_with(&root))
+        .map(|p| p.to_string_lossy().to_string());
+    Ok(Json(parent))
 }

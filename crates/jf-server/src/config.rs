@@ -19,9 +19,13 @@ pub struct CliArgs {
     #[arg(long, env = "JF_PORT")]
     pub port: Option<u16>,
 
-    /// Directory for database, images, plugins, and transcode cache
+    /// Directory for database, images, plugins, and transcode cache (app_data)
     #[arg(long, env = "JF_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
+
+    /// Read-only root directory for user media volumes
+    #[arg(long, env = "JF_MEDIA_DIR")]
+    pub media_dir: Option<PathBuf>,
 
     /// Directory containing compiled Rust WASM web frontend (dist/)
     #[arg(long, env = "JF_WEB_DIR")]
@@ -46,6 +50,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub data_dir: PathBuf,
+    pub media_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub hwaccel: String,
     pub tmdb_api_key: Option<String>,
@@ -57,7 +62,8 @@ impl Default for ServerConfig {
         Self {
             host: "0.0.0.0".to_string(),
             port: 8096,
-            data_dir: PathBuf::from("./data"),
+            data_dir: PathBuf::from("./app_data"),
+            media_dir: PathBuf::from("./media"),
             web_dir: None,
             hwaccel: "none".to_string(),
             tmdb_api_key: None,
@@ -82,6 +88,9 @@ impl ServerConfig {
         }
         if let Some(data_dir) = &args.data_dir {
             cfg.data_dir = data_dir.clone();
+        }
+        if let Some(media_dir) = &args.media_dir {
+            cfg.media_dir = media_dir.clone();
         }
         if let Some(web_dir) = &args.web_dir {
             cfg.web_dir = Some(web_dir.clone());

@@ -50,7 +50,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.data_dir.clone(),
         hwaccel,
         cfg.tmdb_api_key.clone(),
-    );
+    )
+    .with_media_dir(cfg.media_dir.clone());
 
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);
@@ -78,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
         server_id = %server_id,
         hwaccel = ?hwaccel,
         data_dir = %cfg.data_dir.display(),
+        media_dir = %cfg.media_dir.display(),
         "Jellyfin Rust server listening"
     );
 

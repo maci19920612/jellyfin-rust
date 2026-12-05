@@ -335,6 +335,191 @@ struct CountsState {
     episodes: i64,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+struct FsEntryDto {
+    name: String,
+    path: String,
+    #[serde(rename = "Type", default)]
+    entry_type: String,
+}
+
+#[derive(Properties, PartialEq)]
+struct DirectoryChooserProps {
+    auth: SessionAuth,
+    value: String,
+    on_change: Callback<String>,
+}
+
+#[function_component(DirectoryChooser)]
+fn directory_chooser(props: &DirectoryChooserProps) -> Html {
+    let entries = use_state(Vec::<FsEntryDto>::new);
+    let parent = use_state(|| Option::<String>::None);
+    let browse_error = use_state(|| Option::<String>::None);
+
+    let load_dir = {
+        let auth = props.auth.clone();
+        let entries = entries.clone();
+        let parent = parent.clone();
+        let browse_error = browse_error.clone();
+        Callback::from(move |path: String| {
+            let auth = auth.clone();
+            let entries = entries.clone();
+            let parent = parent.clone();
+            let browse_error = browse_error.clone();
+            spawn_local(async move {
+                browse_error.set(None);
+                if path.trim().is_empty() {
+                    parent.set(None);
+                    match api::get_json::<Vec<FsEntryDto>>("/Environment/Drives", Some(&auth.token))
+                        .await
+                    {
+                        Ok(list) => entries.set(list),
+                        Err(e) => browse_error.set(Some(e)),
+                    }
+                } else {
+                    let enc = js_sys::encode_uri_component(&path);
+                    let url = format!("/Environment/DirectoryContents?path={enc}&includeDirectories=true");
+                    let p_url = format!("/Environment/ParentPath?path={enc}");
+                    match api::get_json::<Vec<FsEntryDto>>(&url, Some(&auth.token)).await {
+                        Ok(list) => {
+                            entries.set(list);
+                            let p = api::get_json::<Option<String>>(&p_url, Some(&auth.token))
+                                .await
+                                .ok()
+                                .flatten();
+                            parent.set(p);
+                        }
+                        Err(e) => browse_error.set(Some(e)),
+                    }
+                }
+            });
+        })
+    };
+
+    // Initial load of top-level media volume drives/folders
+    {
+        let load_dir = load_dir.clone();
+        let initial = props.value.clone();
+        use_effect_with((), move |_| {
+            load_dir.emit(initial);
+            || ()
+        });
+    }
+
+    let cur_val = props.value.clone();
+
+    html! {
+        <div class="jf-dir-chooser">
+            <label class="jf-dir-label">{"Folder"}</label>
+            <div class="jf-dir-input-row">
+                <input
+                    type="text"
+                    class="jf-input jf-dir-input"
+                    placeholder="Select or enter a folder in the media volume"
+                    value={cur_val.clone()}
+                    oninput={Callback::from({
+                        let on_change = props.on_change.clone();
+                        move |e: InputEvent| {
+                            let i: HtmlInputElement = e.target_unchecked_into();
+                            on_change.emit(i.value());
+                        }
+                    })}
+                />
+                <button
+                    type="button"
+                    class="jf-icon-btn"
+                    title="Browse folder"
+                    onclick={Callback::from({
+                        let load_dir = load_dir.clone();
+                        let val = cur_val.clone();
+                        move |_| load_dir.emit(val.clone())
+                    })}
+                >{icons::search(19)}</button>
+            </div>
+
+            {
+                if let Some(err) = (*browse_error).clone() {
+                    html! { <div class="jf-field-help" style="color:#ef5350;">{err}</div> }
+                } else {
+                    html! {}
+                }
+            }
+
+            <div class="jf-dir-list">
+                {
+                    if let Some(p) = (*parent).clone() {
+                        let on_change = props.on_change.clone();
+                        let load_dir = load_dir.clone();
+                        html! {
+                            <button
+                                type="button"
+                                class="jf-dir-row"
+                                onclick={Callback::from(move |_| {
+                                    on_change.emit(p.clone());
+                                    load_dir.emit(p.clone());
+                                })}
+                            >
+                                <span>{".."}</span>
+                                <span class="jf-dir-arrow">{"→"}</span>
+                            </button>
+                        }
+                    } else if !cur_val.trim().is_empty() {
+                        let on_change = props.on_change.clone();
+                        let load_dir = load_dir.clone();
+                        html! {
+                            <button
+                                type="button"
+                                class="jf-dir-row"
+                                onclick={Callback::from(move |_| {
+                                    on_change.emit(String::new());
+                                    load_dir.emit(String::new());
+                                })}
+                            >
+                                <span>{".. (Media Volumes)"}</span>
+                                <span class="jf-dir-arrow">{"→"}</span>
+                            </button>
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
+                {
+                    if entries.is_empty() {
+                        html! { <div class="jf-dir-empty">{"No subfolders in this directory."}</div> }
+                    } else {
+                        html! {
+                            for entries.iter().map(|entry| {
+                                let p = entry.path.clone();
+                                let label = if entry.name.starts_with('/') {
+                                    entry.name.clone()
+                                } else {
+                                    entry.path.clone()
+                                };
+                                let on_change = props.on_change.clone();
+                                let load_dir = load_dir.clone();
+                                html! {
+                                    <button
+                                        type="button"
+                                        class="jf-dir-row"
+                                        onclick={Callback::from(move |_| {
+                                            on_change.emit(p.clone());
+                                            load_dir.emit(p.clone());
+                                        })}
+                                    >
+                                        <span>{label}</span>
+                                        <span class="jf-dir-arrow">{"→"}</span>
+                                    </button>
+                                }
+                            })
+                        }
+                    }
+                }
+            </div>
+        </div>
+    }
+}
+
 #[derive(Properties, PartialEq)]
 pub struct AdminDashboardProps {
     pub auth: SessionAuth,
@@ -2139,22 +2324,14 @@ fn render_libraries(
                                             })}
                                         />
                                     </div>
-                                    <div class="jf-field">
-                                        <label>{"Folders"}</label>
-                                        <input
-                                            class="jf-input"
-                                            placeholder="Folder path (e.g. /Users/.../Downloads)"
-                                            value={(**lib_path).clone()}
-                                            oninput={Callback::from({
-                                                let lib_path = lib_path.clone();
-                                                move |e: InputEvent| {
-                                                    let i: HtmlInputElement = e.target_unchecked_into();
-                                                    lib_path.set(i.value());
-                                                }
-                                            })}
-                                        />
-                                        <div class="jf-field-help">{"Add a folder path on the server containing media for this library."}</div>
-                                    </div>
+                                    <DirectoryChooser
+                                        auth={auth.clone()}
+                                        value={(**lib_path).clone()}
+                                        on_change={Callback::from({
+                                            let lib_path = lib_path.clone();
+                                            move |v: String| lib_path.set(v)
+                                        })}
+                                    />
                                 </div>
                                 <div class="jf-admin-lib-modal-foot">
                                     <button type="submit" class="jf-btn jf-btn-primary" style="min-width:140px;justify-content:center;">{"OK"}</button>
@@ -2445,21 +2622,18 @@ fn render_library_settings_modal(
                     {
                         if **show_add_folder_input {
                             html! {
-                                <div class="jf-inline-form" style="margin:10px 0;">
-                                    <input
-                                        class="jf-input"
-                                        style="flex:1;"
-                                        placeholder="Enter folder path..."
+                                <div style="margin:10px 0 14px;display:flex;flex-direction:column;gap:10px;">
+                                    <DirectoryChooser
+                                        auth={auth.clone()}
                                         value={(**new_folder_path).clone()}
-                                        oninput={Callback::from({
+                                        on_change={Callback::from({
                                             let new_folder_path = new_folder_path.clone();
-                                            move |e: InputEvent| {
-                                                let i: HtmlInputElement = e.target_unchecked_into();
-                                                new_folder_path.set(i.value());
-                                            }
+                                            move |v: String| new_folder_path.set(v)
                                         })}
                                     />
-                                    <button type="button" class="jf-btn jf-btn-primary" onclick={on_add_folder}>{"Add"}</button>
+                                    <div style="display:flex;justify-content:flex-end;">
+                                        <button type="button" class="jf-btn jf-btn-primary" onclick={on_add_folder}>{"Add Selected Folder"}</button>
+                                    </div>
                                 </div>
                             }
                         } else {

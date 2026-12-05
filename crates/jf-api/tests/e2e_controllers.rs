@@ -1332,3 +1332,107 @@ async fn image_etag_304_and_invalidation_on_change_e2e() {
     let tag2 = dto2["ImageTags"]["Primary"].as_str().unwrap().to_string();
     assert_ne!(tag1, tag2);
 }
+
+#[tokio::test]
+async fn media_volume_directory_browser_and_readonly_isolation_e2e() {
+    let base = std::env::temp_dir().join(format!(
+        "jf_e2e_media_vol_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let app_data = base.join("app_data");
+    let media_dir = base.join("media");
+    let movies_dir = media_dir.join("movies");
+    let shows_dir = media_dir.join("tvshows");
+    let nested_show = shows_dir.join("The Boys");
+    std::fs::create_dir_all(&app_data).unwrap();
+    std::fs::create_dir_all(&movies_dir).unwrap();
+    std::fs::create_dir_all(&nested_show).unwrap();
+
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let state = AppState::new(db, app_data.clone()).with_media_dir(media_dir.clone());
+    let app = build_router(state.clone());
+    let h = TestHarness {
+        app,
+        state,
+        tmp_dir: base.clone(),
+    };
+    let (token, _) = h.complete_setup_and_login().await;
+
+    // 1. GET /Environment/Drives lists media_dir root + top-level subfolders (movies, tvshows)
+    let (st, drives) = h
+        .json_req(Method::GET, "/Environment/Drives", Some(&token), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let drive_paths: Vec<String> = drives
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["Path"].as_str().unwrap().to_string())
+        .collect();
+    let canon_media = std::fs::canonicalize(&media_dir).unwrap();
+    let canon_movies = std::fs::canonicalize(&movies_dir).unwrap();
+    let canon_shows = std::fs::canonicalize(&shows_dir).unwrap();
+    assert!(drive_paths.contains(&canon_media.to_string_lossy().to_string()));
+    assert!(drive_paths.contains(&canon_movies.to_string_lossy().to_string()));
+    assert!(drive_paths.contains(&canon_shows.to_string_lossy().to_string()));
+
+    // 2. GET /Environment/DirectoryContents drills into tvshows -> finds "The Boys"
+    let shows_qs = canon_shows.to_string_lossy().replace(' ', "%20");
+    let (st, contents) = h
+        .json_req(
+            Method::GET,
+            &format!("/Environment/DirectoryContents?path={shows_qs}&includeDirectories=true"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(contents[0]["Name"], "The Boys");
+
+    // 3. GET /Environment/ParentPath returns media_dir for tvshows, and null at media_dir root
+    let (st, parent) = h
+        .json_req(
+            Method::GET,
+            &format!("/Environment/ParentPath?path={shows_qs}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(parent.as_str(), Some(canon_media.to_string_lossy().as_ref()));
+
+    let media_qs = canon_media.to_string_lossy().replace(' ', "%20");
+    let (st, root_parent) = h
+        .json_req(
+            Method::GET,
+            &format!("/Environment/ParentPath?path={media_qs}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(root_parent.is_null());
+
+    // 4. Attempting to browse outside media_dir (e.g. app_data) is rejected with 403 Forbidden
+    let app_qs = std::fs::canonicalize(&app_data)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let (st, _) = h
+        .json_req(
+            Method::GET,
+            &format!("/Environment/DirectoryContents?path={app_qs}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Verify nothing was written inside media_dir (strictly read-only!)
+    let media_entries: Vec<_> = std::fs::read_dir(&media_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(media_entries.len(), 2);
+}
