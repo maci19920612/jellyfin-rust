@@ -6,6 +6,7 @@ use axum::routing::get;
 use axum::Router;
 use http::{header, StatusCode};
 use jf_db::ItemQuery;
+use jf_metadata::TvMazeProvider;
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -42,9 +43,26 @@ async fn serve_image(
         }
     }
 
+    let norm_id = jf_db::normalize_id(item_id);
+
+    // For Series and Season Primary covers, fetch official 2:3 poster artwork (and backfill
+    // overview/genres/rating/year) via TVMaze before falling back to video frame thumbnails.
+    if image_type.eq_ignore_ascii_case("Primary")
+        && let Some(bytes) = try_fetch_series_or_season_poster(state, &norm_id).await
+    {
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/jpeg".to_string()),
+                (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+
     // Native libav* JPEG thumbnail fallback for Primary / Backdrop images
     if image_type.eq_ignore_ascii_case("Primary") || image_type.eq_ignore_ascii_case("Backdrop") {
-        let norm_id = jf_db::normalize_id(item_id);
         let thumb_path = state.data_dir.join("thumbs").join(format!("{norm_id}.jpg"));
         if !thumb_path.is_file()
             && let Some(video_path) = resolve_video_path_for_thumb(state, &norm_id).await?
@@ -69,6 +87,72 @@ async fn serve_image(
     Err(ApiError::NotFound(format!(
         "Image {image_type} for {item_id} not found"
     )))
+}
+
+async fn try_fetch_series_or_season_poster(state: &AppState, norm_id: &str) -> Option<Vec<u8>> {
+    let mut item = state.db.get_item_by_id(norm_id).await.ok()??;
+    if item.item_type != "Series" && item.item_type != "Season" {
+        return None;
+    }
+
+    let poster_dir = state.data_dir.join("posters");
+    let poster_path = poster_dir.join(format!("{norm_id}.jpg"));
+    if poster_path.is_file()
+        && let Ok(bytes) = tokio::fs::read(&poster_path).await
+    {
+        return Some(bytes);
+    }
+
+    let series_name = if item.item_type == "Series" {
+        item.name.clone()
+    } else {
+        item.series_name.clone().unwrap_or_else(|| item.name.clone())
+    };
+
+    let provider = TvMazeProvider::new();
+    let show = provider.fetch_show(&series_name).await?;
+
+    // Backfill Series metadata if missing
+    if item.item_type == "Series" {
+        let mut changed = false;
+        if item.overview.is_none() && show.overview.is_some() {
+            item.overview = show.overview.clone();
+            changed = true;
+        }
+        if item.production_year.is_none() && show.premiered_year.is_some() {
+            item.production_year = show.premiered_year;
+            changed = true;
+        }
+        if item.community_rating.is_none() && show.rating.is_some() {
+            item.community_rating = show.rating;
+            changed = true;
+        }
+        if item.genres_json == "[]" && !show.genres.is_empty() {
+            item.genres_json = serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
+            changed = true;
+        }
+        if changed {
+            let _ = state.db.upsert_item(&item).await;
+        }
+    }
+
+    let url = if item.item_type == "Season" {
+        item.index_number
+            .and_then(|n| show.season_posters.get(&n))
+            .or(show.poster_url.as_ref())
+    } else {
+        show.poster_url.as_ref()
+    }?;
+
+    let bytes = provider.download_image(url).await?;
+    let _ = tokio::fs::create_dir_all(&poster_dir).await;
+    if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
+        let _ = state
+            .db
+            .upsert_item_image(norm_id, "Primary", &poster_path.to_string_lossy())
+            .await;
+    }
+    Some(bytes)
 }
 
 async fn resolve_video_path_for_thumb(

@@ -220,3 +220,141 @@ impl MusicBrainzProvider {
             .collect())
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct TvMazeShowMetadata {
+    pub name: String,
+    pub overview: Option<String>,
+    pub premiered_year: Option<i32>,
+    pub rating: Option<f64>,
+    pub genres: Vec<String>,
+    pub poster_url: Option<String>,
+    pub season_posters: HashMap<i32, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeImage {
+    original: Option<String>,
+    medium: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeRating {
+    average: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeSeason {
+    number: Option<i32>,
+    image: Option<TvMazeImage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeEmbedded {
+    #[serde(default)]
+    seasons: Vec<TvMazeSeason>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeShowResponse {
+    name: String,
+    summary: Option<String>,
+    premiered: Option<String>,
+    #[serde(default)]
+    genres: Vec<String>,
+    rating: Option<TvMazeRating>,
+    image: Option<TvMazeImage>,
+    #[serde(rename = "_embedded")]
+    embedded: Option<TvMazeEmbedded>,
+}
+
+/// Zero-config public TV metadata & cover art provider (TVMaze API).
+#[derive(Clone)]
+pub struct TvMazeProvider {
+    client: Client,
+}
+
+impl Default for TvMazeProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TvMazeProvider {
+    pub fn new() -> Self {
+        let client = Client::builder()
+            .user_agent("JellyfinRust/0.1")
+            .timeout(std::time::Duration::from_secs(6))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        Self { client }
+    }
+
+    pub async fn fetch_show(&self, series_name: &str) -> Option<TvMazeShowMetadata> {
+        let resp = self
+            .client
+            .get("https://api.tvmaze.com/singlesearch/shows")
+            .query(&[("q", series_name), ("embed", "seasons")])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let show: TvMazeShowResponse = resp.json().await.ok()?;
+        let poster_url = show
+            .image
+            .and_then(|img| img.original.or(img.medium));
+        let mut season_posters = HashMap::new();
+        if let Some(emb) = show.embedded {
+            for s in emb.seasons {
+                if let (Some(num), Some(url)) = (
+                    s.number,
+                    s.image.and_then(|img| img.original.or(img.medium)),
+                ) {
+                    season_posters.insert(num, url);
+                }
+            }
+        }
+        let premiered_year = show
+            .premiered
+            .and_then(|d| d.get(0..4)?.parse::<i32>().ok());
+        let overview = show.summary.map(|s| strip_html(&s)).filter(|s| !s.is_empty());
+
+        Some(TvMazeShowMetadata {
+            name: show.name,
+            overview,
+            premiered_year,
+            rating: show.rating.and_then(|r| r.average),
+            genres: show.genres,
+            poster_url,
+            season_posters,
+        })
+    }
+
+    pub async fn download_image(&self, url: &str) -> Option<Vec<u8>> {
+        let resp = self.client.get(url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        if bytes.len() < 128 {
+            return None;
+        }
+        Some(bytes.to_vec())
+    }
+}
+
+fn strip_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
