@@ -18,14 +18,31 @@ fn svg_icon(path: &'static str, size: u32) -> Html {
 
 pub fn jellyfin_logo(size: u32) -> Html {
     html! {
-        <svg width={size.to_string()} height={size.to_string()} viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <svg
+            width={size.to_string()}
+            height={size.to_string()}
+            viewBox="0 0 512 512"
+            fill="none"
+            aria-hidden="true"
+            style="display:block;flex-shrink:0;"
+        >
             <defs>
-                <linearGradient id="jfBrandGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#aa5cc3"/>
-                    <stop offset="100%" stop-color="#00a4dc"/>
+                <linearGradient id="jfRustBrandGrad" x1="110" y1="60" x2="410" y2="460" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#FFAE34"/>
+                    <stop offset="52%" stop-color="#F75C03"/>
+                    <stop offset="100%" stop-color="#C83200"/>
                 </linearGradient>
             </defs>
-            <path d="M32 6C21 6 6 44 11 53C16 62 48 62 53 53C58 44 43 6 32 6ZM32 45C27 45 22 41 25 35C28 29 31 20 32 20C33 20 36 29 39 35C42 41 37 45 32 45Z" fill="url(#jfBrandGrad)"/>
+            <path
+                fill-rule="evenodd"
+                clip-rule="evenodd"
+                d="M256 26C188 26 20 340 54 416C88 492 424 492 458 416C492 340 324 26 256 26ZM256 132C216 132 108 334 130 380C152 426 360 426 382 380C404 334 296 132 256 132Z"
+                fill="url(#jfRustBrandGrad)"
+            />
+            <path
+                d="M256 226C235 226 178 332 190 356C202 380 310 380 322 356C334 332 277 226 256 226Z"
+                fill="url(#jfRustBrandGrad)"
+            />
         </svg>
     }
 }
