@@ -256,3 +256,15 @@ pub fn arrow_down(size: u32) -> Html {
         </svg>
     }
 }
+
+pub fn library_icon(collection_type: Option<&str>, size: u32) -> Html {
+    match collection_type.unwrap_or("") {
+        "movies" => movie(size),
+        "tvshows" => tv(size),
+        "music" => music_note(size),
+        "homevideos" | "photos" => image_icon(size),
+        "musicvideos" => movie(size),
+        "livetv" => live_tv(size),
+        _ => folder(size),
+    }
+}

@@ -2162,7 +2162,7 @@ input, select { font: inherit; color: var(--text); }
   background: #202020;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 4px;
-  overflow: hidden;
+  overflow: visible;
   cursor: pointer;
   transition: transform 0.14s, border-color 0.14s;
 }
@@ -2176,6 +2176,8 @@ input, select { font: inherit; color: var(--text); }
   height: 150px;
   background: #42b4e6;
   color: #dff4fc;
+  border-radius: 4px 4px 0 0;
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2229,15 +2231,33 @@ input, select { font: inherit; color: var(--text); }
   background: #202020;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 4px;
-  overflow: hidden;
+  overflow: visible;
   cursor: pointer;
 }
 
 .jf-admin-lib-banner {
   position: relative;
   aspect-ratio: 16 / 9;
-  background: linear-gradient(135deg, #1b3148 0%, #2a1d3d 100%);
+  background: #004f6e;
+  border-radius: 4px 4px 0 0;
   overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.jf-lib-card-teal {
+  background: #004f6e !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.jf-lib-teal-icon {
+  color: rgba(255, 255, 255, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .jf-admin-lib-banner img {

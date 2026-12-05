@@ -342,6 +342,7 @@ pub struct AdminDashboardProps {
     pub server_info: PublicSystemInfo,
     pub on_navigate: Callback<Route>,
     pub on_toast: Callback<String>,
+    pub on_libraries_changed: Callback<()>,
 }
 
 fn admin_select(
@@ -441,7 +442,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     // Modals & sub-selection states
     let show_add_lib = use_state(|| false);
     let lib_name = use_state(String::new);
-    let lib_type = use_state(|| "movies".to_string());
+    let lib_type = use_state(String::new);
     let lib_path = use_state(String::new);
     let editing_lib = use_state(|| Option::<VirtualFolderDto>::None);
     let lib_menu_open = use_state(|| Option::<String>::None);
@@ -909,6 +910,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                             &on_scan_all,
                             &save_server_config,
                             &props.on_toast,
+                            &props.on_libraries_changed,
                         ),
                         "libraries-display" => render_libraries_display(&admin_cfg, &save_server_config),
                         "libraries-metadata" => render_libraries_metadata(&general, &admin_cfg, &save_server_config),
@@ -1967,7 +1969,19 @@ fn render_libraries(
     on_scan_all: &Callback<MouseEvent>,
     save_server_config: &Callback<&'static str>,
     on_toast: &Callback<String>,
+    on_libraries_changed: &Callback<()>,
 ) -> Html {
+    let content_types: &[(&str, &str)] = &[
+        ("", ""),
+        ("movies", "Movies"),
+        ("music", "Music"),
+        ("tvshows", "Shows"),
+        ("books", "Books"),
+        ("homevideos", "Home Videos and Photos"),
+        ("musicvideos", "Music Videos"),
+        ("mixed", "Mixed Movies and Shows"),
+    ];
+
     let on_add_lib = {
         let auth = auth.clone();
         let lib_name = lib_name.clone();
@@ -1976,35 +1990,53 @@ fn render_libraries(
         let show_add_lib = show_add_lib.clone();
         let reload_tick = reload_tick.clone();
         let on_toast = on_toast.clone();
+        let on_libraries_changed = on_libraries_changed.clone();
         Callback::from(move |e: SubmitEvent| {
             e.prevent_default();
-            let auth = auth.clone();
-            let name = (*lib_name).clone();
             let ctype = (*lib_type).clone();
-            let path = (*lib_path).clone();
+            let name = lib_name.trim().to_string();
+            let path = lib_path.trim().to_string();
+            if ctype.is_empty() {
+                on_toast.emit("Please select a content type".to_string());
+                return;
+            }
+            if name.is_empty() {
+                on_toast.emit("Please enter a display name".to_string());
+                return;
+            }
+            let auth = auth.clone();
             let lib_name = lib_name.clone();
+            let lib_type = lib_type.clone();
             let lib_path = lib_path.clone();
             let show_add_lib = show_add_lib.clone();
             let reload_tick = reload_tick.clone();
             let on_toast = on_toast.clone();
+            let on_libraries_changed = on_libraries_changed.clone();
             spawn_local(async move {
                 let url = format!(
                     "/Library/VirtualFolders?name={}&collectionType={}&refreshLibrary=true",
                     js_sys::encode_uri_component(&name),
                     js_sys::encode_uri_component(&ctype),
                 );
+                let path_infos = if path.is_empty() {
+                    json!([])
+                } else {
+                    json!([{ "Path": path }])
+                };
                 match api::post_empty(
                     &url,
                     Some(&auth.token),
-                    Some(&json!({ "LibraryOptions": { "PathInfos": [{ "Path": path }] } })),
+                    Some(&json!({ "LibraryOptions": { "PathInfos": path_infos } })),
                 )
                 .await
                 {
                     Ok(_) => {
                         lib_name.set(String::new());
+                        lib_type.set(String::new());
                         lib_path.set(String::new());
                         show_add_lib.set(false);
                         reload_tick.set(*reload_tick + 1);
+                        on_libraries_changed.emit(());
                         on_toast.emit("Media library added & scanning".to_string());
                     }
                     Err(err) => on_toast.emit(format!("Add library failed: {err}")),
@@ -2020,7 +2052,7 @@ fn render_libraries(
                     class="jf-btn jf-btn-primary"
                     onclick={Callback::from({
                         let show_add_lib = show_add_lib.clone();
-                        move |_| show_add_lib.set(!*show_add_lib)
+                        move |_| show_add_lib.set(true)
                     })}
                 >{"+ Add Media Library"}</button>
                 <button class="jf-btn jf-btn-outline" onclick={on_scan_all.clone()}>
@@ -2031,59 +2063,104 @@ fn render_libraries(
             {
                 if **show_add_lib {
                     html! {
-                        <form class="jf-admin-card jf-inline-form" style="margin-bottom:22px;" onsubmit={on_add_lib}>
-                            <input
-                                class="jf-input"
-                                style="max-width:200px;"
-                                placeholder="Display name (e.g. Movies)"
-                                value={(**lib_name).clone()}
-                                oninput={Callback::from({
-                                    let lib_name = lib_name.clone();
-                                    move |e: InputEvent| {
-                                        let i: HtmlInputElement = e.target_unchecked_into();
-                                        lib_name.set(i.value());
-                                    }
-                                })}
-                            />
-                            <select
-                                class="jf-input"
-                                style="max-width:160px;"
-                                onchange={Callback::from({
-                                    let lib_type = lib_type.clone();
-                                    move |e: Event| {
-                                        let s: HtmlSelectElement = e.target_unchecked_into();
-                                        lib_type.set(s.value());
-                                    }
-                                })}
+                        <div class="jf-modal-backdrop" onclick={Callback::from({
+                            let show_add_lib = show_add_lib.clone();
+                            move |_| show_add_lib.set(false)
+                        })}>
+                            <form
+                                class="jf-admin-lib-modal"
+                                onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}
+                                onsubmit={on_add_lib}
                             >
-                                <option value="movies" selected={**lib_type == "movies"}>{"Movies"}</option>
-                                <option value="tvshows" selected={**lib_type == "tvshows"}>{"Shows"}</option>
-                                <option value="music" selected={**lib_type == "music"}>{"Music"}</option>
-                                <option value="homevideos" selected={**lib_type == "homevideos"}>{"Mixed / Photos"}</option>
-                            </select>
-                            <input
-                                class="jf-input"
-                                style="flex:1;min-width:220px;"
-                                placeholder="Folder path (e.g. /Users/.../Downloads)"
-                                value={(**lib_path).clone()}
-                                oninput={Callback::from({
-                                    let lib_path = lib_path.clone();
-                                    move |e: InputEvent| {
-                                        let i: HtmlInputElement = e.target_unchecked_into();
-                                        lib_path.set(i.value());
-                                    }
-                                })}
-                            />
-                            <button class="jf-btn jf-btn-primary" type="submit">{"Add"}</button>
-                            <button
-                                type="button"
-                                class="jf-btn jf-btn-ghost"
-                                onclick={Callback::from({
-                                    let show_add_lib = show_add_lib.clone();
-                                    move |_| show_add_lib.set(false)
-                                })}
-                            >{"Cancel"}</button>
-                        </form>
+                                <div class="jf-admin-lib-modal-head">
+                                    <button
+                                        type="button"
+                                        class="jf-icon-btn"
+                                        onclick={Callback::from({
+                                            let show_add_lib = show_add_lib.clone();
+                                            move |_| show_add_lib.set(false)
+                                        })}
+                                    >{icons::arrow_back(20)}</button>
+                                    <span>{"Add Media Library"}</span>
+                                </div>
+                                <div class="jf-admin-lib-modal-body" style="min-height:280px;">
+                                    <div class="jf-field">
+                                        <label style="color:var(--accent);">{"Content type"}</label>
+                                        <select
+                                            class="jf-input"
+                                            value={(**lib_type).clone()}
+                                            onchange={Callback::from({
+                                                let lib_type = lib_type.clone();
+                                                let lib_name = lib_name.clone();
+                                                move |e: Event| {
+                                                    let s: HtmlSelectElement = e.target_unchecked_into();
+                                                    let val = s.value();
+                                                    let default_lbl = match val.as_str() {
+                                                        "movies" => "Movies",
+                                                        "music" => "Music",
+                                                        "tvshows" => "Shows",
+                                                        "books" => "Books",
+                                                        "homevideos" => "Home Videos and Photos",
+                                                        "musicvideos" => "Music Videos",
+                                                        "mixed" => "Mixed Movies and Shows",
+                                                        _ => "",
+                                                    };
+                                                    let prev_defaults = [
+                                                        "", "Movies", "Music", "Shows", "Books",
+                                                        "Home Videos and Photos", "Music Videos",
+                                                        "Mixed Movies and Shows",
+                                                    ];
+                                                    if prev_defaults.contains(&lib_name.trim()) {
+                                                        lib_name.set(default_lbl.to_string());
+                                                    }
+                                                    lib_type.set(val);
+                                                }
+                                            })}
+                                        >
+                                            {
+                                                for content_types.iter().map(|(val, lbl)| html! {
+                                                    <option value={(*val).to_string()} selected={**lib_type == *val}>{*lbl}</option>
+                                                })
+                                            }
+                                        </select>
+                                    </div>
+                                    <div class="jf-field">
+                                        <label>{"Display name"}</label>
+                                        <input
+                                            class="jf-input"
+                                            placeholder="Display name"
+                                            value={(**lib_name).clone()}
+                                            oninput={Callback::from({
+                                                let lib_name = lib_name.clone();
+                                                move |e: InputEvent| {
+                                                    let i: HtmlInputElement = e.target_unchecked_into();
+                                                    lib_name.set(i.value());
+                                                }
+                                            })}
+                                        />
+                                    </div>
+                                    <div class="jf-field">
+                                        <label>{"Folders"}</label>
+                                        <input
+                                            class="jf-input"
+                                            placeholder="Folder path (e.g. /Users/.../Downloads)"
+                                            value={(**lib_path).clone()}
+                                            oninput={Callback::from({
+                                                let lib_path = lib_path.clone();
+                                                move |e: InputEvent| {
+                                                    let i: HtmlInputElement = e.target_unchecked_into();
+                                                    lib_path.set(i.value());
+                                                }
+                                            })}
+                                        />
+                                        <div class="jf-field-help">{"Add a folder path on the server containing media for this library."}</div>
+                                    </div>
+                                </div>
+                                <div class="jf-admin-lib-modal-foot">
+                                    <button type="submit" class="jf-btn jf-btn-primary" style="min-width:140px;justify-content:center;">{"OK"}</button>
+                                </div>
+                            </form>
+                        </div>
                     }
                 } else {
                     html! {}
@@ -2100,7 +2177,10 @@ fn render_libraries(
                             Some("tvshows") => "Shows",
                             Some("movies") => "Movies",
                             Some("music") => "Music",
-                            _ => "Mixed",
+                            Some("books") => "Books",
+                            Some("homevideos") => "Home Videos and Photos",
+                            Some("musicvideos") => "Music Videos",
+                            _ => "Mixed Movies and Shows",
                         };
                         let matched_view = views.iter().find(|v| v.name == lib.name);
                         let bg_img = matched_view
@@ -2120,6 +2200,7 @@ fn render_libraries(
                             let lib_menu_open = lib_menu_open.clone();
                             let reload_tick = reload_tick.clone();
                             let on_toast = on_toast.clone();
+                            let on_libraries_changed = on_libraries_changed.clone();
                             Callback::from(move |e: MouseEvent| {
                                 e.stop_propagation();
                                 lib_menu_open.set(None);
@@ -2127,6 +2208,7 @@ fn render_libraries(
                                 let name_key = name_key.clone();
                                 let reload_tick = reload_tick.clone();
                                 let on_toast = on_toast.clone();
+                                let on_libraries_changed = on_libraries_changed.clone();
                                 spawn_local(async move {
                                     let url = format!(
                                         "/Library/VirtualFolders?name={}",
@@ -2135,6 +2217,7 @@ fn render_libraries(
                                     match api::delete_empty(&url, Some(&auth.token)).await {
                                         Ok(_) => {
                                             reload_tick.set(*reload_tick + 1);
+                                            on_libraries_changed.emit(());
                                             on_toast.emit("Library removed".to_string());
                                         }
                                         Err(err) => on_toast.emit(format!("Remove failed: {err}")),
@@ -2147,14 +2230,22 @@ fn render_libraries(
                                 <div class="jf-admin-lib-banner">
                                     {
                                         if let Some(src) = bg_img {
-                                            html! { <img src={src} alt={lib.name.clone()} /> }
+                                            html! {
+                                                <>
+                                                    <img src={src} alt={lib.name.clone()} />
+                                                    <div class="jf-admin-lib-banner-overlay">
+                                                        <span>{&lib.name}</span>
+                                                    </div>
+                                                </>
+                                            }
                                         } else {
-                                            html! {}
+                                            html! {
+                                                <span class="jf-lib-teal-icon">
+                                                    {icons::library_icon(lib.collection_type.as_deref(), 48)}
+                                                </span>
+                                            }
                                         }
                                     }
-                                    <div class="jf-admin-lib-banner-overlay">
-                                        <span>{&lib.name}</span>
-                                    </div>
                                 </div>
                                 <div class="jf-admin-lib-foot">
                                     <div>

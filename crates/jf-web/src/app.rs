@@ -37,6 +37,8 @@ pub fn app() -> Html {
     let route = use_state(router::current_route);
     let toast = use_state(|| Option::<String>::None);
     let user_menu_open = use_state(|| false);
+    let user_views = use_state(Vec::<BaseItemDto>::new);
+    let views_reload_tick = use_state(|| 0u32);
 
     // Sync browser Back / Forward / hashchange events into Yew state
     {
@@ -73,17 +75,38 @@ pub fn app() -> Html {
         Callback::from(move |msg: String| toast.set(Some(msg)))
     };
 
-    // Load user's saved preferences (display, home, playback, subtitles, controls) when signed in
+    // Load user's saved preferences and library views when signed in (or when libraries change)
     {
         let auth_opt = (*session).clone();
-        use_effect_with(auth_opt.as_ref().map(|a| a.user.id.clone()), move |_| {
-            if let Some(a) = auth_opt {
-                spawn_local(async move {
-                    let _ = settings::fetch_user_prefs(&a).await;
-                });
-            }
-            || ()
-        });
+        let user_views = user_views.clone();
+        let tick = *views_reload_tick;
+        use_effect_with(
+            (auth_opt.as_ref().map(|a| a.user.id.clone()), tick),
+            move |_| {
+                if let Some(a) = auth_opt {
+                    spawn_local(async move {
+                        let prefs = settings::fetch_user_prefs(&a).await;
+                        if let Ok(mut fetched) = api::fetch_views(&a).await {
+                            if !prefs.library_order.is_empty() {
+                                fetched.sort_by_key(|v| {
+                                    prefs
+                                        .library_order
+                                        .iter()
+                                        .position(|id| id == &v.id)
+                                        .unwrap_or(usize::MAX)
+                                });
+                            } else {
+                                fetched.sort_by_key(|a| a.name.to_lowercase());
+                            }
+                            user_views.set(fetched);
+                        }
+                    });
+                } else {
+                    user_views.set(Vec::new());
+                }
+                || ()
+            },
+        );
     }
 
     let Some(info) = (*public_info).clone() else {
@@ -244,27 +267,29 @@ pub fn app() -> Html {
                                 move |_| on_navigate.emit(Route::Favorites)
                             })}
                         >{icons::favorite(17)}<span>{"Favorites"}</span></button>
-                        <button
-                            class={classes!("jf-nav-link", (*route == Route::Movies).then_some("active"))}
-                            onclick={Callback::from({
+                        {
+                            for user_views.iter().map(|lib| {
+                                let lib_id = lib.id.clone();
+                                let lib_title = lib.name.clone();
+                                let is_active = matches!(
+                                    &*route,
+                                    Route::Library { parent_id, .. } if parent_id == &lib_id
+                                );
                                 let on_navigate = on_navigate.clone();
-                                move |_| on_navigate.emit(Route::Movies)
-                            })}
-                        >{icons::movie(17)}<span>{"Movies"}</span></button>
-                        <button
-                            class={classes!("jf-nav-link", (*route == Route::Shows).then_some("active"))}
-                            onclick={Callback::from({
-                                let on_navigate = on_navigate.clone();
-                                move |_| on_navigate.emit(Route::Shows)
-                            })}
-                        >{icons::tv(17)}<span>{"Shows"}</span></button>
-                        <button
-                            class={classes!("jf-nav-link", (*route == Route::Music).then_some("active"))}
-                            onclick={Callback::from({
-                                let on_navigate = on_navigate.clone();
-                                move |_| on_navigate.emit(Route::Music)
-                            })}
-                        >{icons::music_note(17)}<span>{"Music"}</span></button>
+                                html! {
+                                    <button
+                                        class={classes!("jf-nav-link", is_active.then_some("active"))}
+                                        onclick={Callback::from(move |_| on_navigate.emit(Route::Library {
+                                            parent_id: lib_id.clone(),
+                                            title: lib_title.clone(),
+                                        }))}
+                                    >
+                                        {icons::library_icon(lib.collection_type.as_deref(), 17)}
+                                        <span>{&lib.name}</span>
+                                    </button>
+                                }
+                            })
+                        }
                     </nav>
                 </div>
 
@@ -499,6 +524,10 @@ pub fn app() -> Html {
                             server_info={info.clone()}
                             on_navigate={on_navigate.clone()}
                             on_toast={show_toast}
+                            on_libraries_changed={Callback::from({
+                                let views_reload_tick = views_reload_tick.clone();
+                                move |_| views_reload_tick.set(*views_reload_tick + 1)
+                            })}
                         />
                     },
                 }
@@ -784,16 +813,17 @@ fn home_view(props: &HomeProps) -> Html {
                 </div>
                 <div class="jf-row">
                     {
-                        for views.iter().enumerate().map(|(idx, v)| {
+                        for views.iter().map(|v| {
                             let title = v.name.clone();
                             let parent_id = v.id.clone();
                             let on_navigate = props.on_navigate.clone();
-                            let bg_cls = format!("jf-media-thumb jf-card-bg-{}", idx % 5);
                             let cover_id = match v.collection_type.as_deref() {
                                 Some("movies") => sample_movie_id.clone(),
                                 Some("tvshows") => sample_show_id.clone(),
-                                _ => sample_show_id.clone().or_else(|| sample_movie_id.clone()),
+                                Some("mixed") | None => sample_show_id.clone().or_else(|| sample_movie_id.clone()),
+                                _ => None,
                             };
+                            let has_cover = cover_id.is_some();
                             html! {
                                 <div
                                     class="jf-media-card"
@@ -802,16 +832,24 @@ fn home_view(props: &HomeProps) -> Html {
                                         title: title.clone(),
                                     }))}
                                 >
-                                    <div class={bg_cls}>
+                                    <div class={classes!("jf-media-thumb", (!has_cover).then_some("jf-lib-card-teal"))}>
                                         {
                                             if let Some(cid) = cover_id {
                                                 let img = api::image_url(&cid, "Primary", &props.auth.token);
-                                                html! { <img src={img} alt={v.name.clone()} loading="lazy" /> }
+                                                html! {
+                                                    <>
+                                                        <img src={img} alt={v.name.clone()} loading="lazy" />
+                                                        <span class="jf-media-overlay">{&v.name}</span>
+                                                    </>
+                                                }
                                             } else {
-                                                html! {}
+                                                html! {
+                                                    <span class="jf-lib-teal-icon">
+                                                        {icons::library_icon(v.collection_type.as_deref(), 48)}
+                                                    </span>
+                                                }
                                             }
                                         }
-                                        <span class="jf-media-overlay">{&v.name}</span>
                                     </div>
                                     <div class="jf-card-caption">{&v.name}</div>
                                 </div>
