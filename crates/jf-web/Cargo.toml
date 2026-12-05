@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-2.0-only"
 
 [dependencies]
+gloo-events = "0.2"
 gloo-net = "0.6"
 gloo-storage = "0.3"
 gloo-timers = "0.3"
@@ -19,6 +20,7 @@ web-sys = { version = "0.3", features = [
     "Element",
     "Event",
     "EventTarget",
+    "History",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlMediaElement",

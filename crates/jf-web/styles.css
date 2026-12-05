@@ -616,6 +616,43 @@ input, select { font: inherit; color: var(--text); }
   color: #fff;
 }
 
+.jf-crumb-link {
+  color: inherit;
+  text-align: left;
+  padding: 0;
+  transition: color 0.15s;
+}
+
+.jf-crumb-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* ---- Admin Dashboard Sidebar Layout (jellyfin-web/src/apps/dashboard) ---- */
+.jf-dashboard-layout {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 24px;
+  align-items: start;
+}
+
+.jf-dashboard-nav {
+  background: var(--bg-paper);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 0;
+  position: sticky;
+  top: 66px;
+}
+
+.jf-dashboard-nav-title {
+  padding: 6px 16px 8px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--text-muted);
+}
+
 .jf-detail-subtitle {
   font-size: 15px;
   color: #d8d8d8;
