@@ -1147,15 +1147,17 @@ input, select { font: inherit; color: var(--text); }
 .jf-scrubber-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
+  gap: 14px;
+  margin-bottom: 10px;
 }
 
 .jf-time-label {
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
-  color: #eaeaea;
-  min-width: 54px;
+  color: #e6e6e6;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .jf-time-label.right {
@@ -1166,19 +1168,61 @@ input, select { font: inherit; color: var(--text); }
   -webkit-appearance: none;
   appearance: none;
   flex: 1;
-  height: 4px;
-  background: rgba(255, 255, 255, 0.28);
-  border-radius: 2px;
+  height: 3px;
+  background: linear-gradient(
+    to right,
+    var(--accent, #00a4dc) 0%,
+    var(--accent, #00a4dc) var(--jf-range-pct, 0%),
+    rgba(255, 255, 255, 0.34) var(--jf-range-pct, 0%),
+    rgba(255, 255, 255, 0.34) 100%
+  );
+  border-radius: 1.5px;
   outline: none;
   cursor: pointer;
+  margin: 6px 0;
+}
+
+.jf-range::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 1.5px;
+  background: transparent;
 }
 
 .jf-range::-webkit-slider-thumb {
   -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5.5px;
+  border-radius: 50%;
+  background: var(--accent, #00a4dc);
+  border: none;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.jf-range:hover::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+.jf-range::-moz-range-track {
+  height: 3px;
+  border-radius: 1.5px;
+  background: rgba(255, 255, 255, 0.34);
+}
+
+.jf-range::-moz-range-progress {
+  height: 3px;
+  border-radius: 1.5px;
+  background: var(--accent, #00a4dc);
+}
+
+.jf-range::-moz-range-thumb {
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--accent, #00a4dc);
+  border: none;
   cursor: pointer;
 }
 

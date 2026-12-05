@@ -1302,11 +1302,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     <span class="jf-time-label">{format_hms(*current_time)}</span>
                     <input
                         type="range"
-                        class="jf-range"
+                        class="jf-range jf-scrubber"
                         min="0"
                         max={duration_secs.max(1.0).to_string()}
                         step="1"
                         value={current_time.to_string()}
+                        style={format!(
+                            "--jf-range-pct:{:.3}%;",
+                            ((*current_time / duration_secs.max(1.0)) * 100.0).clamp(0.0, 100.0)
+                        )}
                         onchange={on_scrubber_change}
                     />
                     <span class="jf-time-label right">{format!("-{}", format_hms(remaining))}</span>
@@ -1450,6 +1454,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             max="1"
                             step="0.05"
                             value={if *muted { "0".to_string() } else { volume.to_string() }}
+                            style={format!(
+                                "--jf-range-pct:{:.1}%;",
+                                if *muted { 0.0 } else { (*volume * 100.0).clamp(0.0, 100.0) }
+                            )}
                             oninput={on_volume_input}
                         />
                         <button
