@@ -118,6 +118,7 @@ pub struct PlayerProps {
     #[prop_or(false)]
     pub restart: bool,
     pub on_close: Callback<()>,
+    pub on_switch_item: Callback<String>,
 }
 
 fn format_hms(secs: f64) -> String {
@@ -167,6 +168,41 @@ fn format_offset(sec: f64) -> String {
     } else {
         format!("{sec:.1}s")
     }
+}
+
+fn episode_tooltip_label(ep: &BaseItemDto) -> String {
+    match ep.episode_code() {
+        Some(code) => format!("{code} - {}", ep.name),
+        None => ep.name.clone(),
+    }
+}
+
+fn resolve_episode_neighbors(
+    episodes: &[BaseItemDto],
+    current: &BaseItemDto,
+) -> (Option<BaseItemDto>, Option<BaseItemDto>, Option<BaseItemDto>) {
+    let include_specials = current.parent_index_number == Some(0);
+    let mut ordered: Vec<&BaseItemDto> = episodes
+        .iter()
+        .filter(|e| include_specials || e.parent_index_number != Some(0))
+        .collect();
+    ordered.sort_by_key(|e| {
+        (
+            e.parent_index_number.unwrap_or(0),
+            e.index_number.unwrap_or(0),
+            e.name.to_ascii_lowercase(),
+        )
+    });
+    let pos = ordered.iter().position(|e| e.id == current.id);
+    let prev = pos
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| ordered.get(i))
+        .map(|e| (*e).clone());
+    let next = pos
+        .and_then(|i| ordered.get(i + 1))
+        .map(|e| (*e).clone());
+    let first = ordered.first().map(|e| (*e).clone());
+    (prev, next, first)
 }
 
 fn needs_remux(item: &BaseItemDto, streams: &[MediaStreamDto]) -> bool {
@@ -225,6 +261,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let root_ref = use_node_ref();
 
     let streams = use_state(|| props.item.media_streams.clone());
+    let series_episodes = use_state(Vec::<BaseItemDto>::new);
     let quality = use_state(|| QualityPreset::Auto);
     let aspect = use_state(|| AspectRatio::Auto);
     let repeat_mode = use_state(|| RepeatMode::None);
@@ -458,15 +495,88 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    // Fetch all episodes across all seasons for series next/previous jumping
+    {
+        let auth = props.auth.clone();
+        let series_id = props.item.series_id.clone();
+        let is_ep = props.item.item_type == "Episode";
+        let series_episodes = series_episodes.clone();
+        use_effect_with((props.item.id.clone(), series_id.clone()), move |_| {
+            if is_ep && let Some(sid) = series_id {
+                spawn_local(async move {
+                    if let Ok(eps) = api::fetch_episodes(&auth, &sid, None).await {
+                        series_episodes.set(eps);
+                    }
+                });
+            } else {
+                series_episodes.set(Vec::new());
+            }
+            || ()
+        });
+    }
+
+    let is_episode = props.item.item_type == "Episode";
+    let (prev_episode, next_episode, first_episode) =
+        resolve_episode_neighbors(&series_episodes, &props.item);
+
+    let jump_to_episode = {
+        let video_ref = video_ref.clone();
+        let auth = props.auth.clone();
+        let item_id = props.item.id.clone();
+        let ticks = (*current_time * 10_000_000.0) as i64;
+        let on_switch_item = props.on_switch_item.clone();
+        Callback::from(move |target_id: String| {
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                let _ = v.pause();
+                let _ = v.remove_attribute("src");
+                v.load();
+            }
+            let auth = auth.clone();
+            let item_id = item_id.clone();
+            spawn_local(async move {
+                let _ = api::post_empty(
+                    "/Sessions/Playing/Stopped",
+                    Some(&auth.token),
+                    Some(&json!({ "ItemId": item_id, "PositionTicks": ticks })),
+                )
+                .await;
+            });
+            on_switch_item.emit(target_id);
+        })
+    };
+
     let on_ended = {
         let seek_to = seek_to.clone();
         let video_ref = video_ref.clone();
         let rep = *repeat_mode;
-        Callback::from(move |_| {
-            if matches!(rep, RepeatMode::RepeatOne | RepeatMode::RepeatAll) {
+        let next_ep_id = next_episode.as_ref().map(|e| e.id.clone());
+        let first_ep_id = first_episode.as_ref().map(|e| e.id.clone());
+        let current_id = props.item.id.clone();
+        let jump_to_episode = jump_to_episode.clone();
+        Callback::from(move |_| match rep {
+            RepeatMode::RepeatOne => {
                 seek_to.emit(0.0);
                 if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                     let _ = v.play();
+                }
+            }
+            RepeatMode::None => {
+                if let Some(nid) = next_ep_id.clone() {
+                    jump_to_episode.emit(nid);
+                }
+            }
+            RepeatMode::RepeatAll => {
+                if let Some(nid) = next_ep_id.clone() {
+                    jump_to_episode.emit(nid);
+                } else if let Some(fid) = first_ep_id.clone()
+                    && fid != current_id
+                {
+                    jump_to_episode.emit(fid);
+                } else {
+                    seek_to.emit(0.0);
+                    if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                        let _ = v.play();
+                    }
                 }
             }
         })
@@ -580,6 +690,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let open_menu = open_menu.clone();
         let osd_visible = osd_visible.clone();
         let activity_tick = activity_tick.clone();
+        let prev_ep_id = prev_episode.as_ref().map(|e| e.id.clone());
+        let next_ep_id = next_episode.as_ref().map(|e| e.id.clone());
+        let jump_to_episode = jump_to_episode.clone();
         Callback::from(move |e: KeyboardEvent| {
             osd_visible.set(true);
             activity_tick.set(*activity_tick + 1);
@@ -595,6 +708,18 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 "ArrowRight" | "l" | "L" => {
                     e.prevent_default();
                     on_skip_fwd.emit(());
+                }
+                "N" => {
+                    if let Some(nid) = next_ep_id.clone() {
+                        e.prevent_default();
+                        jump_to_episode.emit(nid);
+                    }
+                }
+                "P" => {
+                    if let Some(pid) = prev_ep_id.clone() {
+                        e.prevent_default();
+                        jump_to_episode.emit(pid);
+                    }
                 }
                 "m" | "M" => {
                     e.prevent_default();
@@ -1122,10 +1247,42 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 </div>
                 <div class="jf-controls-row">
                     <div class="jf-controls-group">
-                        <button class="jf-osd-btn" title="Restart" onclick={Callback::from({
-                            let seek_to = seek_to.clone();
-                            move |_| seek_to.emit(0.0)
-                        })}>{icons::skip_previous(22)}</button>
+                        {
+                            if let Some(prev_ep) = prev_episode.clone() {
+                                let pid = prev_ep.id.clone();
+                                let title = format!("Previous: {} (Shift+P)", episode_tooltip_label(&prev_ep));
+                                let jump_to_episode = jump_to_episode.clone();
+                                html! {
+                                    <button
+                                        class="jf-osd-btn"
+                                        title={title}
+                                        aria-label="Previous Episode"
+                                        onclick={Callback::from(move |_| jump_to_episode.emit(pid.clone()))}
+                                    >{icons::skip_previous(22)}</button>
+                                }
+                            } else if is_episode {
+                                html! {
+                                    <button
+                                        class="jf-osd-btn"
+                                        title="No previous episode"
+                                        aria-label="Previous Episode"
+                                        disabled=true
+                                    >{icons::skip_previous(22)}</button>
+                                }
+                            } else {
+                                html! {
+                                    <button
+                                        class="jf-osd-btn"
+                                        title="Restart"
+                                        aria-label="Restart"
+                                        onclick={Callback::from({
+                                            let seek_to = seek_to.clone();
+                                            move |_| seek_to.emit(0.0)
+                                        })}
+                                    >{icons::skip_previous(22)}</button>
+                                }
+                            }
+                        }
                         <button class="jf-osd-btn" title="Rewind 10s (J)" onclick={Callback::from({
                             let on_skip_back = on_skip_back.clone();
                             move |_| on_skip_back.emit(())
@@ -1140,6 +1297,34 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             let on_skip_fwd = on_skip_fwd.clone();
                             move |_| on_skip_fwd.emit(())
                         })}>{icons::fast_forward(22)}</button>
+                        {
+                            if is_episode {
+                                if let Some(next_ep) = next_episode.clone() {
+                                    let nid = next_ep.id.clone();
+                                    let title = format!("Next: {} (Shift+N)", episode_tooltip_label(&next_ep));
+                                    let jump_to_episode = jump_to_episode.clone();
+                                    html! {
+                                        <button
+                                            class="jf-osd-btn"
+                                            title={title}
+                                            aria-label="Next Episode"
+                                            onclick={Callback::from(move |_| jump_to_episode.emit(nid.clone()))}
+                                        >{icons::skip_next(22)}</button>
+                                    }
+                                } else {
+                                    html! {
+                                        <button
+                                            class="jf-osd-btn"
+                                            title="No next episode"
+                                            aria-label="Next Episode"
+                                            disabled=true
+                                        >{icons::skip_next(22)}</button>
+                                    }
+                                }
+                            } else {
+                                html! {}
+                            }
+                        }
                         {
                             if let Some(txt) = ends_at {
                                 html! { <span class="jf-ends-at">{txt}</span> }
@@ -1217,5 +1402,53 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 </div>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ep(id: &str, season: i32, ep: i32, name: &str) -> BaseItemDto {
+        BaseItemDto {
+            id: id.to_string(),
+            name: name.to_string(),
+            item_type: "Episode".to_string(),
+            parent_index_number: Some(season),
+            index_number: Some(ep),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cross_season_prev_and_next_episode_jumping() {
+        let eps = vec![
+            mk_ep("s0e1", 0, 1, "Special"),
+            mk_ep("s2e1", 2, 1, "Season 2 Premiere"),
+            mk_ep("s1e2", 1, 2, "Season 1 Finale"),
+            mk_ep("s1e1", 1, 1, "Pilot"),
+            mk_ep("s2e2", 2, 2, "Season 2 Finale"),
+        ];
+
+        // First episode of season 1: no previous (specials excluded), next is S1E2
+        let (prev, next, first) = resolve_episode_neighbors(&eps, &eps[3]);
+        assert!(prev.is_none());
+        assert_eq!(next.as_ref().map(|e| e.id.as_str()), Some("s1e2"));
+        assert_eq!(first.as_ref().map(|e| e.id.as_str()), Some("s1e1"));
+
+        // Last episode of season 1: prev is S1E1, next jumps to S2E1!
+        let (prev, next, _) = resolve_episode_neighbors(&eps, &eps[2]);
+        assert_eq!(prev.as_ref().map(|e| e.id.as_str()), Some("s1e1"));
+        assert_eq!(next.as_ref().map(|e| e.id.as_str()), Some("s2e1"));
+
+        // First episode of season 2: prev jumps back to S1E2, next is S2E2!
+        let (prev, next, _) = resolve_episode_neighbors(&eps, &eps[1]);
+        assert_eq!(prev.as_ref().map(|e| e.id.as_str()), Some("s1e2"));
+        assert_eq!(next.as_ref().map(|e| e.id.as_str()), Some("s2e2"));
+
+        // Last episode of season 2: prev is S2E1, no next
+        let (prev, next, _) = resolve_episode_neighbors(&eps, &eps[4]);
+        assert_eq!(prev.as_ref().map(|e| e.id.as_str()), Some("s2e1"));
+        assert!(next.is_none());
     }
 }

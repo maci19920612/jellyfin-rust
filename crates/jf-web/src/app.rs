@@ -188,6 +188,19 @@ pub fn app() -> Html {
         restart,
     } = (*route).clone()
     {
+        let on_switch_item = {
+            let route = route.clone();
+            Callback::from(move |next_id: String| {
+                let next_route = Route::Video {
+                    item_id: next_id,
+                    audio_idx: None,
+                    subtitle_idx: None,
+                    restart: true,
+                };
+                router::replace_route(&next_route);
+                route.set(next_route);
+            })
+        };
         let key = format!("{item_id}:{restart}");
         return html! {
             <VideoRouteView
@@ -197,6 +210,7 @@ pub fn app() -> Html {
                 audio_idx={audio_idx}
                 subtitle_idx={subtitle_idx}
                 restart={restart}
+                on_switch_item={on_switch_item}
             />
         };
     }
@@ -478,6 +492,7 @@ struct VideoRouteProps {
     audio_idx: Option<i32>,
     subtitle_idx: Option<i32>,
     restart: bool,
+    on_switch_item: Callback<String>,
 }
 
 #[function_component(VideoRouteView)]
@@ -507,6 +522,7 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
                 initial_subtitle_index={props.subtitle_idx}
                 restart={props.restart}
                 on_close={Callback::from(|_| router::navigate_back())}
+                on_switch_item={props.on_switch_item.clone()}
             />
         },
         None => html! {

@@ -141,6 +141,20 @@ pub fn push_route(route: &Route) {
     }
 }
 
+pub fn replace_route(route: &Route) {
+    let target = route.to_hash();
+    if let Some(w) = window() {
+        if let Ok(hist) = w.history()
+            && hist
+                .replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&target))
+                .is_ok()
+        {
+            return;
+        }
+        let _ = w.location().set_hash(&target);
+    }
+}
+
 pub fn navigate_back() {
     if let Some(w) = window() {
         if let Ok(hist) = w.history()

@@ -1187,6 +1187,12 @@ input, select { font: inherit; color: var(--text); }
   background: rgba(255, 255, 255, 0.14);
 }
 
+.jf-osd-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
+}
+
 .jf-osd-btn.active {
   color: var(--accent);
 }
