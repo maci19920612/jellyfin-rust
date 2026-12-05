@@ -23,8 +23,14 @@ impl Default for SubtitlePrefs {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 pub fn load_subtitle_prefs() -> SubtitlePrefs {
     LocalStorage::get(SUB_PREFS_STORAGE_KEY).unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_subtitle_prefs() -> SubtitlePrefs {
+    SubtitlePrefs::default()
 }
 
 pub fn save_subtitle_prefs_local(prefs: &SubtitlePrefs) {
@@ -344,4 +350,69 @@ pub async fn toggle_played(auth: &SessionAuth, item_id: &str, current: bool) -> 
 
 pub fn image_url(item_id: &str, kind: &str, token: &str) -> String {
     format!("/Items/{item_id}/Images/{kind}?api_key={token}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_sub(index: i32, lang: &str, is_default: bool, is_forced: bool) -> MediaStreamDto {
+        MediaStreamDto {
+            index,
+            stream_type: "Subtitle".into(),
+            language: Some(lang.into()),
+            is_default,
+            is_forced,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn default_subtitle_language_and_mode_matching() {
+        let streams = vec![
+            MediaStreamDto {
+                index: 0,
+                stream_type: "Video".into(),
+                ..Default::default()
+            },
+            mk_sub(2, "eng", true, false),
+            mk_sub(17, "hu", false, true),
+            mk_sub(18, "hun", false, false),
+        ];
+
+        // Default mode with Hungarian prefers non-forced Hungarian over forced
+        let hun_pref = SubtitlePrefs {
+            language: "hun".into(),
+            mode: "Default".into(),
+        };
+        assert_eq!(select_default_subtitle(&streams, &hun_pref), Some(18));
+
+        // ISO 639-1 alias ("hu") matches "hun"
+        let hu_alias = SubtitlePrefs {
+            language: "hu".into(),
+            mode: "Default".into(),
+        };
+        assert_eq!(select_default_subtitle(&streams, &hu_alias), Some(18));
+
+        // OnlyForced mode picks forced Hungarian (#17)
+        let only_forced = SubtitlePrefs {
+            language: "hun".into(),
+            mode: "OnlyForced".into(),
+        };
+        assert_eq!(select_default_subtitle(&streams, &only_forced), Some(17));
+
+        // None mode disables subtitles even when language is set
+        let none_mode = SubtitlePrefs {
+            language: "hun".into(),
+            mode: "None".into(),
+        };
+        assert_eq!(select_default_subtitle(&streams, &none_mode), None);
+
+        // Always mode falls back to default subtitle when preferred language is absent
+        let always_fallback = SubtitlePrefs {
+            language: "jpn".into(),
+            mode: "Always".into(),
+        };
+        assert_eq!(select_default_subtitle(&streams, &always_fallback), Some(2));
+    }
 }

@@ -902,3 +902,327 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     assert_eq!(st, StatusCode::OK);
     assert!(tasks.as_array().unwrap().len() >= 2);
 }
+
+#[tokio::test]
+async fn admin_dashboard_config_branding_storage_password_and_quick_connect_e2e() {
+    let h = TestHarness::new("admin_dashboard").await;
+    let (admin_token, admin_id) = h.complete_setup_and_login().await;
+
+    // Create a non-admin user to verify permission checks
+    let (st, user_val) = h
+        .json_req(
+            Method::POST,
+            "/Users/New",
+            Some(&admin_token),
+            Some(json!({ "Name": "viewer", "Password": "pw1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_id = user_val["Id"].as_str().unwrap().to_string();
+
+    let (st, viewer_auth) = h
+        .json_req(
+            Method::POST,
+            "/Users/AuthenticateByName",
+            None,
+            Some(json!({ "Username": "viewer", "Pw": "pw1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_token = viewer_auth["AccessToken"].as_str().unwrap().to_string();
+
+    // Non-admin cannot call Restart / Shutdown / Storage
+    let (st, _) = h
+        .json_req(Method::POST, "/System/Restart", Some(&viewer_token), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .json_req(Method::POST, "/System/Shutdown", Some(&viewer_token), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin Restart & Shutdown return 204
+    let (st, _) = h
+        .json_req(Method::POST, "/System/Restart", Some(&admin_token), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .json_req(Method::POST, "/System/Shutdown", Some(&admin_token), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // System Storage Info returns all 7 paths
+    let (st, storage) = h
+        .json_req(Method::GET, "/System/Info/Storage", Some(&admin_token), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    for key in [
+        "CacheFolder",
+        "ImageCacheFolder",
+        "ProgramDataFolder",
+        "LogFolder",
+        "InternalMetadataFolder",
+        "TranscodingTempFolder",
+        "WebFolder",
+    ] {
+        assert!(
+            storage[key]["Path"].as_str().is_some_and(|p| !p.is_empty()),
+            "missing storage path for {key}"
+        );
+    }
+
+    // Update & verify full Server Configuration (General, Metadata, Playback, NFO, Devices)
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/System/Configuration",
+            Some(&admin_token),
+            Some(json!({
+                "ServerName": "Home Cinema Rust",
+                "UICulture": "hu-HU",
+                "CachePath": "/tmp/custom-cache",
+                "MetadataPath": "/tmp/custom-meta",
+                "QuickConnectAvailable": true,
+                "LibraryScanFanoutConcurrency": "4",
+                "ParallelImageEncodingLimit": "2",
+                "PreferredMetadataLanguage": "hu",
+                "MetadataCountryCode": "HU",
+                "AdminConfig": {
+                    "hwaccel": "Apple VideoToolbox",
+                    "min_resume_pct": 7,
+                    "max_resume_pct": 92,
+                    "internet_bitrate_limit_mbps": "40",
+                    "trickplay_image_interval": 5000,
+                    "nfo_save_image_paths": true
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, cfg) = h
+        .json_req(Method::GET, "/System/Configuration", Some(&admin_token), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cfg["ServerName"], "Home Cinema Rust");
+    assert_eq!(cfg["UICulture"], "hu-HU");
+    assert_eq!(cfg["CachePath"], "/tmp/custom-cache");
+    assert_eq!(cfg["MetadataPath"], "/tmp/custom-meta");
+    assert_eq!(cfg["QuickConnectAvailable"], true);
+    assert_eq!(cfg["LibraryScanFanoutConcurrency"], "4");
+    assert_eq!(cfg["ParallelImageEncodingLimit"], "2");
+    assert_eq!(cfg["PreferredMetadataLanguage"], "hu");
+    assert_eq!(cfg["MetadataCountryCode"], "HU");
+    assert_eq!(cfg["AdminConfig"]["min_resume_pct"], 7);
+    assert_eq!(cfg["AdminConfig"]["internet_bitrate_limit_mbps"], "40");
+
+    // Branding configuration & CSS endpoint
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/System/Configuration/branding",
+            Some(&admin_token),
+            Some(json!({
+                "SplashscreenEnabled": true,
+                "LoginDisclaimer": "Authorized family members only",
+                "CustomCss": ".jf-header { border-bottom: 1px solid #00a4dc; }"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, branding) = h
+        .json_req(Method::GET, "/Branding/Configuration", None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(branding["SplashscreenEnabled"], true);
+    assert_eq!(branding["LoginDisclaimer"], "Authorized family members only");
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/Branding/Css")
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, css_bytes) = h.send(req).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&css_bytes).contains("#00a4dc"));
+
+    // User password update: wrong current password rejected for non-admin
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/Users/{viewer_id}/Password"),
+            Some(&viewer_token),
+            Some(json!({ "CurrentPw": "wrong", "NewPw": "pw2", "ResetPassword": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid password update succeeds and new password authenticates
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/Users/{viewer_id}/Password"),
+            Some(&viewer_token),
+            Some(json!({ "CurrentPw": "pw1", "NewPw": "pw2", "ResetPassword": false })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/Users/AuthenticateByName",
+            None,
+            Some(json!({ "Username": "viewer", "Pw": "pw2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Quick Connect Authorize: empty code rejected, valid code accepted
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/QuickConnect/Authorize?code=",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, qc_res) = h
+        .json_req(
+            Method::POST,
+            "/QuickConnect/Authorize?code=123456",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(qc_res, true);
+
+    // User DisplayPreferences persistence (Subtitles + full UserPreferences JSON)
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/DisplayPreferences/usersettings?userId={admin_id}&client=web"),
+            Some(&admin_token),
+            Some(json!({
+                "CustomPrefs": {
+                    "subtitleLanguagePreference": "hun",
+                    "subtitleMode": "Always",
+                    "jfUserPreferencesJson": "{\"theme\":\"Purple Haze\",\"skip_forward_secs\":15}"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, prefs) = h
+        .json_req(
+            Method::GET,
+            &format!("/DisplayPreferences/usersettings?userId={admin_id}&client=web"),
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(prefs["CustomPrefs"]["subtitleLanguagePreference"], "hun");
+    assert_eq!(prefs["CustomPrefs"]["subtitleMode"], "Always");
+}
+
+fn mk_item_row(id: &str, library_id: &str, item_type: &str, name: &str) -> jf_db::ItemRow {
+    jf_db::ItemRow {
+        id: id.into(),
+        parent_id: None,
+        library_id: library_id.into(),
+        item_type: item_type.into(),
+        name: name.into(),
+        sort_name: name.to_lowercase(),
+        original_title: None,
+        overview: None,
+        path: None,
+        container: None,
+        production_year: None,
+        premiere_date: None,
+        index_number: None,
+        parent_index_number: None,
+        series_id: None,
+        series_name: None,
+        season_id: None,
+        album_id: None,
+        album_name: None,
+        artist_names_json: "[]".into(),
+        genres_json: "[]".into(),
+        studios_json: "[]".into(),
+        people_json: "[]".into(),
+        chapters_json: "[]".into(),
+        community_rating: None,
+        official_rating: None,
+        runtime_ticks: None,
+        media_streams_json: "[]".into(),
+        size_bytes: None,
+        date_created: "2026-01-01T00:00:00Z".into(),
+        date_modified: "2026-01-01T00:00:00Z".into(),
+    }
+}
+
+#[tokio::test]
+async fn cross_season_episode_ordering_e2e() {
+    let h = TestHarness::new("cross_season").await;
+    let (token, _) = h.complete_setup_and_login().await;
+
+    let lib = h
+        .state
+        .db
+        .create_library("Shows", "tvshows", &["/media".to_string()])
+        .await
+        .unwrap();
+
+    // Insert a Series with 2 Seasons and 4 Episodes out of order directly in DB
+    let mut series = mk_item_row("series1", &lib.id, "Series", "Test Show");
+    series.path = Some("/media/Test Show".into());
+    h.state.db.upsert_item(&series).await.unwrap();
+
+    for (sid, snum) in [("season1", 1), ("season2", 2)] {
+        let mut s = mk_item_row(sid, &lib.id, "Season", &format!("Season {snum}"));
+        s.parent_id = Some("series1".into());
+        s.series_id = Some("series1".into());
+        s.index_number = Some(snum);
+        h.state.db.upsert_item(&s).await.unwrap();
+    }
+
+    let eps = [
+        ("eps2e2", "season2", 2, 2, "S2 Finale"),
+        ("eps1e2", "season1", 1, 2, "S1 Finale"),
+        ("eps2e1", "season2", 2, 1, "S2 Premiere"),
+        ("eps1e1", "season1", 1, 1, "Pilot"),
+    ];
+    for (eid, sid, snum, epnum, name) in eps {
+        let mut e = mk_item_row(eid, &lib.id, "Episode", name);
+        e.parent_id = Some(sid.into());
+        e.season_id = Some(sid.into());
+        e.series_id = Some("series1".into());
+        e.series_name = Some("Test Show".into());
+        e.parent_index_number = Some(snum);
+        e.index_number = Some(epnum);
+        h.state.db.upsert_item(&e).await.unwrap();
+    }
+
+    let (st, res) = h
+        .json_req(
+            Method::GET,
+            "/Shows/series1/Episodes",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let ids: Vec<&str> = res["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["Id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["eps1e1", "eps1e2", "eps2e1", "eps2e2"]);
+}

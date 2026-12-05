@@ -178,17 +178,29 @@ pub fn navigate_back() {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn encode_param(s: &str) -> String {
     js_sys::encode_uri_component(s)
         .as_string()
         .unwrap_or_else(|| s.to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_param(s: &str) -> String {
+    s.replace(' ', "%20")
+}
+
+#[cfg(target_arch = "wasm32")]
 fn decode_param(s: &str) -> String {
     js_sys::decode_uri_component(&s.replace('+', " "))
         .ok()
         .and_then(|v| v.as_string())
         .unwrap_or_else(|| s.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_param(s: &str) -> String {
+    s.replace('+', " ").replace("%20", " ")
 }
 
 fn parse_query(qs: &str) -> Vec<(String, String)> {
@@ -199,4 +211,81 @@ fn parse_query(qs: &str) -> Vec<(String, String)> {
             None => (decode_param(pair), String::new()),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_hash_roundtrip_all_views() {
+        let cases = vec![
+            (Route::Home, "#/home"),
+            (Route::Favorites, "#/favorites"),
+            (Route::Movies, "#/movies"),
+            (Route::Shows, "#/shows"),
+            (Route::Music, "#/music"),
+            (
+                Route::Library {
+                    parent_id: "lib1".into(),
+                    title: "My Movies".into(),
+                },
+                "#/library?parentId=lib1&title=My%20Movies",
+            ),
+            (Route::ItemDetail("item42".into()), "#/details?id=item42"),
+            (
+                Route::Video {
+                    item_id: "ep5".into(),
+                    audio_idx: Some(1),
+                    subtitle_idx: Some(18),
+                    restart: true,
+                },
+                "#/video?id=ep5&audio=1&sub=18&restart=1",
+            ),
+            (Route::Search, "#/search"),
+            (Route::LiveTv, "#/livetv"),
+            (Route::SyncPlay, "#/syncplay"),
+            (Route::Settings { section: None }, "#/settings"),
+            (
+                Route::Settings {
+                    section: Some("subtitles".into()),
+                },
+                "#/settings?section=subtitles",
+            ),
+            (Route::QuickConnect, "#/quickconnect"),
+            (
+                Route::Dashboard {
+                    tab: "playback-transcoding".into(),
+                },
+                "#/dashboard?tab=playback-transcoding",
+            ),
+        ];
+
+        for (route, expected_hash) in cases {
+            assert_eq!(route.to_hash(), expected_hash);
+            assert_eq!(Route::from_hash(expected_hash), route);
+        }
+    }
+
+    #[test]
+    fn route_aliases_and_defaults() {
+        assert_eq!(Route::from_hash(""), Route::Home);
+        assert_eq!(Route::from_hash("#/home?tab=1"), Route::Favorites);
+        assert_eq!(
+            Route::from_hash("#/myprofile"),
+            Route::Settings {
+                section: Some("profile".into())
+            }
+        );
+        assert_eq!(
+            Route::from_hash("#/mypreferencesmenu"),
+            Route::Settings { section: None }
+        );
+        assert_eq!(
+            Route::from_hash("#/dashboard"),
+            Route::Dashboard {
+                tab: "dashboard".into()
+            }
+        );
+    }
 }

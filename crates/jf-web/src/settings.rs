@@ -1713,3 +1713,43 @@ pub fn quick_connect_view(props: &QuickConnectProps) -> Html {
         </div>
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_preferences_defaults_and_json_roundtrip() {
+        let mut prefs = UserPreferences {
+            theme: "Purple Haze".into(),
+            custom_css: "body { opacity: 0.99; }".into(),
+            hide_watched_in_latest: false,
+            skip_forward_secs: 15,
+            skip_back_secs: 5,
+            play_next_episode_auto: false,
+            subtitle_language: "hun".into(),
+            subtitle_mode: "Always".into(),
+            subtitle_text_size: "Large".into(),
+            subtitle_text_weight: "Bold".into(),
+            subtitle_vertical_position: -4,
+            enable_gamepad: true,
+            ..Default::default()
+        };
+        prefs.home_sections[0] = "resume".into();
+
+        let json = serde_json::to_string(&prefs).expect("serialize UserPreferences");
+        let parsed: UserPreferences =
+            serde_json::from_str(&json).expect("deserialize UserPreferences");
+        assert_eq!(parsed, prefs);
+
+        // Partial JSON forward-compatibility via #[serde(default)]
+        let partial: UserPreferences =
+            serde_json::from_str(r#"{"theme":"Blue Radiance","skip_forward_secs":60}"#)
+                .expect("partial deserialize");
+        assert_eq!(partial.theme, "Blue Radiance");
+        assert_eq!(partial.skip_forward_secs, 60);
+        assert_eq!(partial.home_sections.len(), 10);
+        assert!(LANGUAGES.iter().any(|(code, _)| *code == "hun"));
+        assert!(HOME_SECTION_OPTIONS.iter().any(|(k, _)| *k == "nextup"));
+    }
+}

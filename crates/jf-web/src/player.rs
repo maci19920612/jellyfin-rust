@@ -1455,5 +1455,40 @@ mod tests {
         let (prev, next, _) = resolve_episode_neighbors(&eps, &eps[4]);
         assert_eq!(prev.as_ref().map(|e| e.id.as_str()), Some("s2e1"));
         assert!(next.is_none());
+
+        // Watching a special directly (Season 0) includes Season 0
+        let (prev, next, _) = resolve_episode_neighbors(&eps, &eps[0]);
+        assert!(prev.is_none());
+        assert_eq!(next.as_ref().map(|e| e.id.as_str()), Some("s1e1"));
+    }
+
+    #[test]
+    fn player_settings_formatting_and_stream_url_builder() {
+        assert_eq!(AspectRatio::Auto.css_object_fit(), "contain");
+        assert_eq!(AspectRatio::Zoom.css_object_fit(), "cover");
+        assert_eq!(AspectRatio::Stretch.css_object_fit(), "fill");
+        assert_eq!(RepeatMode::RepeatAll.label(), "Repeat all");
+        assert_eq!(QualityPreset::Auto.summary_label(), "Auto 8 Mbps");
+        assert_eq!(QualityPreset::Mbps4.transcode_params(), Some((Some(720), 4_000_000)));
+
+        assert_eq!(format_hms(65.0), "1:05");
+        assert_eq!(format_hms(3661.0), "1:01:01");
+        assert_eq!(format_offset(0.0), "0s");
+        assert_eq!(format_offset(1.5), "+1.5s");
+        assert_eq!(format_offset(-2.0), "-2.0s");
+        assert_eq!(format_speed(1.0), "1x");
+        assert_eq!(format_speed(1.25), "1.25x");
+        assert_eq!(format_speed(4.0), "4.0x");
+
+        let direct_url = build_stream_url("abc", "tok", true, QualityPreset::Auto, 0.0, None);
+        assert_eq!(direct_url, "/Videos/abc/stream?static=true&api_key=tok");
+
+        let transcode_url =
+            build_stream_url("abc", "tok", false, QualityPreset::Mbps4, 30.0, Some(2));
+        assert!(transcode_url.contains("/Videos/abc/transcode.mp4?api_key=tok"));
+        assert!(transcode_url.contains("&startTimeTicks=300000000"));
+        assert!(transcode_url.contains("&audioStreamIndex=2"));
+        assert!(transcode_url.contains("&maxHeight=720"));
+        assert!(transcode_url.contains("&videoBitrate=4000000"));
     }
 }

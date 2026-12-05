@@ -352,3 +352,49 @@ pub struct SessionAuth {
     pub token: String,
     pub user: UserDto,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_stream_label_and_item_helpers() {
+        let audio = MediaStreamDto {
+            index: 1,
+            stream_type: "Audio".into(),
+            codec: Some("eac3".into()),
+            language: Some("eng".into()),
+            channels: Some(6),
+            is_default: true,
+            ..Default::default()
+        };
+        assert_eq!(audio.label(), "English - Dolby Digital+ - 5.1 - Default");
+
+        let sub = MediaStreamDto {
+            index: 18,
+            stream_type: "Subtitle".into(),
+            codec: Some("subrip".into()),
+            language: Some("hun".into()),
+            is_forced: true,
+            ..Default::default()
+        };
+        assert_eq!(sub.label(), "Forced - Hungarian - SUBRIP");
+
+        let ep = BaseItemDto {
+            id: "ep1".into(),
+            name: "One-Shots".into(),
+            item_type: "Episode".into(),
+            parent_index_number: Some(5),
+            index_number: Some(5),
+            run_time_ticks: Some(36_000_000_000),
+            user_data: Some(UserItemDataDto {
+                playback_position_ticks: 9_000_000_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(ep.episode_code().as_deref(), Some("S5:E5"));
+        assert!((ep.progress_pct() - 25.0).abs() < 0.01);
+        assert_eq!(ep.runtime_minutes_label().as_deref(), Some("1h 0m"));
+    }
+}

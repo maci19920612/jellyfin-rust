@@ -3593,3 +3593,55 @@ fn render_tasks(
         </div>
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_config_library_settings_and_policies_roundtrip() {
+        let mut cfg = AdminConfig {
+            hwaccel: "NVENC".into(),
+            allow_hevc_encoding: true,
+            min_resume_pct: 8,
+            max_resume_pct: 92,
+            internet_bitrate_limit_mbps: "25".into(),
+            trickplay_hw_decoding: true,
+            trickplay_image_interval: 5000,
+            nfo_copy_extrafanart: true,
+            ..Default::default()
+        };
+        cfg.library_settings.insert(
+            "Movies".into(),
+            LibrarySettings {
+                enable_trickplay: true,
+                save_nfo: true,
+                ..Default::default()
+            },
+        );
+        cfg.user_policies.insert(
+            "user-1".into(),
+            UserExtendedPolicy {
+                allow_video_transcoding: false,
+                bitrate_limit_mbps: "10".into(),
+                ..Default::default()
+            },
+        );
+        cfg.device_names
+            .insert("dev-1".into(), "Living Room Apple TV".into());
+
+        let raw = serde_json::to_string(&cfg).expect("serialize AdminConfig");
+        let parsed: AdminConfig = serde_json::from_str(&raw).expect("deserialize AdminConfig");
+        assert_eq!(parsed, cfg);
+        assert!(parsed.library_settings["Movies"].enable_trickplay);
+        assert!(!parsed.user_policies["user-1"].allow_video_transcoding);
+        assert_eq!(parsed.device_names["dev-1"], "Living Room Apple TV");
+
+        // Partial JSON forward-compatibility
+        let partial: AdminConfig =
+            serde_json::from_str(r#"{"min_resume_pct":10}"#).expect("partial AdminConfig");
+        assert_eq!(partial.min_resume_pct, 10);
+        assert_eq!(partial.max_resume_pct, 90);
+        assert_eq!(partial.ffmpeg_path, "Native libav (embedded)");
+    }
+}
