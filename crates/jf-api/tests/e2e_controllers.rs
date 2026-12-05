@@ -1226,3 +1226,109 @@ async fn cross_season_episode_ordering_e2e() {
         .collect();
     assert_eq!(ids, vec!["eps1e1", "eps1e2", "eps2e1", "eps2e2"]);
 }
+
+#[tokio::test]
+async fn image_etag_304_and_invalidation_on_change_e2e() {
+    let h = TestHarness::new("image_etag").await;
+    let (token, user_id) = h.complete_setup_and_login().await;
+
+    let lib = h
+        .state
+        .db
+        .create_library("Movies", "movies", &["/media".to_string()])
+        .await
+        .unwrap();
+    let movie = mk_item_row("movie1", &lib.id, "Movie", "ETag Movie");
+    h.state.db.upsert_item(&movie).await.unwrap();
+
+    let img_path = h.tmp_dir.join("poster.jpg");
+    std::fs::write(&img_path, b"fake-jpeg-v1").unwrap();
+    h.state
+        .db
+        .upsert_item_image("movie1", "Primary", &img_path.to_string_lossy())
+        .await
+        .unwrap();
+
+    // Item DTO exposes Primary ImageTag
+    let (st, dto1) = h
+        .json_req(
+            Method::GET,
+            &format!("/Users/{user_id}/Items/movie1"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let tag1 = dto1["ImageTags"]["Primary"].as_str().unwrap().to_string();
+    assert!(!tag1.is_empty());
+
+    // Untargeted image request returns 200 + ETag + no-cache
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/Items/movie1/Images/Primary")
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs1, body1) = h.send(req).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body1, b"fake-jpeg-v1");
+    let etag1 = hdrs1.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    assert_eq!(
+        hdrs1.get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        "public, no-cache"
+    );
+
+    // Matching If-None-Match returns 304 Not Modified with empty body
+    let req_304 = Request::builder()
+        .method(Method::GET)
+        .uri("/Items/movie1/Images/Primary")
+        .header(header::IF_NONE_MATCH, &etag1)
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs_304, body_304) = h.send(req_304).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(body_304.is_empty());
+    assert_eq!(hdrs_304.get(header::ETAG).unwrap().to_str().unwrap(), etag1);
+
+    // Tagged request gets immutable long-lived Cache-Control
+    let req_tagged = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/Items/movie1/Images/Primary?tag={tag1}"))
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs_tagged, _) = h.send(req_tagged).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs_tagged
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+
+    // Replace image at the exact same path -> new ETag, 200 OK even with old If-None-Match, new ImageTag
+    std::fs::write(&img_path, b"fake-jpeg-v2-updated-content").unwrap();
+    let req_updated = Request::builder()
+        .method(Method::GET)
+        .uri("/Items/movie1/Images/Primary")
+        .header(header::IF_NONE_MATCH, &etag1)
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs2, body2) = h.send(req_updated).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body2, b"fake-jpeg-v2-updated-content");
+    let etag2 = hdrs2.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+    assert_ne!(etag1, etag2);
+
+    let (st, dto2) = h
+        .json_req(
+            Method::GET,
+            &format!("/Users/{user_id}/Items/movie1"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let tag2 = dto2["ImageTags"]["Primary"].as_str().unwrap().to_string();
+    assert_ne!(tag1, tag2);
+}

@@ -352,6 +352,25 @@ pub fn image_url(item_id: &str, kind: &str, token: &str) -> String {
     format!("/Items/{item_id}/Images/{kind}?api_key={token}")
 }
 
+pub fn image_url_tagged(item_id: &str, kind: &str, token: &str, tag: Option<&str>) -> String {
+    match tag {
+        Some(t) if !t.is_empty() => format!("/Items/{item_id}/Images/{kind}?api_key={token}&tag={t}"),
+        _ => image_url(item_id, kind, token),
+    }
+}
+
+pub fn item_image_url(item: &BaseItemDto, kind: &str, token: &str) -> String {
+    let tag = if kind.eq_ignore_ascii_case("Backdrop") {
+        item.backdrop_image_tags
+            .first()
+            .map(|s| s.as_str())
+            .or_else(|| item.image_tags.get(kind).map(|s| s.as_str()))
+    } else {
+        item.image_tags.get(kind).map(|s| s.as_str())
+    };
+    image_url_tagged(&item.id, kind, token, tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +433,30 @@ mod tests {
             mode: "Always".into(),
         };
         assert_eq!(select_default_subtitle(&streams, &always_fallback), Some(2));
+    }
+
+    #[test]
+    fn image_url_includes_etag_when_present() {
+        let mut item = BaseItemDto {
+            id: "item123".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            item_image_url(&item, "Primary", "tok"),
+            "/Items/item123/Images/Primary?api_key=tok"
+        );
+
+        item.image_tags
+            .insert("Primary".into(), "abcdef123456".into());
+        item.backdrop_image_tags.push("bd987654".into());
+
+        assert_eq!(
+            item_image_url(&item, "Primary", "tok"),
+            "/Items/item123/Images/Primary?api_key=tok&tag=abcdef123456"
+        );
+        assert_eq!(
+            item_image_url(&item, "Backdrop", "tok"),
+            "/Items/item123/Images/Backdrop?api_key=tok&tag=bd987654"
+        );
     }
 }

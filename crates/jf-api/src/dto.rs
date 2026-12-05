@@ -378,7 +378,7 @@ impl BaseItemDto {
         let mut backdrop_image_tags = Vec::new();
         if let Some(imgs) = images {
             for img in imgs {
-                let tag = stable_tag_hash(&img.path);
+                let tag = image_file_tag(&img.path);
                 if img.image_type.eq_ignore_ascii_case("Backdrop") {
                     backdrop_image_tags.push(tag);
                 } else {
@@ -555,4 +555,20 @@ pub struct QueryResult<T> {
 pub struct PlaybackInfoResponseDto {
     pub media_sources: Vec<MediaSourceInfoDto>,
     pub play_session_id: String,
+}
+
+/// Computes an image tag from the file's path, byte length, and mtime so replacing
+/// an image at the same path produces a new tag immediately.
+fn image_file_tag(path: &str) -> String {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len();
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return stable_tag_hash(&format!("{path}:{len}:{mtime}"));
+    }
+    stable_tag_hash(path)
 }

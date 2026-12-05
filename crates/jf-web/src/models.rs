@@ -251,6 +251,8 @@ pub struct BaseItemDto {
     #[serde(default)]
     pub image_tags: HashMap<String, String>,
     #[serde(default)]
+    pub backdrop_image_tags: Vec<String>,
+    #[serde(default)]
     pub media_streams: Vec<MediaStreamDto>,
     #[serde(default)]
     pub user_data: Option<UserItemDataDto>,

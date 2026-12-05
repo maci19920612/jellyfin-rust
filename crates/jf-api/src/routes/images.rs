@@ -1,15 +1,84 @@
 use std::path::Path as FsPath;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use http::{header, StatusCode};
+use http::{header, HeaderMap, StatusCode};
 use jf_db::ItemQuery;
 use jf_metadata::TvMazeProvider;
+use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::state::AppState;
+
+#[derive(Debug, Default, Deserialize)]
+struct ImageQuery {
+    tag: Option<String>,
+}
+
+/// Computes a deterministic 128-bit hex content ETag from image bytes so any change
+/// to an image immediately produces a new ETag.
+fn compute_bytes_etag(bytes: &[u8]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (idx, &b) in bytes.iter().enumerate() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= u64::from(b).wrapping_add(idx as u64);
+        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    format!("\"{h1:016x}{h2:016x}\"")
+}
+
+fn if_none_match_matches(req_headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        trimmed == "*" || trimmed == etag || trimmed.strip_prefix("W/") == Some(etag)
+    })
+}
+
+fn build_image_response(
+    bytes: Vec<u8>,
+    mime: String,
+    req_headers: &HeaderMap,
+    query_tag: Option<&str>,
+) -> Response {
+    let etag = compute_bytes_etag(&bytes);
+    let cache_control = if query_tag.is_some_and(|t| !t.trim().is_empty()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, no-cache"
+    };
+
+    if if_none_match_matches(req_headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (header::CACHE_CONTROL, cache_control.to_string()),
+            ],
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, cache_control.to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -27,6 +96,8 @@ async fn serve_image(
     state: &AppState,
     item_id: &str,
     image_type: &str,
+    req_headers: &HeaderMap,
+    query_tag: Option<&str>,
 ) -> Result<Response, ApiError> {
     if let Some(img) = state.db.get_item_image(item_id, image_type).await? {
         let path = FsPath::new(&img.path);
@@ -34,15 +105,7 @@ async fn serve_image(
             let mime = mime_guess::from_path(path)
                 .first_or_octet_stream()
                 .to_string();
-            return Ok((
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime),
-                    (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
-                ],
-                bytes,
-            )
-                .into_response());
+            return Ok(build_image_response(bytes, mime, req_headers, query_tag));
         }
     }
 
@@ -53,15 +116,12 @@ async fn serve_image(
     if image_type.eq_ignore_ascii_case("Primary")
         && let Some(bytes) = try_fetch_series_or_season_poster(state, &norm_id).await
     {
-        return Ok((
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "image/jpeg".to_string()),
-                (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
-            ],
+        return Ok(build_image_response(
             bytes,
-        )
-            .into_response());
+            "image/jpeg".to_string(),
+            req_headers,
+            query_tag,
+        ));
     }
 
     // Native libav* JPEG thumbnail fallback for Primary / Backdrop images
@@ -75,15 +135,12 @@ async fn serve_image(
         if thumb_path.is_file()
             && let Ok(bytes) = tokio::fs::read(&thumb_path).await
         {
-            return Ok((
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "image/jpeg".to_string()),
-                    (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
-                ],
+            return Ok(build_image_response(
                 bytes,
-            )
-                .into_response());
+                "image/jpeg".to_string(),
+                req_headers,
+                query_tag,
+            ));
         }
     }
 
@@ -208,13 +265,17 @@ async fn resolve_video_path_for_thumb(
 async fn get_image(
     State(state): State<AppState>,
     Path((item_id, image_type)): Path<(String, String)>,
+    Query(q): Query<ImageQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &item_id, &image_type).await
+    serve_image(&state, &item_id, &image_type, &headers, q.tag.as_deref()).await
 }
 
 async fn get_image_indexed(
     State(state): State<AppState>,
     Path((item_id, image_type, _index)): Path<(String, String, usize)>,
+    Query(q): Query<ImageQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &item_id, &image_type).await
+    serve_image(&state, &item_id, &image_type, &headers, q.tag.as_deref()).await
 }

@@ -2105,7 +2105,7 @@ fn render_libraries(
                         let matched_view = views.iter().find(|v| v.name == lib.name);
                         let bg_img = matched_view
                             .filter(|v| v.image_tags.contains_key("Primary"))
-                            .map(|v| api::image_url(&v.id, "Primary", &auth.token));
+                            .map(|v| api::item_image_url(v, "Primary", &auth.token));
                         let open_modal = {
                             let editing_lib = editing_lib.clone();
                             let lib_menu_open = lib_menu_open.clone();
