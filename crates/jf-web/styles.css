@@ -941,11 +941,11 @@ input, select { font: inherit; color: var(--text); }
   display: block;
 }
 
-/* ---- Episode List Cards ---- */
+/* ---- Episode List Cards (Official jellyfin-web Season Episode Rows) ---- */
 .jf-episode-list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   margin-top: 12px;
 }
 
@@ -954,21 +954,23 @@ input, select { font: inherit; color: var(--text); }
   grid-template-columns: 270px 1fr auto;
   gap: 18px;
   align-items: center;
-  background: #191919;
-  border: 1px solid var(--border);
+  background: transparent;
   border-radius: 4px;
   overflow: hidden;
   cursor: pointer;
+  padding: 6px;
   transition: background 0.15s;
 }
 
 .jf-episode-row:hover {
-  background: #232323;
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .jf-episode-thumb {
   position: relative;
   aspect-ratio: 16 / 9;
+  border-radius: 4px;
+  overflow: hidden;
   background: #141820;
 }
 
@@ -979,8 +981,13 @@ input, select { font: inherit; color: var(--text); }
   display: block;
 }
 
+.jf-episode-thumb:hover .jf-card-hover-overlay {
+  opacity: 1;
+}
+
 .jf-episode-info {
-  padding: 12px 0;
+  padding: 6px 0;
+  min-width: 0;
 }
 
 .jf-episode-name {
@@ -1000,9 +1007,34 @@ input, select { font: inherit; color: var(--text); }
 }
 
 .jf-episode-actions {
-  padding-right: 16px;
+  padding-right: 10px;
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 4px;
+}
+
+.jf-ep-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.72);
+  transition: background 0.14s, color 0.14s;
+}
+
+.jf-ep-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.jf-ep-icon-btn.played {
+  color: #ef5350;
+}
+
+.jf-ep-icon-btn.fav {
+  color: #ef5350;
 }
 
 /* ---- Full-Screen Official Jellyfin Video OSD Player (videoosd.scss) ---- */

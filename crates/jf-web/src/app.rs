@@ -1452,6 +1452,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let seasons = use_state(Vec::<BaseItemDto>::new);
     let episodes = use_state(Vec::<BaseItemDto>::new);
     let series_first_ep = use_state(|| Option::<String>::None);
+    let inherited_people = use_state(Vec::<PersonDto>::new);
     let similar = use_state(Vec::<BaseItemDto>::new);
     let cast_row_ref = use_node_ref();
     let similar_row_ref = use_node_ref();
@@ -1485,6 +1486,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
         let seasons_st = seasons.clone();
         let episodes_st = episodes.clone();
         let series_first_ep_st = series_first_ep.clone();
+        let inherited_people_st = inherited_people.clone();
         let similar_st = similar.clone();
         let selected_audio = selected_audio.clone();
         let selected_sub = selected_sub.clone();
@@ -1513,17 +1515,26 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                         "Season" => {
                             seasons_st.set(Vec::new());
                             series_first_ep_st.set(None);
-                            if let Some(sid) = &fetched.series_id
-                                && let Ok(eps) =
+                            if let Some(sid) = &fetched.series_id {
+                                if let Ok(eps) =
                                     api::fetch_episodes(&auth, sid, Some(&fetched.id)).await
-                            {
-                                episodes_st.set(eps);
+                                {
+                                    episodes_st.set(eps);
+                                }
+                                if fetched.people.is_empty()
+                                    && let Ok(parent_series) = api::fetch_item(&auth, sid).await
+                                {
+                                    inherited_people_st.set(parent_series.people);
+                                } else {
+                                    inherited_people_st.set(Vec::new());
+                                }
                             }
                         }
                         _ => {
                             seasons_st.set(Vec::new());
                             episodes_st.set(Vec::new());
                             series_first_ep_st.set(None);
+                            inherited_people_st.set(Vec::new());
                         }
                     }
                     if matches!(fetched.item_type.as_str(), "Series" | "Movie")
@@ -1617,6 +1628,11 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     };
 
     let ends_at = format_item_ends_at(cur.run_time_ticks);
+    let people_to_show: &[PersonDto] = if !cur.people.is_empty() {
+        &cur.people
+    } else {
+        &inherited_people
+    };
 
     html! {
         <div class="jf-main-flush">
@@ -2361,10 +2377,23 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                         {
                                             for episodes.iter().map(|ep| {
                                                 let id = ep.id.clone();
+                                                let id_info = ep.id.clone();
+                                                let id_more = ep.id.clone();
+                                                let id_played = ep.id.clone();
+                                                let id_fav = ep.id.clone();
                                                 let play_id = ep.id.clone();
                                                 let img = api::image_url(&ep.id, "Primary", &props.auth.token);
                                                 let on_navigate = props.on_navigate.clone();
+                                                let on_nav_info = props.on_navigate.clone();
+                                                let on_nav_more = props.on_navigate.clone();
                                                 let on_play = props.on_play.clone();
+                                                let ep_played = ep.user_data.as_ref().map(|u| u.played).unwrap_or(false);
+                                                let ep_fav = ep.user_data.as_ref().map(|u| u.is_favorite).unwrap_or(false);
+                                                let ep_pct = ep.progress_pct();
+                                                let auth_played = props.auth.clone();
+                                                let auth_fav = props.auth.clone();
+                                                let reload_played = reload_tick.clone();
+                                                let reload_fav = reload_tick.clone();
                                                 let label = match ep.index_number {
                                                     Some(n) => format!("{n}. {}", ep.name),
                                                     None => ep.name.clone(),
@@ -2377,11 +2406,45 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     >
                                                         <div class="jf-episode-thumb">
                                                             <img src={img} alt={ep.name.clone()} loading="lazy" />
+                                                            <div class="jf-card-hover-overlay">
+                                                                <button
+                                                                    class="jf-overlay-play-btn"
+                                                                    title="Play Episode"
+                                                                    onclick={Callback::from(move |e: MouseEvent| {
+                                                                        e.stop_propagation();
+                                                                        on_play.emit((play_id.clone(), None, None, false));
+                                                                    })}
+                                                                >{icons::play_arrow(24)}</button>
+                                                            </div>
+                                                            { if ep_played { html! { <span class="jf-badge">{icons::check(14)}</span> } } else { html! {} } }
+                                                            {
+                                                                if ep_pct > 0.5 {
+                                                                    html! {
+                                                                        <div class="jf-progress-track">
+                                                                            <div class="jf-progress-fill" style={format!("width:{ep_pct:.1}%")} />
+                                                                        </div>
+                                                                    }
+                                                                } else {
+                                                                    html! {}
+                                                                }
+                                                            }
                                                         </div>
                                                         <div class="jf-episode-info">
                                                             <div class="jf-episode-name">{label}</div>
                                                             <div class="jf-episode-meta">
                                                                 { if let Some(rt) = ep.runtime_minutes_label() { html! { <span>{rt}</span> } } else { html! {} } }
+                                                                {
+                                                                    if let Some(cr) = ep.community_rating {
+                                                                        html! {
+                                                                            <span class="jf-star-rating">
+                                                                                {icons::star(13)}
+                                                                                <span>{format!("{cr:.1}")}</span>
+                                                                            </span>
+                                                                        }
+                                                                    } else {
+                                                                        html! {}
+                                                                    }
+                                                                }
                                                                 { if let Some(ea) = ep_ends { html! { <span>{ea}</span> } } else { html! {} } }
                                                             </div>
                                                             {
@@ -2394,13 +2457,49 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                         </div>
                                                         <div class="jf-episode-actions">
                                                             <button
-                                                                class="jf-action-circle play"
-                                                                title="Play Episode"
+                                                                class="jf-ep-icon-btn"
+                                                                title="Episode Details"
                                                                 onclick={Callback::from(move |e: MouseEvent| {
                                                                     e.stop_propagation();
-                                                                    on_play.emit((play_id.clone(), None, None, false));
+                                                                    on_nav_info.emit(Route::ItemDetail(id_info.clone()));
                                                                 })}
-                                                            >{icons::play_arrow(20)}</button>
+                                                            >{icons::info_icon(19)}</button>
+                                                            <button
+                                                                class={classes!("jf-ep-icon-btn", ep_played.then_some("played"))}
+                                                                title="Mark Played"
+                                                                onclick={Callback::from(move |e: MouseEvent| {
+                                                                    e.stop_propagation();
+                                                                    let auth = auth_played.clone();
+                                                                    let ep_id = id_played.clone();
+                                                                    let reload = reload_played.clone();
+                                                                    spawn_local(async move {
+                                                                        let _ = api::toggle_played(&auth, &ep_id, ep_played).await;
+                                                                        reload.set(*reload + 1);
+                                                                    });
+                                                                })}
+                                                            >{icons::check(19)}</button>
+                                                            <button
+                                                                class={classes!("jf-ep-icon-btn", ep_fav.then_some("fav"))}
+                                                                title="Favorite"
+                                                                onclick={Callback::from(move |e: MouseEvent| {
+                                                                    e.stop_propagation();
+                                                                    let auth = auth_fav.clone();
+                                                                    let ep_id = id_fav.clone();
+                                                                    let reload = reload_fav.clone();
+                                                                    spawn_local(async move {
+                                                                        let _ = api::toggle_favorite(&auth, &ep_id, ep_fav).await;
+                                                                        reload.set(*reload + 1);
+                                                                    });
+                                                                })}
+                                                            >{icons::favorite(19)}</button>
+                                                            <button
+                                                                class="jf-ep-icon-btn"
+                                                                title="More"
+                                                                onclick={Callback::from(move |e: MouseEvent| {
+                                                                    e.stop_propagation();
+                                                                    on_nav_more.emit(Route::ItemDetail(id_more.clone()));
+                                                                })}
+                                                            >{icons::more_vert(19)}</button>
                                                         </div>
                                                     </div>
                                                 }
@@ -2417,7 +2516,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
             </div>
 
             {
-                if !cur.people.is_empty() || !similar.is_empty() {
+                if !people_to_show.is_empty() || !similar.is_empty() {
                     let cast_left = cast_row_ref.clone();
                     let cast_right = cast_row_ref.clone();
                     let sim_left = similar_row_ref.clone();
@@ -2425,7 +2524,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                     html! {
                         <div class="jf-detail-secondary">
                             {
-                                if !cur.people.is_empty() {
+                                if !people_to_show.is_empty() {
                                     html! {
                                         <section class="jf-section">
                                             <div class="jf-section-head">
@@ -2437,7 +2536,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             </div>
                                             <div ref={cast_row_ref} class="jf-row">
                                                 {
-                                                    for cur.people.iter().enumerate().map(|(idx, p)| {
+                                                    for people_to_show.iter().enumerate().map(|(idx, p)| {
                                                         let bg_cls = format!("jf-cast-photo jf-card-bg-{}", idx % 5);
                                                         let role_txt = p
                                                             .role
