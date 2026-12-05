@@ -59,11 +59,15 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
+        let default_media_dir = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("./media"));
         Self {
             host: "0.0.0.0".to_string(),
             port: 8096,
             data_dir: PathBuf::from("./app_data"),
-            media_dir: PathBuf::from("./media"),
+            media_dir: default_media_dir,
             web_dir: None,
             hwaccel: "none".to_string(),
             tmdb_api_key: None,
