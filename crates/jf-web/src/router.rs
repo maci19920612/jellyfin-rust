@@ -128,7 +128,7 @@ impl Route {
             },
             "quickconnect" => Route::QuickConnect,
             "dashboard" => Route::Dashboard {
-                tab: get("tab").unwrap_or_else(|| "libraries".to_string()),
+                tab: get("tab").unwrap_or_else(|| "dashboard".to_string()),
             },
             _ => Route::Home,
         }

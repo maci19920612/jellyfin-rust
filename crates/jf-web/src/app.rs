@@ -5,6 +5,7 @@ use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 use crate::api;
+use crate::dashboard::AdminDashboardView;
 use crate::icons;
 use crate::models::*;
 use crate::player::VideoPlayer;
@@ -340,7 +341,7 @@ pub fn app() -> Html {
                                                         onclick={Callback::from({
                                                             let on_navigate = on_navigate.clone();
                                                             move |_| on_navigate.emit(Route::Dashboard {
-                                                                tab: "libraries".to_string(),
+                                                                tab: "dashboard".to_string(),
                                                             })
                                                         })}
                                                     >{icons::dashboard(18)}<span>{"Dashboard"}</span></button>
@@ -349,7 +350,7 @@ pub fn app() -> Html {
                                                         onclick={Callback::from({
                                                             let on_navigate = on_navigate.clone();
                                                             move |_| on_navigate.emit(Route::Dashboard {
-                                                                tab: "libraries".to_string(),
+                                                                tab: "libraries-metadata".to_string(),
                                                             })
                                                         })}
                                                     >{icons::edit(18)}<span>{"Metadata Manager"}</span></button>
@@ -492,9 +493,10 @@ pub fn app() -> Html {
                         />
                     },
                     Route::Dashboard { tab } => html! {
-                        <DashboardView
+                        <AdminDashboardView
                             auth={auth.clone()}
                             active_tab={tab}
+                            server_info={info.clone()}
                             on_navigate={on_navigate.clone()}
                             on_toast={show_toast}
                         />
@@ -3017,265 +3019,6 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                         }
                     }
                 }
-            </div>
-        </main>
-    }
-}
-
-#[derive(Properties, PartialEq)]
-struct DashboardProps {
-    auth: SessionAuth,
-    active_tab: String,
-    on_navigate: Callback<Route>,
-    on_toast: Callback<String>,
-}
-
-#[function_component(DashboardView)]
-fn dashboard_view(props: &DashboardProps) -> Html {
-    let folders = use_state(Vec::<VirtualFolderDto>::new);
-    let users = use_state(Vec::<UserDto>::new);
-    let tasks = use_state(Vec::<ScheduledTaskDto>::new);
-    let lib_name = use_state(String::new);
-    let lib_path = use_state(String::new);
-    let lib_type = use_state(|| "mixed".to_string());
-    let reload = use_state(|| 0u32);
-
-    {
-        let auth = props.auth.clone();
-        let folders = folders.clone();
-        let users = users.clone();
-        let tasks = tasks.clone();
-        use_effect_with(*reload, move |_| {
-            spawn_local(async move {
-                if let Ok(f) = api::get_json::<Vec<VirtualFolderDto>>(
-                    "/Library/VirtualFolders",
-                    Some(&auth.token),
-                )
-                .await
-                {
-                    folders.set(f);
-                }
-                if let Ok(u) = api::get_json::<Vec<UserDto>>("/Users", Some(&auth.token)).await {
-                    users.set(u);
-                }
-                if let Ok(t) =
-                    api::get_json::<Vec<ScheduledTaskDto>>("/ScheduledTasks", Some(&auth.token))
-                        .await
-                {
-                    tasks.set(t);
-                }
-            });
-            || ()
-        });
-    }
-
-    let on_add_lib = {
-        let auth = props.auth.clone();
-        let lib_name = lib_name.clone();
-        let lib_path = lib_path.clone();
-        let lib_type = lib_type.clone();
-        let reload = reload.clone();
-        let on_toast = props.on_toast.clone();
-        Callback::from(move |e: SubmitEvent| {
-            e.prevent_default();
-            let auth = auth.clone();
-            let name = (*lib_name).clone();
-            let path = (*lib_path).clone();
-            let ctype = (*lib_type).clone();
-            let lib_name = lib_name.clone();
-            let lib_path = lib_path.clone();
-            let reload = reload.clone();
-            let on_toast = on_toast.clone();
-            spawn_local(async move {
-                let url = format!(
-                    "/Library/VirtualFolders?name={name}&collectionType={ctype}&refreshLibrary=true"
-                );
-                let body = json!({
-                    "LibraryOptions": { "PathInfos": [{ "Path": path }] }
-                });
-                match api::post_empty(&url, Some(&auth.token), Some(&body)).await {
-                    Ok(_) => {
-                        lib_name.set(String::new());
-                        lib_path.set(String::new());
-                        reload.set(*reload + 1);
-                        on_toast.emit("Library added and scan started".to_string());
-                    }
-                    Err(e) => on_toast.emit(format!("Failed to add library: {e}")),
-                }
-            });
-        })
-    };
-
-    let tabs = [
-        ("libraries", "Libraries"),
-        ("tasks", "Scheduled Tasks"),
-        ("users", "Users"),
-    ];
-
-    let on_restart_server = {
-        let auth = props.auth.clone();
-        let on_toast = props.on_toast.clone();
-        Callback::from(move |_| {
-            let auth = auth.clone();
-            let on_toast = on_toast.clone();
-            spawn_local(async move {
-                match api::post_empty("/System/Restart", Some(&auth.token), None).await {
-                    Ok(_) => on_toast.emit("Server restarted and transcode cache cleared".to_string()),
-                    Err(e) => on_toast.emit(format!("Restart failed: {e}")),
-                }
-            });
-        })
-    };
-
-    html! {
-        <main class="jf-main">
-            <div class="jf-lib-toolbar">
-                <h1 class="jf-grid-title">{"Server Dashboard"}</h1>
-                <button class="jf-btn-secondary" onclick={on_restart_server}>
-                    {icons::replay(16)}<span>{"Restart Server"}</span>
-                </button>
-            </div>
-            <div class="jf-dashboard-layout">
-                <aside class="jf-dashboard-nav">
-                    <div class="jf-dashboard-nav-title">{"Server"}</div>
-                    {
-                        for tabs.iter().map(|&(key, label)| {
-                            let active = props.active_tab == key;
-                            let on_navigate = props.on_navigate.clone();
-                            html! {
-                                <button
-                                    class={classes!("jf-menu-item", active.then_some("active"))}
-                                    onclick={Callback::from(move |_| on_navigate.emit(Route::Dashboard {
-                                        tab: key.to_string(),
-                                    }))}
-                                ><span>{label}</span></button>
-                            }
-                        })
-                    }
-                </aside>
-
-                <div>
-                    {
-                        match props.active_tab.as_str() {
-                            "tasks" => html! {
-                                <div class="jf-panel">
-                                    <h3>{"Scheduled Tasks"}</h3>
-                                    <table class="jf-table">
-                                        <thead><tr><th>{"Task"}</th><th>{"State"}</th><th>{"Action"}</th></tr></thead>
-                                        <tbody>
-                                            {
-                                                for tasks.iter().map(|t| {
-                                                    let id = t.id.clone();
-                                                    let auth = props.auth.clone();
-                                                    let on_toast = props.on_toast.clone();
-                                                    html! {
-                                                        <tr>
-                                                            <td>{&t.name}</td>
-                                                            <td>{&t.state}</td>
-                                                            <td>
-                                                                <button
-                                                                    class="jf-btn-secondary"
-                                                                    onclick={Callback::from(move |_| {
-                                                                        let auth = auth.clone();
-                                                                        let id = id.clone();
-                                                                        let on_toast = on_toast.clone();
-                                                                        spawn_local(async move {
-                                                                            let _ = api::post_empty(
-                                                                                &format!("/ScheduledTasks/Running/{id}"),
-                                                                                Some(&auth.token),
-                                                                                None,
-                                                                            ).await;
-                                                                            on_toast.emit(format!("Started task {id}"));
-                                                                        });
-                                                                    })}
-                                                                >{"Run"}</button>
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                })
-                                            }
-                                        </tbody>
-                                    </table>
-                                </div>
-                            },
-                            "users" => html! {
-                                <div class="jf-panel">
-                                    <h3>{"Users"}</h3>
-                                    <table class="jf-table">
-                                        <thead><tr><th>{"Username"}</th><th>{"Role"}</th><th>{"Status"}</th></tr></thead>
-                                        <tbody>
-                                            {
-                                                for users.iter().map(|u| html! {
-                                                    <tr>
-                                                        <td>{&u.name}</td>
-                                                        <td>{if u.policy.is_administrator { "Admin" } else { "User" }}</td>
-                                                        <td>{if u.policy.is_disabled { "Disabled" } else { "Active" }}</td>
-                                                    </tr>
-                                                })
-                                            }
-                                        </tbody>
-                                    </table>
-                                </div>
-                            },
-                            _ => html! {
-                                <div class="jf-panel">
-                                    <h3>{"Media Libraries"}</h3>
-                                    <form class="jf-inline-form" style="margin-bottom:14px;" onsubmit={on_add_lib}>
-                                        <input
-                                            class="jf-input"
-                                            style="max-width:180px;"
-                                            placeholder="Library Name"
-                                            value={(*lib_name).clone()}
-                                            oninput={Callback::from(move |e: InputEvent| {
-                                                let i: HtmlInputElement = e.target_unchecked_into();
-                                                lib_name.set(i.value());
-                                            })}
-                                        />
-                                        <input
-                                            class="jf-input"
-                                            style="max-width:320px;"
-                                            placeholder="/path/to/media"
-                                            value={(*lib_path).clone()}
-                                            oninput={Callback::from(move |e: InputEvent| {
-                                                let i: HtmlInputElement = e.target_unchecked_into();
-                                                lib_path.set(i.value());
-                                            })}
-                                        />
-                                        <select
-                                            class="jf-select"
-                                            style="max-width:150px;"
-                                            onchange={Callback::from(move |e: Event| {
-                                                let s: HtmlSelectElement = e.target_unchecked_into();
-                                                lib_type.set(s.value());
-                                            })}
-                                        >
-                                            <option value="mixed">{"Mixed"}</option>
-                                            <option value="movies">{"Movies"}</option>
-                                            <option value="tvshows">{"Shows"}</option>
-                                            <option value="music">{"Music"}</option>
-                                        </select>
-                                        <button class="jf-btn-primary" type="submit">{"Add Library"}</button>
-                                    </form>
-
-                                    <table class="jf-table">
-                                        <thead><tr><th>{"Name"}</th><th>{"Type"}</th><th>{"Paths"}</th></tr></thead>
-                                        <tbody>
-                                            {
-                                                for folders.iter().map(|f| html! {
-                                                    <tr>
-                                                        <td>{&f.name}</td>
-                                                        <td>{f.collection_type.clone().unwrap_or_else(|| "mixed".to_string())}</td>
-                                                        <td>{f.locations.join(", ")}</td>
-                                                    </tr>
-                                                })
-                                            }
-                                        </tbody>
-                                    </table>
-                                </div>
-                            },
-                        }
-                    }
-                </div>
             </div>
         </main>
     }

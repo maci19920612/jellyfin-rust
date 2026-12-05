@@ -21,8 +21,14 @@ pub fn routes() -> Router<AppState> {
         .route("/System/Info/Public", get(public_system_info))
         .route("/System/Ping", get(ping).post(ping))
         .route("/System/Restart", post(restart_server))
+        .route("/System/Shutdown", post(shutdown_server))
+        .route("/System/Info/Storage", get(system_storage_info))
         .route("/System/Endpoint", get(system_endpoint))
         .route("/System/Configuration", get(get_configuration).post(update_configuration))
+        .route(
+            "/System/Configuration/branding",
+            get(branding_configuration).post(update_branding_configuration),
+        )
         .route("/System/ActivityLog/Entries", get(activity_log_entries))
         .route("/Branding/Configuration", get(branding_configuration))
         .route("/Branding/Css", get(branding_css))
@@ -51,6 +57,48 @@ async fn restart_server(
     }
     state.transcode.cleanup_all().await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn shutdown_server(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state.transcode.cleanup_all().await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn system_storage_info(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let data = state.data_dir.to_string_lossy().to_string();
+    let cache_path = state
+        .db
+        .get_config("cache_path")
+        .await?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.data_dir.join("cache").to_string_lossy().to_string());
+    let metadata_path = state
+        .db
+        .get_config("metadata_path")
+        .await?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.data_dir.join("metadata").to_string_lossy().to_string());
+    Ok(Json(json!({
+        "CacheFolder": { "Path": cache_path },
+        "ImageCacheFolder": { "Path": state.data_dir.join("cache/images").to_string_lossy().to_string() },
+        "ProgramDataFolder": { "Path": data },
+        "LogFolder": { "Path": state.data_dir.join("log").to_string_lossy().to_string() },
+        "InternalMetadataFolder": { "Path": metadata_path },
+        "TranscodingTempFolder": { "Path": state.data_dir.join("transcodes").to_string_lossy().to_string() },
+        "WebFolder": { "Path": state.data_dir.join("web").to_string_lossy().to_string() }
+    })))
 }
 
 async fn public_system_info(
@@ -112,13 +160,30 @@ async fn get_configuration(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
+    let qc = state
+        .db
+        .get_config("quick_connect_enabled")
+        .await?
+        .as_deref()
+        != Some("false");
+    let admin_json_raw = state
+        .db
+        .get_config("admin_config_json")
+        .await?
+        .unwrap_or_else(|| "{}".into());
+    let admin_json: Value = serde_json::from_str(&admin_json_raw).unwrap_or_else(|_| json!({}));
     Ok(Json(json!({
         "ServerName": state.db.get_config("server_name").await?.unwrap_or_else(|| "Jellyfin Rust".into()),
         "UICulture": state.db.get_config("ui_culture").await?.unwrap_or_else(|| "en-US".into()),
+        "CachePath": state.db.get_config("cache_path").await?.unwrap_or_default(),
+        "MetadataPath": state.db.get_config("metadata_path").await?.unwrap_or_default(),
         "MetadataCountryCode": state.db.get_config("metadata_country").await?.unwrap_or_else(|| "US".into()),
         "PreferredMetadataLanguage": state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into()),
+        "LibraryScanFanoutConcurrency": state.db.get_config("scan_concurrency").await?.unwrap_or_default(),
+        "ParallelImageEncodingLimit": state.db.get_config("image_encoding_limit").await?.unwrap_or_default(),
         "IsStartupWizardCompleted": state.db.is_startup_wizard_completed().await?,
-        "QuickConnectAvailable": true
+        "QuickConnectAvailable": qc,
+        "AdminConfig": admin_json
     })))
 }
 
@@ -135,6 +200,40 @@ async fn update_configuration(
     }
     if let Some(culture) = body.get("UICulture").and_then(|v| v.as_str()) {
         state.db.set_config("ui_culture", culture).await?;
+    }
+    if let Some(p) = body.get("CachePath").and_then(|v| v.as_str()) {
+        state.db.set_config("cache_path", p).await?;
+    }
+    if let Some(p) = body.get("MetadataPath").and_then(|v| v.as_str()) {
+        state.db.set_config("metadata_path", p).await?;
+    }
+    if let Some(c) = body.get("MetadataCountryCode").and_then(|v| v.as_str()) {
+        state.db.set_config("metadata_country", c).await?;
+    }
+    if let Some(l) = body.get("PreferredMetadataLanguage").and_then(|v| v.as_str()) {
+        state.db.set_config("metadata_language", l).await?;
+    }
+    if let Some(qc) = body.get("QuickConnectAvailable").and_then(|v| v.as_bool()) {
+        state
+            .db
+            .set_config("quick_connect_enabled", if qc { "true" } else { "false" })
+            .await?;
+    }
+    if let Some(sc) = body
+        .get("LibraryScanFanoutConcurrency")
+        .and_then(|v| v.as_str())
+    {
+        state.db.set_config("scan_concurrency", sc).await?;
+    }
+    if let Some(ie) = body
+        .get("ParallelImageEncodingLimit")
+        .and_then(|v| v.as_str())
+    {
+        state.db.set_config("image_encoding_limit", ie).await?;
+    }
+    if let Some(admin_cfg) = body.get("AdminConfig") {
+        let raw = serde_json::to_string(admin_cfg).unwrap_or_else(|_| "{}".into());
+        state.db.set_config("admin_config_json", &raw).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -169,6 +268,12 @@ async fn activity_log_entries(
 async fn branding_configuration(
     State(state): State<AppState>,
 ) -> Result<Json<BrandingOptions>, ApiError> {
+    let splash = state
+        .db
+        .get_config("branding_splashscreen_enabled")
+        .await?
+        .as_deref()
+        == Some("true");
     Ok(Json(BrandingOptions {
         login_disclaimer: state
             .db
@@ -180,8 +285,34 @@ async fn branding_configuration(
             .get_config("branding_custom_css")
             .await?
             .unwrap_or_default(),
-        splashscreen_enabled: false,
+        splashscreen_enabled: splash,
     }))
+}
+
+async fn update_branding_configuration(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    if let Some(d) = body.get("LoginDisclaimer").and_then(|v| v.as_str()) {
+        state.db.set_config("branding_login_disclaimer", d).await?;
+    }
+    if let Some(css) = body.get("CustomCss").and_then(|v| v.as_str()) {
+        state.db.set_config("branding_custom_css", css).await?;
+    }
+    if let Some(sp) = body.get("SplashscreenEnabled").and_then(|v| v.as_bool()) {
+        state
+            .db
+            .set_config(
+                "branding_splashscreen_enabled",
+                if sp { "true" } else { "false" },
+            )
+            .await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn branding_css(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {

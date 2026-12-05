@@ -1,0 +1,2847 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
+use yew::prelude::*;
+
+use crate::api;
+use crate::icons;
+use crate::models::*;
+use crate::router::Route;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RankedProvider {
+    pub name: String,
+    pub enabled: bool,
+}
+
+impl Default for RankedProvider {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LibrarySettings {
+    pub enabled: bool,
+    pub preferred_download_language: String,
+    pub country_region: String,
+    pub prefer_embedded_titles: bool,
+    pub disable_embedded_subtitles: String,
+    pub real_time_monitoring: bool,
+    pub auto_add_to_collection: bool,
+    pub metadata_downloaders: Vec<RankedProvider>,
+    pub auto_refresh_interval: String,
+    pub save_nfo: bool,
+    pub image_fetchers: Vec<RankedProvider>,
+    pub similar_providers: Vec<RankedProvider>,
+    pub save_artwork_into_media_folders: bool,
+    pub enable_trickplay: bool,
+    pub extract_trickplay_during_scan: bool,
+    pub save_trickplay_next_to_media: bool,
+    pub enable_chapter_images: bool,
+    pub extract_chapter_images_during_scan: bool,
+    pub save_subtitles_into_media_folders: bool,
+}
+
+impl Default for LibrarySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preferred_download_language: String::new(),
+            country_region: String::new(),
+            prefer_embedded_titles: false,
+            disable_embedded_subtitles: "Allow All".into(),
+            real_time_monitoring: true,
+            auto_add_to_collection: false,
+            metadata_downloaders: vec![
+                RankedProvider {
+                    name: "TheMovieDb".into(),
+                    enabled: true,
+                },
+                RankedProvider {
+                    name: "The Open Movie Database".into(),
+                    enabled: true,
+                },
+                RankedProvider {
+                    name: "TVMaze".into(),
+                    enabled: true,
+                },
+            ],
+            auto_refresh_interval: "Never".into(),
+            save_nfo: false,
+            image_fetchers: vec![
+                RankedProvider {
+                    name: "TheMovieDb".into(),
+                    enabled: true,
+                },
+                RankedProvider {
+                    name: "The Open Movie Database".into(),
+                    enabled: true,
+                },
+                RankedProvider {
+                    name: "Embedded Image Extractor".into(),
+                    enabled: true,
+                },
+                RankedProvider {
+                    name: "Screen Grabber".into(),
+                    enabled: true,
+                },
+            ],
+            similar_providers: vec![
+                RankedProvider {
+                    name: "TheMovieDb".into(),
+                    enabled: false,
+                },
+                RankedProvider {
+                    name: "Local Genre/Tag".into(),
+                    enabled: true,
+                },
+            ],
+            save_artwork_into_media_folders: false,
+            enable_trickplay: false,
+            extract_trickplay_during_scan: false,
+            save_trickplay_next_to_media: false,
+            enable_chapter_images: false,
+            extract_chapter_images_during_scan: false,
+            save_subtitles_into_media_folders: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UserExtendedPolicy {
+    pub allow_remote_connections: bool,
+    pub allow_manage_collections: bool,
+    pub allow_edit_subtitles: bool,
+    pub allow_live_tv: bool,
+    pub allow_live_tv_recording: bool,
+    pub allow_media_playback: bool,
+    pub allow_audio_transcoding: bool,
+    pub allow_video_transcoding: bool,
+    pub allow_remuxing: bool,
+    pub force_remote_transcoding: bool,
+    pub bitrate_limit_mbps: String,
+    pub syncplay_access: String,
+    pub allow_delete_all: bool,
+    pub allow_remote_control_users: bool,
+    pub allow_remote_control_shared: bool,
+    pub allow_downloads: bool,
+    pub hide_from_login: bool,
+    pub max_failed_logins: String,
+    pub max_sessions: String,
+}
+
+impl Default for UserExtendedPolicy {
+    fn default() -> Self {
+        Self {
+            allow_remote_connections: true,
+            allow_manage_collections: false,
+            allow_edit_subtitles: false,
+            allow_live_tv: true,
+            allow_live_tv_recording: true,
+            allow_media_playback: true,
+            allow_audio_transcoding: true,
+            allow_video_transcoding: true,
+            allow_remuxing: true,
+            force_remote_transcoding: false,
+            bitrate_limit_mbps: String::new(),
+            syncplay_access: "CreateAndJoinGroups".into(),
+            allow_delete_all: true,
+            allow_remote_control_users: true,
+            allow_remote_control_shared: true,
+            allow_downloads: true,
+            hide_from_login: false,
+            max_failed_logins: "-1".into(),
+            max_sessions: "0".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AdminConfig {
+    // Libraries -> Display
+    pub date_added_behavior: String,
+    pub display_folder_view: bool,
+    pub display_specials_within_seasons: bool,
+    pub group_movies_into_collections: bool,
+    pub group_shows_into_collections: bool,
+    pub enable_external_content_in_suggestions: bool,
+    // Libraries -> Metadata
+    pub chapter_interval: u32,
+    pub chapter_resolution: String,
+    // Libraries -> NFO
+    pub nfo_user_watch_data: String,
+    pub nfo_save_image_paths: bool,
+    pub nfo_enable_path_substitution: bool,
+    pub nfo_copy_extrafanart: bool,
+    // Per-library & per-user extended settings
+    pub library_settings: HashMap<String, LibrarySettings>,
+    pub user_policies: HashMap<String, UserExtendedPolicy>,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            date_added_behavior: "Use file creation date".into(),
+            display_folder_view: false,
+            display_specials_within_seasons: true,
+            group_movies_into_collections: false,
+            group_shows_into_collections: false,
+            enable_external_content_in_suggestions: true,
+            chapter_interval: 0,
+            chapter_resolution: "Match Source".into(),
+            nfo_user_watch_data: "None".into(),
+            nfo_save_image_paths: true,
+            nfo_enable_path_substitution: true,
+            nfo_copy_extrafanart: false,
+            library_settings: HashMap::new(),
+            user_policies: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ServerGeneralState {
+    server_name: String,
+    ui_culture: String,
+    cache_path: String,
+    metadata_path: String,
+    quick_connect: bool,
+    scan_concurrency: String,
+    image_encoding_limit: String,
+    metadata_language: String,
+    metadata_country: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct BrandingState {
+    splashscreen_enabled: bool,
+    login_disclaimer: String,
+    custom_css: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct CountsState {
+    movies: i64,
+    series: i64,
+    episodes: i64,
+}
+
+#[derive(Properties, PartialEq)]
+pub struct AdminDashboardProps {
+    pub auth: SessionAuth,
+    pub active_tab: String,
+    pub server_info: PublicSystemInfo,
+    pub on_navigate: Callback<Route>,
+    pub on_toast: Callback<String>,
+}
+
+fn admin_select(
+    label: &str,
+    value: &str,
+    options: &[(&str, &str)],
+    help: Option<&str>,
+    on_change: Callback<String>,
+) -> Html {
+    html! {
+        <div class="jf-field">
+            <label>{label}</label>
+            <select
+                class="jf-input"
+                value={value.to_string()}
+                onchange={Callback::from(move |e: Event| {
+                    let s: HtmlSelectElement = e.target_unchecked_into();
+                    on_change.emit(s.value());
+                })}
+            >
+                {
+                    for options.iter().map(|(val, lbl)| html! {
+                        <option value={(*val).to_string()} selected={*val == value}>{*lbl}</option>
+                    })
+                }
+            </select>
+            {
+                if let Some(h) = help {
+                    html! { <div class="jf-field-help">{h}</div> }
+                } else {
+                    html! {}
+                }
+            }
+        </div>
+    }
+}
+
+fn admin_check(label: &str, checked: bool, help: Option<&str>, on_toggle: Callback<bool>) -> Html {
+    html! {
+        <div class="jf-check-field">
+            <label class="jf-check-row">
+                <input
+                    type="checkbox"
+                    checked={checked}
+                    onchange={Callback::from(move |e: Event| {
+                        let i: HtmlInputElement = e.target_unchecked_into();
+                        on_toggle.emit(i.checked());
+                    })}
+                />
+                <span>{label}</span>
+            </label>
+            {
+                if let Some(h) = help {
+                    html! { <div class="jf-field-help">{h}</div> }
+                } else {
+                    html! {}
+                }
+            }
+        </div>
+    }
+}
+
+#[function_component(AdminDashboardView)]
+pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
+    let tab = if props.active_tab.is_empty() {
+        "dashboard".to_string()
+    } else {
+        props.active_tab.clone()
+    };
+
+    let libs_expanded = use_state(|| true);
+    let libraries = use_state(Vec::<VirtualFolderDto>::new);
+    let views = use_state(Vec::<BaseItemDto>::new);
+    let users = use_state(Vec::<UserDto>::new);
+    let sessions = use_state(Vec::<Value>::new);
+    let activity = use_state(Vec::<Value>::new);
+    let api_keys = use_state(Vec::<Value>::new);
+    let tasks = use_state(Vec::<Value>::new);
+    let storage = use_state(|| json!({}));
+    let counts = use_state(CountsState::default);
+    let general = use_state(|| ServerGeneralState {
+        server_name: props.server_info.server_name.clone(),
+        ui_culture: "en-US".into(),
+        quick_connect: true,
+        metadata_language: "en".into(),
+        metadata_country: "US".into(),
+        ..Default::default()
+    });
+    let branding = use_state(BrandingState::default);
+    let admin_cfg = use_state(AdminConfig::default);
+    let reload_tick = use_state(|| 0u32);
+
+    // Modals & sub-selection states
+    let show_add_lib = use_state(|| false);
+    let lib_name = use_state(String::new);
+    let lib_type = use_state(|| "movies".to_string());
+    let lib_path = use_state(String::new);
+    let editing_lib = use_state(|| Option::<VirtualFolderDto>::None);
+    let lib_menu_open = use_state(|| Option::<String>::None);
+    let new_folder_path = use_state(String::new);
+    let show_add_folder_input = use_state(|| false);
+
+    let show_add_user = use_state(|| false);
+    let new_user = use_state(String::new);
+    let new_pass = use_state(String::new);
+    let selected_user = use_state(|| Option::<UserDto>::None);
+    let user_detail_tab = use_state(|| "profile".to_string());
+    let user_menu_open = use_state(|| Option::<String>::None);
+    let user_edit_admin = use_state(|| false);
+    let user_edit_disabled = use_state(|| false);
+    let user_new_pw = use_state(String::new);
+    let user_confirm_pw = use_state(String::new);
+
+    let key_app = use_state(String::new);
+
+    // Load dashboard data
+    {
+        let auth = props.auth.clone();
+        let libraries = libraries.clone();
+        let views = views.clone();
+        let users = users.clone();
+        let sessions = sessions.clone();
+        let activity = activity.clone();
+        let api_keys = api_keys.clone();
+        let tasks = tasks.clone();
+        let storage = storage.clone();
+        let counts = counts.clone();
+        let general = general.clone();
+        let branding = branding.clone();
+        let admin_cfg = admin_cfg.clone();
+        let tick = *reload_tick;
+        use_effect_with(tick, move |_| {
+            spawn_local(async move {
+                if let Ok(v) = api::get_json::<Vec<VirtualFolderDto>>(
+                    "/Library/VirtualFolders",
+                    Some(&auth.token),
+                )
+                .await
+                {
+                    libraries.set(v);
+                }
+                if let Ok(v) = api::fetch_views(&auth).await {
+                    views.set(v);
+                }
+                if let Ok(u) = api::get_json::<Vec<UserDto>>("/Users", Some(&auth.token)).await {
+                    users.set(u);
+                }
+                if let Ok(s) = api::get_json::<Vec<Value>>("/Sessions", Some(&auth.token)).await {
+                    sessions.set(s);
+                }
+                if let Ok(a) = api::get_json::<Value>(
+                    "/System/ActivityLog/Entries?Limit=15",
+                    Some(&auth.token),
+                )
+                .await
+                {
+                    activity.set(
+                        a.get("Items")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                if let Ok(k) = api::get_json::<Value>("/Auth/Keys", Some(&auth.token)).await {
+                    api_keys.set(
+                        k.get("Items")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                }
+                if let Ok(t) =
+                    api::get_json::<Vec<Value>>("/ScheduledTasks", Some(&auth.token)).await
+                {
+                    tasks.set(t);
+                }
+                if let Ok(st) =
+                    api::get_json::<Value>("/System/Info/Storage", Some(&auth.token)).await
+                {
+                    storage.set(st);
+                }
+                if let Ok(c) = api::get_json::<Value>("/Items/Counts", Some(&auth.token)).await {
+                    counts.set(CountsState {
+                        movies: c.get("MovieCount").and_then(|v| v.as_i64()).unwrap_or(0),
+                        series: c.get("SeriesCount").and_then(|v| v.as_i64()).unwrap_or(0),
+                        episodes: c.get("EpisodeCount").and_then(|v| v.as_i64()).unwrap_or(0),
+                    });
+                }
+                if let Ok(cfg) =
+                    api::get_json::<Value>("/System/Configuration", Some(&auth.token)).await
+                {
+                    general.set(ServerGeneralState {
+                        server_name: cfg
+                            .get("ServerName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Jellyfin Rust")
+                            .to_string(),
+                        ui_culture: cfg
+                            .get("UICulture")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("en-US")
+                            .to_string(),
+                        cache_path: cfg
+                            .get("CachePath")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        metadata_path: cfg
+                            .get("MetadataPath")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        quick_connect: cfg
+                            .get("QuickConnectAvailable")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                        scan_concurrency: cfg
+                            .get("LibraryScanFanoutConcurrency")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        image_encoding_limit: cfg
+                            .get("ParallelImageEncodingLimit")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        metadata_language: cfg
+                            .get("PreferredMetadataLanguage")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("en")
+                            .to_string(),
+                        metadata_country: cfg
+                            .get("MetadataCountryCode")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("US")
+                            .to_string(),
+                    });
+                    if let Some(ac) = cfg.get("AdminConfig")
+                        && let Ok(parsed) = serde_json::from_value::<AdminConfig>(ac.clone())
+                    {
+                        admin_cfg.set(parsed);
+                    }
+                }
+                if let Ok(br) =
+                    api::get_json::<Value>("/Branding/Configuration", Some(&auth.token)).await
+                {
+                    branding.set(BrandingState {
+                        splashscreen_enabled: br
+                            .get("SplashscreenEnabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        login_disclaimer: br
+                            .get("LoginDisclaimer")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        custom_css: br
+                            .get("CustomCss")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                }
+            });
+            || ()
+        });
+    }
+
+    let switch_tab = {
+        let on_navigate = props.on_navigate.clone();
+        let selected_user = selected_user.clone();
+        let editing_lib = editing_lib.clone();
+        Callback::from(move |next_tab: &'static str| {
+            selected_user.set(None);
+            editing_lib.set(None);
+            on_navigate.emit(Route::Dashboard {
+                tab: next_tab.to_string(),
+            });
+        })
+    };
+
+    let save_server_config = {
+        let auth = props.auth.clone();
+        let general = general.clone();
+        let admin_cfg = admin_cfg.clone();
+        let on_toast = props.on_toast.clone();
+        Callback::from(move |msg: &'static str| {
+            let auth = auth.clone();
+            let g = (*general).clone();
+            let ac = (*admin_cfg).clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                let body = json!({
+                    "ServerName": g.server_name,
+                    "UICulture": g.ui_culture,
+                    "CachePath": g.cache_path,
+                    "MetadataPath": g.metadata_path,
+                    "QuickConnectAvailable": g.quick_connect,
+                    "LibraryScanFanoutConcurrency": g.scan_concurrency,
+                    "ParallelImageEncodingLimit": g.image_encoding_limit,
+                    "PreferredMetadataLanguage": g.metadata_language,
+                    "MetadataCountryCode": g.metadata_country,
+                    "AdminConfig": ac
+                });
+                match api::post_empty("/System/Configuration", Some(&auth.token), Some(&body)).await
+                {
+                    Ok(_) => on_toast.emit(msg.to_string()),
+                    Err(e) => on_toast.emit(format!("Save failed: {e}")),
+                }
+            });
+        })
+    };
+
+    let on_scan_all = {
+        let auth = props.auth.clone();
+        let on_toast = props.on_toast.clone();
+        Callback::from(move |_| {
+            let auth = auth.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::post_empty("/Library/Refresh", Some(&auth.token), None).await {
+                    Ok(_) => on_toast.emit("Library scan started".to_string()),
+                    Err(e) => on_toast.emit(format!("Scan failed: {e}")),
+                }
+            });
+        })
+    };
+
+    let on_restart_server = {
+        let auth = props.auth.clone();
+        let on_toast = props.on_toast.clone();
+        Callback::from(move |_| {
+            let auth = auth.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::post_empty("/System/Restart", Some(&auth.token), None).await {
+                    Ok(_) => on_toast.emit("Server restarted".to_string()),
+                    Err(e) => on_toast.emit(format!("Restart failed: {e}")),
+                }
+            });
+        })
+    };
+
+    let on_shutdown_server = {
+        let auth = props.auth.clone();
+        let on_toast = props.on_toast.clone();
+        Callback::from(move |_| {
+            let auth = auth.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::post_empty("/System/Shutdown", Some(&auth.token), None).await {
+                    Ok(_) => on_toast.emit("Server shutdown requested".to_string()),
+                    Err(e) => on_toast.emit(format!("Shutdown failed: {e}")),
+                }
+            });
+        })
+    };
+
+    let server_display_name = if general.server_name.trim().is_empty() {
+        props.server_info.server_name.clone()
+    } else {
+        general.server_name.clone()
+    };
+
+    let is_lib_subtab = matches!(
+        tab.as_str(),
+        "libraries" | "libraries-display" | "libraries-metadata" | "libraries-nfo"
+    );
+
+    html! {
+        <div class="jf-admin-shell">
+            <aside class="jf-admin-sidebar">
+                <div class="jf-admin-brand">
+                    {icons::jellyfin_logo(28)}
+                    <div>
+                        <div class="jf-admin-brand-name">{&server_display_name}</div>
+                        <div class="jf-admin-brand-ver">{&props.server_info.version}</div>
+                    </div>
+                </div>
+
+                <div class="jf-admin-nav-group">{"Server"}</div>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "dashboard").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("dashboard") })}
+                >{icons::dashboard(18)}<span>{"Dashboard"}</span></button>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "general").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("general") })}
+                >{icons::settings(18)}<span>{"General"}</span></button>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "branding").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("branding") })}
+                >{icons::image_icon(18)}<span>{"Branding"}</span></button>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "users").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("users") })}
+                >{icons::groups(18)}<span>{"Users"}</span></button>
+
+                <button
+                    class={classes!("jf-admin-nav-item", "jf-admin-nav-accordion", is_lib_subtab.then_some("open"))}
+                    onclick={Callback::from({
+                        let libs_expanded = libs_expanded.clone();
+                        move |_| libs_expanded.set(!*libs_expanded)
+                    })}
+                >
+                    <span style="display:inline-flex;align-items:center;gap:12px;">
+                        {icons::folder(18)}<span>{"Libraries"}</span>
+                    </span>
+                    {if *libs_expanded { icons::arrow_up(15) } else { icons::arrow_down(15) }}
+                </button>
+                {
+                    if *libs_expanded {
+                        html! {
+                            <div class="jf-admin-subnav">
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "libraries").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("libraries") })}
+                                >{"Libraries"}</button>
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "libraries-display").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("libraries-display") })}
+                                >{"Display"}</button>
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "libraries-metadata").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("libraries-metadata") })}
+                                >{"Metadata"}</button>
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "libraries-nfo").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("libraries-nfo") })}
+                                >{"NFO Settings"}</button>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
+
+                <div class="jf-admin-nav-group">{"Devices"}</div>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "devices").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("devices") })}
+                >{icons::tv(18)}<span>{"Devices"}</span></button>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "activity").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("activity") })}
+                >{icons::info_icon(18)}<span>{"Activity"}</span></button>
+
+                <div class="jf-admin-nav-group">{"Live TV"}</div>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "livetv").then_some("active"))}
+                    onclick={Callback::from({
+                        let on_navigate = props.on_navigate.clone();
+                        move |_| on_navigate.emit(Route::LiveTv)
+                    })}
+                >{icons::live_tv(18)}<span>{"Live TV"}</span></button>
+
+                <div class="jf-admin-nav-group">{"Advanced"}</div>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "apikeys").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("apikeys") })}
+                >{icons::settings(18)}<span>{"API Keys"}</span></button>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "tasks").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("tasks") })}
+                >{icons::refresh(18)}<span>{"Scheduled Tasks"}</span></button>
+            </aside>
+
+            <section class="jf-admin-content">
+                {
+                    match tab.as_str() {
+                        "dashboard" => render_overview(
+                            &server_display_name,
+                            &props.server_info.version,
+                            &counts,
+                            &sessions,
+                            &activity,
+                            &storage,
+                            &on_scan_all,
+                            &on_restart_server,
+                            &on_shutdown_server,
+                            &switch_tab,
+                        ),
+                        "general" => render_general(&general, &save_server_config),
+                        "branding" => render_branding(&props.auth, &branding, &props.on_toast),
+                        "users" => render_users(
+                            &props.auth,
+                            &users,
+                            &libraries,
+                            &admin_cfg,
+                            &show_add_user,
+                            &new_user,
+                            &new_pass,
+                            &selected_user,
+                            &user_detail_tab,
+                            &user_menu_open,
+                            &user_edit_admin,
+                            &user_edit_disabled,
+                            &user_new_pw,
+                            &user_confirm_pw,
+                            &reload_tick,
+                            &save_server_config,
+                            &props.on_toast,
+                        ),
+                        "libraries" => render_libraries(
+                            &props.auth,
+                            &libraries,
+                            &views,
+                            &admin_cfg,
+                            &show_add_lib,
+                            &lib_name,
+                            &lib_type,
+                            &lib_path,
+                            &editing_lib,
+                            &lib_menu_open,
+                            &new_folder_path,
+                            &show_add_folder_input,
+                            &reload_tick,
+                            &on_scan_all,
+                            &save_server_config,
+                            &props.on_toast,
+                        ),
+                        "libraries-display" => render_libraries_display(&admin_cfg, &save_server_config),
+                        "libraries-metadata" => render_libraries_metadata(&general, &admin_cfg, &save_server_config),
+                        "libraries-nfo" => render_libraries_nfo(&users, &admin_cfg, &save_server_config),
+                        "devices" => render_devices(&sessions),
+                        "activity" => render_activity(&activity),
+                        "apikeys" => render_api_keys(&props.auth, &api_keys, &key_app, &reload_tick, &props.on_toast),
+                        "tasks" => render_tasks(&props.auth, &tasks, &reload_tick, &props.on_toast),
+                        _ => render_overview(
+                            &server_display_name,
+                            &props.server_info.version,
+                            &counts,
+                            &sessions,
+                            &activity,
+                            &storage,
+                            &on_scan_all,
+                            &on_restart_server,
+                            &on_shutdown_server,
+                            &switch_tab,
+                        ),
+                    }
+                }
+            </section>
+        </div>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_overview(
+    server_name: &str,
+    version: &str,
+    counts: &CountsState,
+    sessions: &[Value],
+    activity: &[Value],
+    storage: &Value,
+    on_scan_all: &Callback<MouseEvent>,
+    on_restart: &Callback<MouseEvent>,
+    on_shutdown: &Callback<MouseEvent>,
+    switch_tab: &Callback<&'static str>,
+) -> Html {
+    let path_rows: &[(&str, &str)] = &[
+        ("Cache", "CacheFolder"),
+        ("Image Cache", "ImageCacheFolder"),
+        ("Program Data", "ProgramDataFolder"),
+        ("Logs", "LogFolder"),
+        ("Metadata", "InternalMetadataFolder"),
+        ("Transcodes", "TranscodingTempFolder"),
+        ("Web", "WebFolder"),
+    ];
+
+    html! {
+        <div class="jf-admin-overview-grid">
+            // Column 1: Server Info, Actions, Counts, Active Devices
+            <div class="jf-admin-col">
+                <div class="jf-admin-col-head">
+                    <button class="jf-admin-section-link" onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("general") })}>
+                        <span>{"Server"}</span>{icons::chevron_right(18)}
+                    </button>
+                </div>
+                <div class="jf-admin-card jf-server-info-card">
+                    <div class="jf-kv-row"><span>{"Server name"}</span><span>{server_name}</span></div>
+                    <div class="jf-kv-row"><span>{"Server version"}</span><span>{version}</span></div>
+                    <div class="jf-kv-row"><span>{"Web version"}</span><span>{version}</span></div>
+                    <div class="jf-kv-row"><span>{"Build version"}</span><span>{version}</span></div>
+                </div>
+
+                <div class="jf-admin-action-row">
+                    <button class="jf-btn jf-btn-primary" onclick={on_scan_all.clone()}>
+                        {icons::refresh(16)}<span>{"Scan All Libraries"}</span>
+                    </button>
+                    <button class="jf-btn jf-btn-danger" onclick={on_restart.clone()}>
+                        {icons::replay(16)}<span>{"Restart"}</span>
+                    </button>
+                    <button class="jf-btn jf-btn-danger" onclick={on_shutdown.clone()}>
+                        {icons::logout(16)}<span>{"Shutdown"}</span>
+                    </button>
+                </div>
+
+                <div class="jf-admin-counts-row">
+                    <div class="jf-admin-count-card">
+                        <div>
+                            <div class="jf-count-label">{"Movies"}</div>
+                            <div class="jf-count-val">{counts.movies}</div>
+                        </div>
+                        <span class="jf-count-icon">{icons::movie(28)}</span>
+                    </div>
+                    <div class="jf-admin-count-card">
+                        <div style="display:flex;gap:22px;">
+                            <div>
+                                <div class="jf-count-label">{"Series"}</div>
+                                <div class="jf-count-val">{counts.series}</div>
+                            </div>
+                            <div>
+                                <div class="jf-count-label">{"Episodes"}</div>
+                                <div class="jf-count-val">{counts.episodes}</div>
+                            </div>
+                        </div>
+                        <span class="jf-count-icon">{icons::tv(28)}</span>
+                    </div>
+                </div>
+
+                <div class="jf-admin-col-head" style="margin-top:22px;">
+                    <button class="jf-admin-section-link" onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("devices") })}>
+                        <span>{"Devices"}</span>{icons::chevron_right(18)}
+                    </button>
+                </div>
+                <div class="jf-device-cards">
+                    {
+                        if sessions.is_empty() {
+                            html! { <div class="jf-admin-card" style="color:var(--text-muted);font-size:13px;">{"No active devices."}</div> }
+                        } else {
+                            html! {
+                                for sessions.iter().map(|s| {
+                                    let client = s.get("Client").and_then(|v| v.as_str()).unwrap_or("Web Client");
+                                    let device = s.get("DeviceName").and_then(|v| v.as_str()).unwrap_or("Browser");
+                                    let ver = s.get("ApplicationVersion").and_then(|v| v.as_str()).unwrap_or("10.10.0");
+                                    let user = s.get("UserName").and_then(|v| v.as_str()).unwrap_or("User");
+                                    html! {
+                                        <div class="jf-device-card">
+                                            <div class="jf-device-card-top">
+                                                <div class="jf-device-card-head">
+                                                    <span class="jf-device-icon">{icons::tv(22)}</span>
+                                                    <div>
+                                                        <div style="font-weight:600;font-size:14px;">{device}</div>
+                                                        <div style="font-size:12px;opacity:0.9;">{format!("{client} {ver}")}</div>
+                                                    </div>
+                                                </div>
+                                                <div style="font-size:12px;margin-top:28px;opacity:0.92;">{"Last activity less than a minute ago"}</div>
+                                            </div>
+                                            <div class="jf-device-card-foot">
+                                                <span>{user}</span>
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                            }
+                        }
+                    }
+                </div>
+            </div>
+
+            // Column 2: Activity
+            <div class="jf-admin-col">
+                <div class="jf-admin-col-head">
+                    <button class="jf-admin-section-link" onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("activity") })}>
+                        <span>{"Activity"}</span>{icons::chevron_right(18)}
+                    </button>
+                </div>
+                <div class="jf-admin-card jf-activity-feed">
+                    {
+                        if activity.is_empty() {
+                            html! { <div style="color:var(--text-muted);font-size:13px;">{"No recent activity."}</div> }
+                        } else {
+                            html! {
+                                for activity.iter().take(7).map(|a| {
+                                    let name = a.get("Name").and_then(|v| v.as_str()).unwrap_or("Event");
+                                    let date = a.get("Date").and_then(|v| v.as_str()).unwrap_or("");
+                                    let short_date = date.get(..19).unwrap_or(date).replace('T', " ");
+                                    html! {
+                                        <div class="jf-activity-item">
+                                            <span class="jf-activity-dot">{icons::info_icon(16)}</span>
+                                            <div>
+                                                <div class="jf-activity-title">{name}</div>
+                                                <div class="jf-activity-meta">{short_date}</div>
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                            }
+                        }
+                    }
+                </div>
+            </div>
+
+            // Column 3: Paths
+            <div class="jf-admin-col">
+                <div class="jf-admin-col-head">
+                    <button class="jf-admin-section-link" onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("general") })}>
+                        <span>{"Paths"}</span>{icons::chevron_right(18)}
+                    </button>
+                </div>
+                <div class="jf-admin-card jf-paths-list">
+                    {
+                        for path_rows.iter().map(|(label, key)| {
+                            let path_str = storage
+                                .get(*key)
+                                .and_then(|v| v.get("Path"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("—");
+                            html! {
+                                <div class="jf-path-item">
+                                    <div class="jf-path-label">{*label}</div>
+                                    <div class="jf-path-val">{path_str}</div>
+                                    <div class="jf-path-bar"><div class="jf-path-bar-fill" /></div>
+                                </div>
+                            }
+                        })
+                    }
+                </div>
+            </div>
+        </div>
+    }
+}
+
+fn render_general(
+    general: &UseStateHandle<ServerGeneralState>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let g = (**general).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("General server settings saved");
+        })
+    };
+
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"Settings"}</h2>
+                <div class="jf-field">
+                    <label>{"Server name"}</label>
+                    <input
+                        class="jf-input"
+                        value={g.server_name.clone()}
+                        oninput={Callback::from({
+                            let general = general.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                let mut next = (*general).clone();
+                                next.server_name = i.value();
+                                general.set(next);
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"This name will be used to identify the server and will default to the server's hostname."}</div>
+                </div>
+                {admin_select(
+                    "Preferred display language",
+                    &g.ui_culture,
+                    &[
+                        ("en-US", "English"),
+                        ("hu-HU", "Hungarian (Magyar)"),
+                        ("de-DE", "German (Deutsch)"),
+                        ("fr-FR", "French (Français)"),
+                        ("es-ES", "Spanish (Español)"),
+                    ],
+                    Some("Translating Jellyfin is an ongoing project."),
+                    Callback::from({
+                        let general = general.clone();
+                        move |v: String| {
+                            let mut next = (*general).clone();
+                            next.ui_culture = v;
+                            general.set(next);
+                        }
+                    }),
+                )}
+
+                <h2 class="jf-settings-section-title">{"Paths"}</h2>
+                <div class="jf-field">
+                    <label>{"Cache path"}</label>
+                    <input
+                        class="jf-input"
+                        value={g.cache_path.clone()}
+                        placeholder="Leave blank to use server default"
+                        oninput={Callback::from({
+                            let general = general.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                let mut next = (*general).clone();
+                                next.cache_path = i.value();
+                                general.set(next);
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"Specify a custom location for server cache files such as images. Leave blank to use the server default."}</div>
+                </div>
+                <div class="jf-field">
+                    <label>{"Metadata path"}</label>
+                    <input
+                        class="jf-input"
+                        value={g.metadata_path.clone()}
+                        placeholder="Leave blank to use server default"
+                        oninput={Callback::from({
+                            let general = general.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                let mut next = (*general).clone();
+                                next.metadata_path = i.value();
+                                general.set(next);
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"Specify a custom location for downloaded artwork and metadata."}</div>
+                </div>
+
+                <h2 class="jf-settings-section-title">{"Quick Connect"}</h2>
+                {admin_check(
+                    "Enable Quick Connect on this server",
+                    g.quick_connect,
+                    None,
+                    Callback::from({
+                        let general = general.clone();
+                        move |v: bool| {
+                            let mut next = (*general).clone();
+                            next.quick_connect = v;
+                            general.set(next);
+                        }
+                    }),
+                )}
+
+                <h2 class="jf-settings-section-title">{"Performance"}</h2>
+                <div class="jf-field">
+                    <label>{"Parallel library scan tasks limit"}</label>
+                    <input
+                        class="jf-input"
+                        value={g.scan_concurrency.clone()}
+                        placeholder="Auto (CPU core count)"
+                        oninput={Callback::from({
+                            let general = general.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                let mut next = (*general).clone();
+                                next.scan_concurrency = i.value();
+                                general.set(next);
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"Maximum number of parallel tasks during library scans. Leaving this empty will choose a limit based on your system's core count."}</div>
+                </div>
+                <div class="jf-field">
+                    <label>{"Parallel image encoding limit"}</label>
+                    <input
+                        class="jf-input"
+                        value={g.image_encoding_limit.clone()}
+                        placeholder="Auto (CPU core count)"
+                        oninput={Callback::from({
+                            let general = general.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                let mut next = (*general).clone();
+                                next.image_encoding_limit = i.value();
+                                general.set(next);
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"Maximum number of image encodings that are allowed to run in parallel. Leaving this empty will choose a limit based on your system's core count."}</div>
+                </div>
+
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+fn render_branding(
+    auth: &SessionAuth,
+    branding: &UseStateHandle<BrandingState>,
+    on_toast: &Callback<String>,
+) -> Html {
+    let b = (**branding).clone();
+    let on_save = {
+        let auth = auth.clone();
+        let branding = branding.clone();
+        let on_toast = on_toast.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            let auth = auth.clone();
+            let cur = (*branding).clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                let body = json!({
+                    "SplashscreenEnabled": cur.splashscreen_enabled,
+                    "LoginDisclaimer": cur.login_disclaimer,
+                    "CustomCss": cur.custom_css
+                });
+                match api::post_empty(
+                    "/System/Configuration/branding",
+                    Some(&auth.token),
+                    Some(&body),
+                )
+                .await
+                {
+                    Ok(_) => on_toast.emit("Branding settings saved".to_string()),
+                    Err(e) => on_toast.emit(format!("Save failed: {e}")),
+                }
+            });
+        })
+    };
+
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_save}>
+                <h2 class="jf-settings-section-title">{"Branding"}</h2>
+                <div class="jf-branding-splash-row">
+                    <div class="jf-branding-splash-preview">
+                        {icons::image_icon(44)}
+                    </div>
+                    <div style="flex:1;display:flex;flex-direction:column;gap:10px;">
+                        {admin_check(
+                            "Enable the splash screen image",
+                            b.splashscreen_enabled,
+                            Some("Custom images should be in a 16x9 aspect ratio at a minimum size of 1920x1080."),
+                            Callback::from({
+                                let branding = branding.clone();
+                                move |v: bool| {
+                                    let mut next = (*branding).clone();
+                                    next.splashscreen_enabled = v;
+                                    branding.set(next);
+                                }
+                            }),
+                        )}
+                        <button type="button" class="jf-btn jf-btn-ghost" disabled={!b.splashscreen_enabled}>{"Upload Custom Image"}</button>
+                        <button type="button" class="jf-btn jf-btn-ghost" disabled={!b.splashscreen_enabled}>{"Delete Custom Image"}</button>
+                    </div>
+                </div>
+
+                <div class="jf-field">
+                    <label>{"Login disclaimer"}</label>
+                    <textarea
+                        class="jf-input"
+                        rows="4"
+                        value={b.login_disclaimer.clone()}
+                        oninput={Callback::from({
+                            let branding = branding.clone();
+                            move |e: InputEvent| {
+                                let t: HtmlTextAreaElement = e.target_unchecked_into();
+                                let mut next = (*branding).clone();
+                                next.login_disclaimer = t.value();
+                                branding.set(next);
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"A message that will be displayed at the bottom of the login page."}</div>
+                </div>
+
+                <div class="jf-field">
+                    <label>{"Custom CSS code"}</label>
+                    <textarea
+                        class="jf-input"
+                        rows="5"
+                        value={b.custom_css.clone()}
+                        oninput={Callback::from({
+                            let branding = branding.clone();
+                            move |e: InputEvent| {
+                                let t: HtmlTextAreaElement = e.target_unchecked_into();
+                                let mut next = (*branding).clone();
+                                next.custom_css = t.value();
+                                branding.set(next);
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"Apply your custom CSS code for theming/branding on the web interface."}</div>
+                </div>
+
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_users(
+    auth: &SessionAuth,
+    users: &[UserDto],
+    libraries: &[VirtualFolderDto],
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    show_add_user: &UseStateHandle<bool>,
+    new_user: &UseStateHandle<String>,
+    new_pass: &UseStateHandle<String>,
+    selected_user: &UseStateHandle<Option<UserDto>>,
+    user_detail_tab: &UseStateHandle<String>,
+    user_menu_open: &UseStateHandle<Option<String>>,
+    user_edit_admin: &UseStateHandle<bool>,
+    user_edit_disabled: &UseStateHandle<bool>,
+    user_new_pw: &UseStateHandle<String>,
+    user_confirm_pw: &UseStateHandle<String>,
+    reload_tick: &UseStateHandle<u32>,
+    save_server_config: &Callback<&'static str>,
+    on_toast: &Callback<String>,
+) -> Html {
+    if let Some(u) = (**selected_user).clone() {
+        let uid = u.id.clone();
+        let ext = admin_cfg
+            .user_policies
+            .get(&uid)
+            .cloned()
+            .unwrap_or_default();
+        let active_sub = (**user_detail_tab).clone();
+
+        let upd_ext = |f: fn(&mut UserExtendedPolicy, bool)| {
+            let admin_cfg = admin_cfg.clone();
+            let uid = uid.clone();
+            Callback::from(move |v: bool| {
+                let mut next = (*admin_cfg).clone();
+                let entry = next.user_policies.entry(uid.clone()).or_default();
+                f(entry, v);
+                admin_cfg.set(next);
+            })
+        };
+
+        let on_save_user = {
+            let auth = auth.clone();
+            let uid = uid.clone();
+            let is_admin = **user_edit_admin;
+            let is_disabled = **user_edit_disabled;
+            let save_server_config = save_server_config.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            Callback::from(move |e: SubmitEvent| {
+                e.prevent_default();
+                let auth = auth.clone();
+                let uid = uid.clone();
+                let save_server_config = save_server_config.clone();
+                let reload_tick = reload_tick.clone();
+                let on_toast = on_toast.clone();
+                spawn_local(async move {
+                    let body = json!({
+                        "IsAdministrator": is_admin,
+                        "IsDisabled": is_disabled
+                    });
+                    match api::post_empty(
+                        &format!("/Users/{uid}/Policy"),
+                        Some(&auth.token),
+                        Some(&body),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            save_server_config.emit("User profile & permissions saved");
+                            reload_tick.set(*reload_tick + 1);
+                        }
+                        Err(err) => on_toast.emit(format!("Save failed: {err}")),
+                    }
+                });
+            })
+        };
+
+        let on_save_user_pw = {
+            let auth = auth.clone();
+            let uid = uid.clone();
+            let user_new_pw = user_new_pw.clone();
+            let user_confirm_pw = user_confirm_pw.clone();
+            let on_toast = on_toast.clone();
+            Callback::from(move |e: SubmitEvent| {
+                e.prevent_default();
+                if *user_new_pw != *user_confirm_pw {
+                    on_toast.emit("Passwords do not match".to_string());
+                    return;
+                }
+                let auth = auth.clone();
+                let uid = uid.clone();
+                let pw = (*user_new_pw).clone();
+                let user_new_pw = user_new_pw.clone();
+                let user_confirm_pw = user_confirm_pw.clone();
+                let on_toast = on_toast.clone();
+                spawn_local(async move {
+                    match api::post_empty(
+                        &format!("/Users/{uid}/Password"),
+                        Some(&auth.token),
+                        Some(&json!({ "NewPw": pw, "ResetPassword": false })),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            user_new_pw.set(String::new());
+                            user_confirm_pw.set(String::new());
+                            on_toast.emit("User password updated".to_string());
+                        }
+                        Err(err) => on_toast.emit(format!("Password update failed: {err}")),
+                    }
+                });
+            })
+        };
+
+        return html! {
+            <div class="jf-admin-form-wrap">
+                <h1 class="jf-admin-page-title">{&u.name}</h1>
+                <div class="jf-admin-subtabs">
+                    {
+                        for [
+                            ("profile", "Profile"),
+                            ("access", "Access"),
+                            ("parental", "Parental Control"),
+                            ("password", "Password"),
+                        ].iter().map(|(k, lbl)| {
+                            let key = (*k).to_string();
+                            let user_detail_tab = user_detail_tab.clone();
+                            html! {
+                                <button
+                                    class={classes!("jf-admin-subtab", (active_sub == *k).then_some("active"))}
+                                    onclick={Callback::from(move |_| user_detail_tab.set(key.clone()))}
+                                >{*lbl}</button>
+                            }
+                        })
+                    }
+                </div>
+
+                {
+                    match active_sub.as_str() {
+                        "password" => html! {
+                            <form class="jf-settings-form" onsubmit={on_save_user_pw}>
+                                <div class="jf-field">
+                                    <label>{"New password"}</label>
+                                    <input
+                                        type="password"
+                                        class="jf-input"
+                                        value={(**user_new_pw).clone()}
+                                        oninput={Callback::from({
+                                            let user_new_pw = user_new_pw.clone();
+                                            move |e: InputEvent| {
+                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                user_new_pw.set(i.value());
+                                            }
+                                        })}
+                                    />
+                                </div>
+                                <div class="jf-field">
+                                    <label>{"New password confirm"}</label>
+                                    <input
+                                        type="password"
+                                        class="jf-input"
+                                        value={(**user_confirm_pw).clone()}
+                                        oninput={Callback::from({
+                                            let user_confirm_pw = user_confirm_pw.clone();
+                                            move |e: InputEvent| {
+                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                user_confirm_pw.set(i.value());
+                                            }
+                                        })}
+                                    />
+                                </div>
+                                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save Password"}</button>
+                            </form>
+                        },
+                        "access" => html! {
+                            <div class="jf-settings-form">
+                                <h2 class="jf-settings-section-title">{"Library Access"}</h2>
+                                <div class="jf-admin-card">
+                                    {admin_check("Enable access to all libraries", true, None, Callback::noop())}
+                                    {
+                                        for libraries.iter().map(|l| admin_check(&l.name, true, None, Callback::noop()))
+                                    }
+                                </div>
+                                <button
+                                    type="button"
+                                    class="jf-btn jf-btn-primary jf-save-full"
+                                    onclick={Callback::from({
+                                        let save_server_config = save_server_config.clone();
+                                        move |_| save_server_config.emit("Library access saved")
+                                    })}
+                                >{"Save"}</button>
+                            </div>
+                        },
+                        "parental" => html! {
+                            <div class="jf-settings-form">
+                                <h2 class="jf-settings-section-title">{"Parental Control"}</h2>
+                                {admin_select(
+                                    "Maximum allowed parental rating",
+                                    "Unrestricted",
+                                    &[("Unrestricted", "Unrestricted"), ("PG", "PG"), ("PG-13", "PG-13"), ("TV-14", "TV-14"), ("R", "R")],
+                                    None,
+                                    Callback::noop(),
+                                )}
+                                <button
+                                    type="button"
+                                    class="jf-btn jf-btn-primary jf-save-full"
+                                    onclick={Callback::from({
+                                        let save_server_config = save_server_config.clone();
+                                        move |_| save_server_config.emit("Parental control settings saved")
+                                    })}
+                                >{"Save"}</button>
+                            </div>
+                        },
+                        _ => html! {
+                            <form class="jf-settings-form" onsubmit={on_save_user}>
+                                <div class="jf-field">
+                                    <label>{"Name"}</label>
+                                    <input class="jf-input" value={u.name.clone()} readonly=true />
+                                    <div class="jf-field-help">{"Usernames can contain letters, numbers, spaces, and standard symbols."}</div>
+                                </div>
+
+                                {admin_check("Allow remote connections to this server", ext.allow_remote_connections, Some("If unchecked, all remote connections will be blocked."), upd_ext(|p, v| p.allow_remote_connections = v))}
+                                {admin_check("Allow this user to manage the server", **user_edit_admin, None, Callback::from({
+                                    let user_edit_admin = user_edit_admin.clone();
+                                    move |v: bool| user_edit_admin.set(v)
+                                }))}
+                                {admin_check("Allow this user to manage collections", ext.allow_manage_collections, None, upd_ext(|p, v| p.allow_manage_collections = v))}
+                                {admin_check("Allow this user to edit subtitles", ext.allow_edit_subtitles, None, upd_ext(|p, v| p.allow_edit_subtitles = v))}
+
+                                <h2 class="jf-settings-section-title">{"Feature access"}</h2>
+                                <div class="jf-admin-card">
+                                    {admin_check("Allow Live TV access", ext.allow_live_tv, None, upd_ext(|p, v| p.allow_live_tv = v))}
+                                    {admin_check("Allow Live TV recording management", ext.allow_live_tv_recording, None, upd_ext(|p, v| p.allow_live_tv_recording = v))}
+                                </div>
+
+                                <h2 class="jf-settings-section-title">{"Media playback"}</h2>
+                                <div class="jf-admin-card">
+                                    {admin_check("Allow media playback", ext.allow_media_playback, None, upd_ext(|p, v| p.allow_media_playback = v))}
+                                    {admin_check("Allow audio playback that requires transcoding", ext.allow_audio_transcoding, None, upd_ext(|p, v| p.allow_audio_transcoding = v))}
+                                    {admin_check("Allow video playback that requires transcoding", ext.allow_video_transcoding, None, upd_ext(|p, v| p.allow_video_transcoding = v))}
+                                    {admin_check("Allow video playback that requires conversion without re-encoding", ext.allow_remuxing, None, upd_ext(|p, v| p.allow_remuxing = v))}
+                                    {admin_check("Force transcoding of remote media sources such as Live TV", ext.force_remote_transcoding, None, upd_ext(|p, v| p.force_remote_transcoding = v))}
+                                </div>
+
+                                <div class="jf-field">
+                                    <label>{"Internet streaming bitrate limit (Mbps)"}</label>
+                                    <input
+                                        class="jf-input"
+                                        value={ext.bitrate_limit_mbps.clone()}
+                                        oninput={Callback::from({
+                                            let admin_cfg = admin_cfg.clone();
+                                            let uid = uid.clone();
+                                            move |e: InputEvent| {
+                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                let mut next = (*admin_cfg).clone();
+                                                next.user_policies.entry(uid.clone()).or_default().bitrate_limit_mbps = i.value();
+                                                admin_cfg.set(next);
+                                            }
+                                        })}
+                                    />
+                                    <div class="jf-field-help">{"An optional per-stream bitrate limit for all out of network devices."}</div>
+                                </div>
+
+                                {admin_select(
+                                    "SyncPlay access",
+                                    &ext.syncplay_access,
+                                    &[
+                                        ("CreateAndJoinGroups", "Allow user to create and join groups"),
+                                        ("JoinGroups", "Allow user to join groups"),
+                                        ("None", "None"),
+                                    ],
+                                    Some("The SyncPlay feature enables to sync playback with other devices."),
+                                    Callback::from({
+                                        let admin_cfg = admin_cfg.clone();
+                                        let uid = uid.clone();
+                                        move |v: String| {
+                                            let mut next = (*admin_cfg).clone();
+                                            next.user_policies.entry(uid.clone()).or_default().syncplay_access = v;
+                                            admin_cfg.set(next);
+                                        }
+                                    }),
+                                )}
+
+                                <h2 class="jf-settings-section-title">{"Allow media deletion from"}</h2>
+                                <div class="jf-admin-card">
+                                    {admin_check("All libraries", ext.allow_delete_all, None, upd_ext(|p, v| p.allow_delete_all = v))}
+                                    {
+                                        for libraries.iter().map(|l| admin_check(&l.name, ext.allow_delete_all, None, Callback::noop()))
+                                    }
+                                </div>
+
+                                <h2 class="jf-settings-section-title">{"Remote Control"}</h2>
+                                <div class="jf-admin-card">
+                                    {admin_check("Allow remote control of other users", ext.allow_remote_control_users, None, upd_ext(|p, v| p.allow_remote_control_users = v))}
+                                    {admin_check("Allow remote control of shared devices", ext.allow_remote_control_shared, None, upd_ext(|p, v| p.allow_remote_control_shared = v))}
+                                </div>
+
+                                <h2 class="jf-settings-section-title">{"Other"}</h2>
+                                {admin_check("Allow media downloads", ext.allow_downloads, Some("Users can download media and store it on their devices."), upd_ext(|p, v| p.allow_downloads = v))}
+                                {admin_check("Disable this user", **user_edit_disabled, Some("The server will not allow any connections from this user."), Callback::from({
+                                    let user_edit_disabled = user_edit_disabled.clone();
+                                    move |v: bool| user_edit_disabled.set(v)
+                                }))}
+                                {admin_check("Hide this user from login screens", ext.hide_from_login, Some("Useful for private or hidden administrator accounts."), upd_ext(|p, v| p.hide_from_login = v))}
+
+                                <div class="jf-field">
+                                    <label>{"Failed login tries before user is locked out"}</label>
+                                    <input
+                                        class="jf-input"
+                                        value={ext.max_failed_logins.clone()}
+                                        oninput={Callback::from({
+                                            let admin_cfg = admin_cfg.clone();
+                                            let uid = uid.clone();
+                                            move |e: InputEvent| {
+                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                let mut next = (*admin_cfg).clone();
+                                                next.user_policies.entry(uid.clone()).or_default().max_failed_logins = i.value();
+                                                admin_cfg.set(next);
+                                            }
+                                        })}
+                                    />
+                                </div>
+                                <div class="jf-field">
+                                    <label>{"Maximum number of simultaneous user sessions"}</label>
+                                    <input
+                                        class="jf-input"
+                                        value={ext.max_sessions.clone()}
+                                        oninput={Callback::from({
+                                            let admin_cfg = admin_cfg.clone();
+                                            let uid = uid.clone();
+                                            move |e: InputEvent| {
+                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                let mut next = (*admin_cfg).clone();
+                                                next.user_policies.entry(uid.clone()).or_default().max_sessions = i.value();
+                                                admin_cfg.set(next);
+                                            }
+                                        })}
+                                    />
+                                </div>
+
+                                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+                                <button
+                                    type="button"
+                                    class="jf-btn jf-btn-ghost jf-save-full"
+                                    style="margin-top:4px;"
+                                    onclick={Callback::from({
+                                        let selected_user = selected_user.clone();
+                                        move |_| selected_user.set(None)
+                                    })}
+                                >{"Cancel"}</button>
+                            </form>
+                        }
+                    }
+                }
+            </div>
+        };
+    }
+
+    let on_create_user = {
+        let auth = auth.clone();
+        let new_user = new_user.clone();
+        let new_pass = new_pass.clone();
+        let show_add_user = show_add_user.clone();
+        let reload_tick = reload_tick.clone();
+        let on_toast = on_toast.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            let auth = auth.clone();
+            let u = (*new_user).clone();
+            let p = (*new_pass).clone();
+            let new_user = new_user.clone();
+            let new_pass = new_pass.clone();
+            let show_add_user = show_add_user.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::post_json::<UserDto>(
+                    "/Users/New",
+                    Some(&auth.token),
+                    &json!({ "Name": u, "Password": p }),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        new_user.set(String::new());
+                        new_pass.set(String::new());
+                        show_add_user.set(false);
+                        reload_tick.set(*reload_tick + 1);
+                        on_toast.emit("User created".to_string());
+                    }
+                    Err(err) => on_toast.emit(format!("Create user failed: {err}")),
+                }
+            });
+        })
+    };
+
+    html! {
+        <div>
+            <div class="jf-admin-header-row">
+                <h1 class="jf-admin-page-title">{"Users"}</h1>
+                <button
+                    class="jf-circle-plus-btn"
+                    title="Add User"
+                    onclick={Callback::from({
+                        let show_add_user = show_add_user.clone();
+                        move |_| show_add_user.set(!*show_add_user)
+                    })}
+                >{"+"}</button>
+            </div>
+
+            {
+                if **show_add_user {
+                    html! {
+                        <form class="jf-admin-card jf-inline-form" style="margin-bottom:20px;" onsubmit={on_create_user}>
+                            <input
+                                class="jf-input"
+                                style="max-width:220px;"
+                                placeholder="Username"
+                                value={(**new_user).clone()}
+                                oninput={Callback::from({
+                                    let new_user = new_user.clone();
+                                    move |e: InputEvent| {
+                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                        new_user.set(i.value());
+                                    }
+                                })}
+                            />
+                            <input
+                                type="password"
+                                class="jf-input"
+                                style="max-width:220px;"
+                                placeholder="Password"
+                                value={(**new_pass).clone()}
+                                oninput={Callback::from({
+                                    let new_pass = new_pass.clone();
+                                    move |e: InputEvent| {
+                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                        new_pass.set(i.value());
+                                    }
+                                })}
+                            />
+                            <button class="jf-btn jf-btn-primary" type="submit">{"Create"}</button>
+                            <button
+                                type="button"
+                                class="jf-btn jf-btn-ghost"
+                                onclick={Callback::from({
+                                    let show_add_user = show_add_user.clone();
+                                    move |_| show_add_user.set(false)
+                                })}
+                            >{"Cancel"}</button>
+                        </form>
+                    }
+                } else {
+                    html! {}
+                }
+            }
+
+            <div class="jf-admin-users-grid">
+                {
+                    for users.iter().map(|u| {
+                        let u_open = u.clone();
+                        let u_id = u.id.clone();
+                        let is_menu = (**user_menu_open).as_deref() == Some(u.id.as_str());
+                        let open_user = {
+                            let selected_user = selected_user.clone();
+                            let user_detail_tab = user_detail_tab.clone();
+                            let user_edit_admin = user_edit_admin.clone();
+                            let user_edit_disabled = user_edit_disabled.clone();
+                            let user_menu_open = user_menu_open.clone();
+                            Callback::from(move |_| {
+                                user_edit_admin.set(u_open.policy.is_administrator);
+                                user_edit_disabled.set(u_open.policy.is_disabled);
+                                user_detail_tab.set("profile".to_string());
+                                user_menu_open.set(None);
+                                selected_user.set(Some(u_open.clone()));
+                            })
+                        };
+                        let on_del_user = {
+                            let auth = auth.clone();
+                            let u_id = u_id.clone();
+                            let user_menu_open = user_menu_open.clone();
+                            let reload_tick = reload_tick.clone();
+                            let on_toast = on_toast.clone();
+                            Callback::from(move |e: MouseEvent| {
+                                e.stop_propagation();
+                                user_menu_open.set(None);
+                                let auth = auth.clone();
+                                let u_id = u_id.clone();
+                                let reload_tick = reload_tick.clone();
+                                let on_toast = on_toast.clone();
+                                spawn_local(async move {
+                                    match api::delete_empty(&format!("/Users/{u_id}"), Some(&auth.token)).await {
+                                        Ok(_) => {
+                                            reload_tick.set(*reload_tick + 1);
+                                            on_toast.emit("User deleted".to_string());
+                                        }
+                                        Err(err) => on_toast.emit(format!("Delete failed: {err}")),
+                                    }
+                                });
+                            })
+                        };
+                        html! {
+                            <div class="jf-admin-user-card" onclick={open_user.clone()}>
+                                <div class="jf-admin-user-avatar">
+                                    {icons::person(64)}
+                                </div>
+                                <div class="jf-admin-user-foot">
+                                    <div>
+                                        <div class="jf-admin-user-name">{&u.name}</div>
+                                        <div class="jf-admin-user-sub">
+                                            {if u.policy.is_administrator { "Administrator" } else { "User" }}
+                                        </div>
+                                    </div>
+                                    <div style="position:relative;">
+                                        <button
+                                            class="jf-icon-btn"
+                                            title="More"
+                                            onclick={Callback::from({
+                                                let user_menu_open = user_menu_open.clone();
+                                                let u_id = u.id.clone();
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    if (*user_menu_open).as_deref() == Some(u_id.as_str()) {
+                                                        user_menu_open.set(None);
+                                                    } else {
+                                                        user_menu_open.set(Some(u_id.clone()));
+                                                    }
+                                                }
+                                            })}
+                                        >{icons::more_vert(18)}</button>
+                                        {
+                                            if is_menu {
+                                                html! {
+                                                    <div class="jf-user-menu" style="top:34px;right:0;min-width:140px;">
+                                                        <button class="jf-menu-item" onclick={open_user}>
+                                                            {icons::edit(16)}<span>{"Open"}</span>
+                                                        </button>
+                                                        {
+                                                            if u.id != auth.user.id {
+                                                                html! {
+                                                                    <button class="jf-menu-item" onclick={on_del_user}>
+                                                                        {icons::delete_icon(16)}<span>{"Delete"}</span>
+                                                                    </button>
+                                                                }
+                                                            } else {
+                                                                html! {}
+                                                            }
+                                                        }
+                                                    </div>
+                                                }
+                                            } else {
+                                                html! {}
+                                            }
+                                        }
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    })
+                }
+            </div>
+        </div>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_libraries(
+    auth: &SessionAuth,
+    libraries: &[VirtualFolderDto],
+    views: &[BaseItemDto],
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    show_add_lib: &UseStateHandle<bool>,
+    lib_name: &UseStateHandle<String>,
+    lib_type: &UseStateHandle<String>,
+    lib_path: &UseStateHandle<String>,
+    editing_lib: &UseStateHandle<Option<VirtualFolderDto>>,
+    lib_menu_open: &UseStateHandle<Option<String>>,
+    new_folder_path: &UseStateHandle<String>,
+    show_add_folder_input: &UseStateHandle<bool>,
+    reload_tick: &UseStateHandle<u32>,
+    on_scan_all: &Callback<MouseEvent>,
+    save_server_config: &Callback<&'static str>,
+    on_toast: &Callback<String>,
+) -> Html {
+    let on_add_lib = {
+        let auth = auth.clone();
+        let lib_name = lib_name.clone();
+        let lib_type = lib_type.clone();
+        let lib_path = lib_path.clone();
+        let show_add_lib = show_add_lib.clone();
+        let reload_tick = reload_tick.clone();
+        let on_toast = on_toast.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            let auth = auth.clone();
+            let name = (*lib_name).clone();
+            let ctype = (*lib_type).clone();
+            let path = (*lib_path).clone();
+            let lib_name = lib_name.clone();
+            let lib_path = lib_path.clone();
+            let show_add_lib = show_add_lib.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                let url = format!(
+                    "/Library/VirtualFolders?name={}&collectionType={}&refreshLibrary=true",
+                    js_sys::encode_uri_component(&name),
+                    js_sys::encode_uri_component(&ctype),
+                );
+                match api::post_empty(
+                    &url,
+                    Some(&auth.token),
+                    Some(&json!({ "LibraryOptions": { "PathInfos": [{ "Path": path }] } })),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        lib_name.set(String::new());
+                        lib_path.set(String::new());
+                        show_add_lib.set(false);
+                        reload_tick.set(*reload_tick + 1);
+                        on_toast.emit("Media library added & scanning".to_string());
+                    }
+                    Err(err) => on_toast.emit(format!("Add library failed: {err}")),
+                }
+            });
+        })
+    };
+
+    html! {
+        <div>
+            <div class="jf-admin-action-row" style="margin-bottom:20px;">
+                <button
+                    class="jf-btn jf-btn-primary"
+                    onclick={Callback::from({
+                        let show_add_lib = show_add_lib.clone();
+                        move |_| show_add_lib.set(!*show_add_lib)
+                    })}
+                >{"+ Add Media Library"}</button>
+                <button class="jf-btn jf-btn-outline" onclick={on_scan_all.clone()}>
+                    {icons::refresh(16)}<span>{"Scan All Libraries"}</span>
+                </button>
+            </div>
+
+            {
+                if **show_add_lib {
+                    html! {
+                        <form class="jf-admin-card jf-inline-form" style="margin-bottom:22px;" onsubmit={on_add_lib}>
+                            <input
+                                class="jf-input"
+                                style="max-width:200px;"
+                                placeholder="Display name (e.g. Movies)"
+                                value={(**lib_name).clone()}
+                                oninput={Callback::from({
+                                    let lib_name = lib_name.clone();
+                                    move |e: InputEvent| {
+                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                        lib_name.set(i.value());
+                                    }
+                                })}
+                            />
+                            <select
+                                class="jf-input"
+                                style="max-width:160px;"
+                                onchange={Callback::from({
+                                    let lib_type = lib_type.clone();
+                                    move |e: Event| {
+                                        let s: HtmlSelectElement = e.target_unchecked_into();
+                                        lib_type.set(s.value());
+                                    }
+                                })}
+                            >
+                                <option value="movies" selected={**lib_type == "movies"}>{"Movies"}</option>
+                                <option value="tvshows" selected={**lib_type == "tvshows"}>{"Shows"}</option>
+                                <option value="music" selected={**lib_type == "music"}>{"Music"}</option>
+                                <option value="homevideos" selected={**lib_type == "homevideos"}>{"Mixed / Photos"}</option>
+                            </select>
+                            <input
+                                class="jf-input"
+                                style="flex:1;min-width:220px;"
+                                placeholder="Folder path (e.g. /Users/.../Downloads)"
+                                value={(**lib_path).clone()}
+                                oninput={Callback::from({
+                                    let lib_path = lib_path.clone();
+                                    move |e: InputEvent| {
+                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                        lib_path.set(i.value());
+                                    }
+                                })}
+                            />
+                            <button class="jf-btn jf-btn-primary" type="submit">{"Add"}</button>
+                            <button
+                                type="button"
+                                class="jf-btn jf-btn-ghost"
+                                onclick={Callback::from({
+                                    let show_add_lib = show_add_lib.clone();
+                                    move |_| show_add_lib.set(false)
+                                })}
+                            >{"Cancel"}</button>
+                        </form>
+                    }
+                } else {
+                    html! {}
+                }
+            }
+
+            <div class="jf-admin-libs-grid">
+                {
+                    for libraries.iter().map(|lib| {
+                        let lib_clone = lib.clone();
+                        let name_key = lib.name.clone();
+                        let is_menu = (**lib_menu_open).as_deref() == Some(lib.name.as_str());
+                        let type_lbl = match lib.collection_type.as_deref() {
+                            Some("tvshows") => "Shows",
+                            Some("movies") => "Movies",
+                            Some("music") => "Music",
+                            _ => "Mixed",
+                        };
+                        let matched_view = views.iter().find(|v| v.name == lib.name);
+                        let bg_img = matched_view
+                            .filter(|v| v.image_tags.contains_key("Primary"))
+                            .map(|v| api::image_url(&v.id, "Primary", &auth.token));
+                        let open_modal = {
+                            let editing_lib = editing_lib.clone();
+                            let lib_menu_open = lib_menu_open.clone();
+                            Callback::from(move |_| {
+                                lib_menu_open.set(None);
+                                editing_lib.set(Some(lib_clone.clone()));
+                            })
+                        };
+                        let on_remove_lib = {
+                            let auth = auth.clone();
+                            let name_key = name_key.clone();
+                            let lib_menu_open = lib_menu_open.clone();
+                            let reload_tick = reload_tick.clone();
+                            let on_toast = on_toast.clone();
+                            Callback::from(move |e: MouseEvent| {
+                                e.stop_propagation();
+                                lib_menu_open.set(None);
+                                let auth = auth.clone();
+                                let name_key = name_key.clone();
+                                let reload_tick = reload_tick.clone();
+                                let on_toast = on_toast.clone();
+                                spawn_local(async move {
+                                    let url = format!(
+                                        "/Library/VirtualFolders?name={}",
+                                        js_sys::encode_uri_component(&name_key)
+                                    );
+                                    match api::delete_empty(&url, Some(&auth.token)).await {
+                                        Ok(_) => {
+                                            reload_tick.set(*reload_tick + 1);
+                                            on_toast.emit("Library removed".to_string());
+                                        }
+                                        Err(err) => on_toast.emit(format!("Remove failed: {err}")),
+                                    }
+                                });
+                            })
+                        };
+                        html! {
+                            <div class="jf-admin-lib-card" onclick={open_modal.clone()}>
+                                <div class="jf-admin-lib-banner">
+                                    {
+                                        if let Some(src) = bg_img {
+                                            html! { <img src={src} alt={lib.name.clone()} /> }
+                                        } else {
+                                            html! {}
+                                        }
+                                    }
+                                    <div class="jf-admin-lib-banner-overlay">
+                                        <span>{&lib.name}</span>
+                                    </div>
+                                </div>
+                                <div class="jf-admin-lib-foot">
+                                    <div>
+                                        <div style="font-weight:500;font-size:14px;">{&lib.name}</div>
+                                        <div style="font-size:12px;color:var(--text-muted);">{type_lbl}</div>
+                                    </div>
+                                    <div style="position:relative;">
+                                        <button
+                                            class="jf-icon-btn"
+                                            title="More"
+                                            onclick={Callback::from({
+                                                let lib_menu_open = lib_menu_open.clone();
+                                                let name_key = lib.name.clone();
+                                                move |e: MouseEvent| {
+                                                    e.stop_propagation();
+                                                    if (*lib_menu_open).as_deref() == Some(name_key.as_str()) {
+                                                        lib_menu_open.set(None);
+                                                    } else {
+                                                        lib_menu_open.set(Some(name_key.clone()));
+                                                    }
+                                                }
+                                            })}
+                                        >{icons::more_vert(18)}</button>
+                                        {
+                                            if is_menu {
+                                                html! {
+                                                    <div class="jf-user-menu" style="top:34px;right:0;min-width:160px;">
+                                                        <button class="jf-menu-item" onclick={open_modal}>
+                                                            {icons::settings(16)}<span>{"Manage library"}</span>
+                                                        </button>
+                                                        <button class="jf-menu-item" onclick={on_scan_all.clone()}>
+                                                            {icons::refresh(16)}<span>{"Scan library"}</span>
+                                                        </button>
+                                                        <button class="jf-menu-item" onclick={on_remove_lib}>
+                                                            {icons::delete_icon(16)}<span>{"Remove"}</span>
+                                                        </button>
+                                                    </div>
+                                                }
+                                            } else {
+                                                html! {}
+                                            }
+                                        }
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    })
+                }
+            </div>
+
+            {
+                if let Some(lib) = (**editing_lib).clone() {
+                    render_library_settings_modal(
+                        auth,
+                        &lib,
+                        admin_cfg,
+                        editing_lib,
+                        new_folder_path,
+                        show_add_folder_input,
+                        reload_tick,
+                        save_server_config,
+                        on_toast,
+                    )
+                } else {
+                    html! {}
+                }
+            }
+        </div>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_library_settings_modal(
+    auth: &SessionAuth,
+    lib: &VirtualFolderDto,
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    editing_lib: &UseStateHandle<Option<VirtualFolderDto>>,
+    new_folder_path: &UseStateHandle<String>,
+    show_add_folder_input: &UseStateHandle<bool>,
+    reload_tick: &UseStateHandle<u32>,
+    save_server_config: &Callback<&'static str>,
+    on_toast: &Callback<String>,
+) -> Html {
+    let lib_key = lib.name.clone();
+    let cfg = admin_cfg
+        .library_settings
+        .get(&lib_key)
+        .cloned()
+        .unwrap_or_default();
+
+    let upd_bool = |f: fn(&mut LibrarySettings, bool)| {
+        let admin_cfg = admin_cfg.clone();
+        let lib_key = lib_key.clone();
+        Callback::from(move |v: bool| {
+            let mut next = (*admin_cfg).clone();
+            let entry = next.library_settings.entry(lib_key.clone()).or_default();
+            f(entry, v);
+            admin_cfg.set(next);
+        })
+    };
+    let upd_str = |f: fn(&mut LibrarySettings, String)| {
+        let admin_cfg = admin_cfg.clone();
+        let lib_key = lib_key.clone();
+        Callback::from(move |v: String| {
+            let mut next = (*admin_cfg).clone();
+            let entry = next.library_settings.entry(lib_key.clone()).or_default();
+            f(entry, v);
+            admin_cfg.set(next);
+        })
+    };
+
+    let on_add_folder = {
+        let auth = auth.clone();
+        let lib_name = lib.name.clone();
+        let new_folder_path = new_folder_path.clone();
+        let show_add_folder_input = show_add_folder_input.clone();
+        let editing_lib = editing_lib.clone();
+        let reload_tick = reload_tick.clone();
+        let on_toast = on_toast.clone();
+        Callback::from(move |_| {
+            let path = new_folder_path.trim().to_string();
+            if path.is_empty() {
+                return;
+            }
+            let auth = auth.clone();
+            let lib_name = lib_name.clone();
+            let new_folder_path = new_folder_path.clone();
+            let show_add_folder_input = show_add_folder_input.clone();
+            let editing_lib = editing_lib.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::post_empty(
+                    "/Library/VirtualFolders/Paths",
+                    Some(&auth.token),
+                    Some(&json!({ "Name": lib_name, "Path": path })),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        if let Some(mut cur) = (*editing_lib).clone() {
+                            cur.locations.push(path);
+                            editing_lib.set(Some(cur));
+                        }
+                        new_folder_path.set(String::new());
+                        show_add_folder_input.set(false);
+                        reload_tick.set(*reload_tick + 1);
+                        on_toast.emit("Folder added".to_string());
+                    }
+                    Err(err) => on_toast.emit(format!("Add folder failed: {err}")),
+                }
+            });
+        })
+    };
+
+    let on_ok = {
+        let editing_lib = editing_lib.clone();
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |_| {
+            save_server_config.emit("Library settings saved");
+            editing_lib.set(None);
+        })
+    };
+
+    html! {
+        <div class="jf-modal-backdrop" onclick={Callback::from({
+            let editing_lib = editing_lib.clone();
+            move |_| editing_lib.set(None)
+        })}>
+            <div class="jf-admin-lib-modal" onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}>
+                <div class="jf-admin-lib-modal-head">
+                    <button class="jf-icon-btn" onclick={Callback::from({
+                        let editing_lib = editing_lib.clone();
+                        move |_| editing_lib.set(None)
+                    })}>{icons::arrow_back(20)}</button>
+                    <span>{&lib.name}</span>
+                </div>
+
+                <div class="jf-admin-lib-modal-body">
+                    <div class="jf-admin-info-banner">
+                        {"Changes to metadata or artwork downloading settings will only apply to new content added to your library. To apply the changes to existing titles, you'll need to refresh their metadata manually."}
+                    </div>
+
+                    <div class="jf-admin-header-row" style="margin-top:14px;">
+                        <h2 class="jf-settings-section-title" style="margin:0;">{"Folders"}</h2>
+                        <button
+                            type="button"
+                            class="jf-circle-plus-btn"
+                            title="Add Folder"
+                            onclick={Callback::from({
+                                let show_add_folder_input = show_add_folder_input.clone();
+                                move |_| show_add_folder_input.set(!*show_add_folder_input)
+                            })}
+                        >{"+"}</button>
+                    </div>
+
+                    {
+                        if **show_add_folder_input {
+                            html! {
+                                <div class="jf-inline-form" style="margin:10px 0;">
+                                    <input
+                                        class="jf-input"
+                                        style="flex:1;"
+                                        placeholder="Enter folder path..."
+                                        value={(**new_folder_path).clone()}
+                                        oninput={Callback::from({
+                                            let new_folder_path = new_folder_path.clone();
+                                            move |e: InputEvent| {
+                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                new_folder_path.set(i.value());
+                                            }
+                                        })}
+                                    />
+                                    <button type="button" class="jf-btn jf-btn-primary" onclick={on_add_folder}>{"Add"}</button>
+                                </div>
+                            }
+                        } else {
+                            html! {}
+                        }
+                    }
+
+                    <div class="jf-lib-order-list" style="margin:10px 0 18px;">
+                        {
+                            for lib.locations.iter().map(|loc| {
+                                let loc_rm = loc.clone();
+                                let lib_name = lib.name.clone();
+                                let auth = auth.clone();
+                                let editing_lib = editing_lib.clone();
+                                let reload_tick = reload_tick.clone();
+                                let on_toast = on_toast.clone();
+                                html! {
+                                    <div class="jf-lib-order-row">
+                                        <span>{loc}</span>
+                                        <button
+                                            type="button"
+                                            class="jf-icon-btn"
+                                            title="Remove folder"
+                                            onclick={Callback::from(move |_| {
+                                                let auth = auth.clone();
+                                                let lib_name = lib_name.clone();
+                                                let loc_rm = loc_rm.clone();
+                                                let editing_lib = editing_lib.clone();
+                                                let reload_tick = reload_tick.clone();
+                                                let on_toast = on_toast.clone();
+                                                spawn_local(async move {
+                                                    let url = format!(
+                                                        "/Library/VirtualFolders/Paths?name={}&path={}",
+                                                        js_sys::encode_uri_component(&lib_name),
+                                                        js_sys::encode_uri_component(&loc_rm)
+                                                    );
+                                                    match api::delete_empty(&url, Some(&auth.token)).await {
+                                                        Ok(_) => {
+                                                            if let Some(mut cur) = (*editing_lib).clone() {
+                                                                cur.locations.retain(|l| l != &loc_rm);
+                                                                editing_lib.set(Some(cur));
+                                                            }
+                                                            reload_tick.set(*reload_tick + 1);
+                                                            on_toast.emit("Folder removed".to_string());
+                                                        }
+                                                        Err(err) => on_toast.emit(format!("Remove folder failed: {err}")),
+                                                    }
+                                                });
+                                            })}
+                                        >{"−"}</button>
+                                    </div>
+                                }
+                            })
+                        }
+                    </div>
+
+                    <h2 class="jf-settings-section-title">{"Library Settings"}</h2>
+                    {admin_check("Enable the library", cfg.enabled, Some("Disabling the library will hide it from all user views."), upd_bool(|s, v| s.enabled = v))}
+                    {admin_select(
+                        "Preferred download language",
+                        &cfg.preferred_download_language,
+                        &[("", ""), ("en", "English"), ("hu", "Hungarian"), ("de", "German"), ("fr", "French")],
+                        None,
+                        upd_str(|s, v| s.preferred_download_language = v),
+                    )}
+                    {admin_select(
+                        "Country/Region",
+                        &cfg.country_region,
+                        &[("", ""), ("US", "United States"), ("HU", "Hungary"), ("GB", "United Kingdom"), ("DE", "Germany")],
+                        None,
+                        upd_str(|s, v| s.country_region = v),
+                    )}
+                    {admin_check("Prefer embedded titles over filenames", cfg.prefer_embedded_titles, Some("Determine the display title to use when no internet metadata or local metadata is available."), upd_bool(|s, v| s.prefer_embedded_titles = v))}
+                    {admin_select(
+                        "Disable different types of embedded subtitles",
+                        &cfg.disable_embedded_subtitles,
+                        &[("Allow All", "Allow All"), ("Allow Text", "Allow Text"), ("Allow Image", "Allow Image"), ("Allow None", "Allow None")],
+                        Some("Disable subtitles that are packaged within media containers. Requires a full library refresh."),
+                        upd_str(|s, v| s.disable_embedded_subtitles = v),
+                    )}
+                    {admin_check("Enable real time monitoring", cfg.real_time_monitoring, Some("Changes to files will be processed immediately on supported file systems."), upd_bool(|s, v| s.real_time_monitoring = v))}
+                    {admin_check("Automatically add to collection", cfg.auto_add_to_collection, Some("When at least 2 movies have the same collection name, they will be automatically added to the collection."), upd_bool(|s, v| s.auto_add_to_collection = v))}
+
+                    <h3 class="jf-settings-subtitle">{"Metadata downloaders"}</h3>
+                    <div class="jf-lib-order-list">
+                        {
+                            for cfg.metadata_downloaders.iter().enumerate().map(|(idx, prov)| {
+                                let admin_cfg_t = admin_cfg.clone();
+                                let lk = lib_key.clone();
+                                html! {
+                                    <div class="jf-lib-order-row">
+                                        {admin_check(&prov.name, prov.enabled, None, Callback::from(move |v: bool| {
+                                            let mut next = (*admin_cfg_t).clone();
+                                            let entry = next.library_settings.entry(lk.clone()).or_default();
+                                            if let Some(p) = entry.metadata_downloaders.get_mut(idx) {
+                                                p.enabled = v;
+                                            }
+                                            admin_cfg_t.set(next);
+                                        }))}
+                                    </div>
+                                }
+                            })
+                        }
+                    </div>
+                    <div class="jf-field-help">{"Enable and rank your preferred metadata downloaders in order of priority."}</div>
+
+                    {admin_select(
+                        "Automatically refresh metadata from the internet",
+                        &cfg.auto_refresh_interval,
+                        &[("Never", "Never"), ("Every 30 days", "Every 30 days"), ("Every 60 days", "Every 60 days"), ("Every 90 days", "Every 90 days")],
+                        Some("Enabling this option may result in significantly longer library scans."),
+                        upd_str(|s, v| s.auto_refresh_interval = v),
+                    )}
+
+                    <h3 class="jf-settings-subtitle">{"Metadata savers"}</h3>
+                    <div class="jf-admin-card">
+                        {admin_check("Nfo", cfg.save_nfo, None, upd_bool(|s, v| s.save_nfo = v))}
+                    </div>
+
+                    <h3 class="jf-settings-subtitle">{"Image fetchers"}</h3>
+                    <div class="jf-lib-order-list">
+                        {
+                            for cfg.image_fetchers.iter().enumerate().map(|(idx, prov)| {
+                                let admin_cfg_t = admin_cfg.clone();
+                                let lk = lib_key.clone();
+                                html! {
+                                    <div class="jf-lib-order-row">
+                                        {admin_check(&prov.name, prov.enabled, None, Callback::from(move |v: bool| {
+                                            let mut next = (*admin_cfg_t).clone();
+                                            let entry = next.library_settings.entry(lk.clone()).or_default();
+                                            if let Some(p) = entry.image_fetchers.get_mut(idx) {
+                                                p.enabled = v;
+                                            }
+                                            admin_cfg_t.set(next);
+                                        }))}
+                                    </div>
+                                }
+                            })
+                        }
+                    </div>
+
+                    <h3 class="jf-settings-subtitle">{"Similar item providers"}</h3>
+                    <div class="jf-lib-order-list">
+                        {
+                            for cfg.similar_providers.iter().enumerate().map(|(idx, prov)| {
+                                let admin_cfg_t = admin_cfg.clone();
+                                let lk = lib_key.clone();
+                                html! {
+                                    <div class="jf-lib-order-row">
+                                        {admin_check(&prov.name, prov.enabled, None, Callback::from(move |v: bool| {
+                                            let mut next = (*admin_cfg_t).clone();
+                                            let entry = next.library_settings.entry(lk.clone()).or_default();
+                                            if let Some(p) = entry.similar_providers.get_mut(idx) {
+                                                p.enabled = v;
+                                            }
+                                            admin_cfg_t.set(next);
+                                        }))}
+                                    </div>
+                                }
+                            })
+                        }
+                    </div>
+
+                    {admin_check("Save artwork into media folders", cfg.save_artwork_into_media_folders, Some("Saving artwork into media folders will put them in a place where they can be easily edited."), upd_bool(|s, v| s.save_artwork_into_media_folders = v))}
+
+                    <h2 class="jf-settings-section-title">{"Trickplay"}</h2>
+                    {admin_check("Enable trickplay image extraction", cfg.enable_trickplay, Some("Trickplay images are similar to chapter images, except they span the entire length of the content and are used to show a preview when scrubbing through videos."), upd_bool(|s, v| s.enable_trickplay = v))}
+                    {admin_check("Extract trickplay images during the library scan", cfg.extract_trickplay_during_scan, None, upd_bool(|s, v| s.extract_trickplay_during_scan = v))}
+                    {admin_check("Save trickplay images next to media", cfg.save_trickplay_next_to_media, None, upd_bool(|s, v| s.save_trickplay_next_to_media = v))}
+
+                    <h2 class="jf-settings-section-title">{"Chapter Images"}</h2>
+                    {admin_check("Enable chapter image extraction", cfg.enable_chapter_images, Some("Extracting chapter images will allow clients to display graphical scene selection menus."), upd_bool(|s, v| s.enable_chapter_images = v))}
+                    {admin_check("Extract chapter images during the library scan", cfg.extract_chapter_images_during_scan, None, upd_bool(|s, v| s.extract_chapter_images_during_scan = v))}
+
+                    <h2 class="jf-settings-section-title">{"Subtitle Downloads"}</h2>
+                    {admin_check("Save subtitles into media folders", cfg.save_subtitles_into_media_folders, Some("Storing subtitles next to video files will allow them to be more easily managed."), upd_bool(|s, v| s.save_subtitles_into_media_folders = v))}
+                </div>
+
+                <div class="jf-admin-lib-modal-foot">
+                    <button type="button" class="jf-btn jf-btn-primary" style="min-width:140px;justify-content:center;" onclick={on_ok}>{"OK"}</button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+fn render_libraries_display(
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let ac = (**admin_cfg).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("Library display settings saved");
+        })
+    };
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"Display"}</h2>
+                {admin_select(
+                    "Date added behavior for new content",
+                    &ac.date_added_behavior,
+                    &[
+                        ("Use file creation date", "Use file creation date"),
+                        ("Use date scanned into the library", "Use date scanned into the library"),
+                    ],
+                    Some("If a metadata value is present, it will always be used before either of these options."),
+                    Callback::from({
+                        let admin_cfg = admin_cfg.clone();
+                        move |v: String| {
+                            let mut next = (*admin_cfg).clone();
+                            next.date_added_behavior = v;
+                            admin_cfg.set(next);
+                        }
+                    }),
+                )}
+                {admin_check("Display a folder view to show plain media folders", ac.display_folder_view, Some("Display folders alongside your other media libraries."), Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.display_folder_view = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                {admin_check("Display specials within seasons they aired in", ac.display_specials_within_seasons, None, Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.display_specials_within_seasons = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                {admin_check("Group movies into collections", ac.group_movies_into_collections, Some("Movies in a collection will be displayed as one grouped item when displaying movie lists."), Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.group_movies_into_collections = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                {admin_check("Group shows into collections", ac.group_shows_into_collections, Some("Shows in a collection will be displayed as one grouped item when displaying show lists."), Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.group_shows_into_collections = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                {admin_check("Enable external content in suggestions", ac.enable_external_content_in_suggestions, Some("Allow internet trailers and live TV programs to be included within suggested content."), Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.enable_external_content_in_suggestions = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+fn render_libraries_metadata(
+    general: &UseStateHandle<ServerGeneralState>,
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let g = (**general).clone();
+    let ac = (**admin_cfg).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("Metadata settings saved");
+        })
+    };
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"Preferred Metadata Language"}</h2>
+                <div class="jf-field-help" style="margin-bottom:4px;">{"These are your defaults and can be customized on a per-library basis."}</div>
+                {admin_select(
+                    "Language",
+                    &g.metadata_language,
+                    &[("en", "English"), ("hu", "Hungarian"), ("de", "German"), ("fr", "French"), ("es", "Spanish")],
+                    None,
+                    Callback::from({
+                        let general = general.clone();
+                        move |v: String| {
+                            let mut next = (*general).clone();
+                            next.metadata_language = v;
+                            general.set(next);
+                        }
+                    }),
+                )}
+                {admin_select(
+                    "Country/Region",
+                    &g.metadata_country,
+                    &[("US", "United States"), ("HU", "Hungary"), ("GB", "United Kingdom"), ("DE", "Germany")],
+                    None,
+                    Callback::from({
+                        let general = general.clone();
+                        move |v: String| {
+                            let mut next = (*general).clone();
+                            next.metadata_country = v;
+                            general.set(next);
+                        }
+                    }),
+                )}
+
+                <h2 class="jf-settings-section-title">{"Chapter Images"}</h2>
+                <div class="jf-field">
+                    <label>{"Interval"}</label>
+                    <input
+                        type="number"
+                        class="jf-input"
+                        value={ac.chapter_interval.to_string()}
+                        oninput={Callback::from({
+                            let admin_cfg = admin_cfg.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                if let Ok(v) = i.value().parse::<u32>() {
+                                    let mut next = (*admin_cfg).clone();
+                                    next.chapter_interval = v;
+                                    admin_cfg.set(next);
+                                }
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"The interval between dummy chapters in seconds. Set to 0 to disable dummy chapter generation."}</div>
+                </div>
+                {admin_select(
+                    "Resolution",
+                    &ac.chapter_resolution,
+                    &[("Match Source", "Match Source"), ("1080p", "1080p"), ("720p", "720p"), ("480p", "480p")],
+                    Some("The resolution of the extracted chapter images. Changing this will have no effect on existing dummy chapters."),
+                    Callback::from({
+                        let admin_cfg = admin_cfg.clone();
+                        move |v: String| {
+                            let mut next = (*admin_cfg).clone();
+                            next.chapter_resolution = v;
+                            admin_cfg.set(next);
+                        }
+                    }),
+                )}
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+fn render_libraries_nfo(
+    users: &[UserDto],
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let ac = (**admin_cfg).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("NFO settings saved");
+        })
+    };
+    let mut user_opts: Vec<(String, String)> = vec![("None".into(), "None".into())];
+    for u in users {
+        user_opts.push((u.name.clone(), u.name.clone()));
+    }
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"NFO Settings"}</h2>
+                <div class="jf-field-help" style="margin-bottom:4px;">{"To enable or disable NFO metadata, edit a library and find the 'Metadata savers' section."}</div>
+                <div class="jf-field">
+                    <label>{"Save user watch data to NFO files for"}</label>
+                    <select
+                        class="jf-input"
+                        value={ac.nfo_user_watch_data.clone()}
+                        onchange={Callback::from({
+                            let admin_cfg = admin_cfg.clone();
+                            move |e: Event| {
+                                let s: HtmlSelectElement = e.target_unchecked_into();
+                                let mut next = (*admin_cfg).clone();
+                                next.nfo_user_watch_data = s.value();
+                                admin_cfg.set(next);
+                            }
+                        })}
+                    >
+                        {
+                            for user_opts.iter().map(|(val, lbl)| html! {
+                                <option value={val.clone()} selected={*val == ac.nfo_user_watch_data}>{lbl}</option>
+                            })
+                        }
+                    </select>
+                    <div class="jf-field-help">{"Save watch data to NFO files for other applications to use."}</div>
+                </div>
+                {admin_check("Save image paths within NFO files", ac.nfo_save_image_paths, Some("This is recommended if you have image file names that don't conform to Kodi guidelines."), Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.nfo_save_image_paths = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                {admin_check("Enable path substitution", ac.nfo_enable_path_substitution, Some("Enable path substitution of image paths using the server's path substitution settings."), Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.nfo_enable_path_substitution = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                {admin_check("Copy extrafanart to extrathumbs field", ac.nfo_copy_extrafanart, Some("When downloading images they can be saved into both extrafanart and extrathumbs for maximum Kodi skin compatibility."), Callback::from({
+                    let admin_cfg = admin_cfg.clone();
+                    move |v: bool| {
+                        let mut next = (*admin_cfg).clone();
+                        next.nfo_copy_extrafanart = v;
+                        admin_cfg.set(next);
+                    }
+                }))}
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+fn render_devices(sessions: &[Value]) -> Html {
+    html! {
+        <div>
+            <h1 class="jf-admin-page-title">{"Devices"}</h1>
+            <div class="jf-admin-card">
+                <table class="jf-table">
+                    <thead><tr><th>{"Device"}</th><th>{"Client"}</th><th>{"User"}</th><th>{"Version"}</th></tr></thead>
+                    <tbody>
+                        {
+                            for sessions.iter().map(|s| html! {
+                                <tr>
+                                    <td>{s.get("DeviceName").and_then(|v| v.as_str()).unwrap_or("Browser")}</td>
+                                    <td>{s.get("Client").and_then(|v| v.as_str()).unwrap_or("Web")}</td>
+                                    <td>{s.get("UserName").and_then(|v| v.as_str()).unwrap_or("—")}</td>
+                                    <td>{s.get("ApplicationVersion").and_then(|v| v.as_str()).unwrap_or("—")}</td>
+                                </tr>
+                            })
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+}
+
+fn render_activity(activity: &[Value]) -> Html {
+    html! {
+        <div>
+            <h1 class="jf-admin-page-title">{"Activity"}</h1>
+            <div class="jf-admin-card">
+                <table class="jf-table">
+                    <thead><tr><th>{"Event"}</th><th>{"Type"}</th><th>{"Date"}</th></tr></thead>
+                    <tbody>
+                        {
+                            for activity.iter().map(|a| html! {
+                                <tr>
+                                    <td>{a.get("Name").and_then(|v| v.as_str()).unwrap_or("—")}</td>
+                                    <td>{a.get("Type").and_then(|v| v.as_str()).unwrap_or("—")}</td>
+                                    <td>{a.get("Date").and_then(|v| v.as_str()).unwrap_or("—")}</td>
+                                </tr>
+                            })
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+}
+
+fn render_api_keys(
+    auth: &SessionAuth,
+    api_keys: &[Value],
+    key_app: &UseStateHandle<String>,
+    reload_tick: &UseStateHandle<u32>,
+    on_toast: &Callback<String>,
+) -> Html {
+    let on_create = {
+        let auth = auth.clone();
+        let key_app = key_app.clone();
+        let reload_tick = reload_tick.clone();
+        let on_toast = on_toast.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            let app = key_app.trim().to_string();
+            if app.is_empty() {
+                return;
+            }
+            let auth = auth.clone();
+            let key_app = key_app.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                let url = format!("/Auth/Keys?app={}", js_sys::encode_uri_component(&app));
+                match api::post_empty(&url, Some(&auth.token), None).await {
+                    Ok(_) => {
+                        key_app.set(String::new());
+                        reload_tick.set(*reload_tick + 1);
+                        on_toast.emit("API key created".to_string());
+                    }
+                    Err(err) => on_toast.emit(format!("Create key failed: {err}")),
+                }
+            });
+        })
+    };
+
+    html! {
+        <div>
+            <h1 class="jf-admin-page-title">{"API Keys"}</h1>
+            <form class="jf-admin-card jf-inline-form" style="margin-bottom:18px;" onsubmit={on_create}>
+                <input
+                    class="jf-input"
+                    style="max-width:260px;"
+                    placeholder="App name (e.g. Sonarr)"
+                    value={(**key_app).clone()}
+                    oninput={Callback::from({
+                        let key_app = key_app.clone();
+                        move |e: InputEvent| {
+                            let i: HtmlInputElement = e.target_unchecked_into();
+                            key_app.set(i.value());
+                        }
+                    })}
+                />
+                <button type="submit" class="jf-btn jf-btn-primary">{"Create Key"}</button>
+            </form>
+            <div class="jf-admin-card">
+                <table class="jf-table">
+                    <thead><tr><th>{"App"}</th><th>{"Access Token"}</th><th>{"Action"}</th></tr></thead>
+                    <tbody>
+                        {
+                            for api_keys.iter().map(|k| {
+                                let token = k.get("AccessToken").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let app = k.get("AppName").and_then(|v| v.as_str()).unwrap_or("—").to_string();
+                                let auth = auth.clone();
+                                let tok_del = token.clone();
+                                let reload_tick = reload_tick.clone();
+                                let on_toast = on_toast.clone();
+                                html! {
+                                    <tr>
+                                        <td>{app}</td>
+                                        <td style="font-family:monospace;">{token}</td>
+                                        <td>
+                                            <button
+                                                class="jf-btn jf-btn-ghost"
+                                                onclick={Callback::from(move |_| {
+                                                    let auth = auth.clone();
+                                                    let tok_del = tok_del.clone();
+                                                    let reload_tick = reload_tick.clone();
+                                                    let on_toast = on_toast.clone();
+                                                    spawn_local(async move {
+                                                        if api::delete_empty(&format!("/Auth/Keys/{tok_del}"), Some(&auth.token)).await.is_ok() {
+                                                            reload_tick.set(*reload_tick + 1);
+                                                            on_toast.emit("API key revoked".to_string());
+                                                        }
+                                                    });
+                                                })}
+                                            >{"Revoke"}</button>
+                                        </td>
+                                    </tr>
+                                }
+                            })
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+}
+
+fn render_tasks(
+    auth: &SessionAuth,
+    tasks: &[Value],
+    reload_tick: &UseStateHandle<u32>,
+    on_toast: &Callback<String>,
+) -> Html {
+    html! {
+        <div>
+            <h1 class="jf-admin-page-title">{"Scheduled Tasks"}</h1>
+            <div class="jf-admin-card">
+                <table class="jf-table">
+                    <thead><tr><th>{"Task"}</th><th>{"Category"}</th><th>{"State"}</th><th>{"Action"}</th></tr></thead>
+                    <tbody>
+                        {
+                            for tasks.iter().map(|t| {
+                                let id = t.get("Id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let name = t.get("Name").and_then(|v| v.as_str()).unwrap_or("Task").to_string();
+                                let cat = t.get("Category").and_then(|v| v.as_str()).unwrap_or("System").to_string();
+                                let state = t.get("State").and_then(|v| v.as_str()).unwrap_or("Idle").to_string();
+                                let auth = auth.clone();
+                                let reload_tick = reload_tick.clone();
+                                let on_toast = on_toast.clone();
+                                html! {
+                                    <tr>
+                                        <td>{name}</td>
+                                        <td>{cat}</td>
+                                        <td>{state}</td>
+                                        <td>
+                                            <button
+                                                class="jf-btn jf-btn-primary"
+                                                onclick={Callback::from(move |_| {
+                                                    let auth = auth.clone();
+                                                    let id = id.clone();
+                                                    let reload_tick = reload_tick.clone();
+                                                    let on_toast = on_toast.clone();
+                                                    spawn_local(async move {
+                                                        match api::post_empty(&format!("/ScheduledTasks/Running/{id}"), Some(&auth.token), None).await {
+                                                            Ok(_) => {
+                                                                reload_tick.set(*reload_tick + 1);
+                                                                on_toast.emit("Task started".to_string());
+                                                            }
+                                                            Err(err) => on_toast.emit(format!("Task failed: {err}")),
+                                                        }
+                                                    });
+                                                })}
+                                            >{"Run"}</button>
+                                        </td>
+                                    </tr>
+                                }
+                            })
+                        }
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    }
+}
