@@ -13,6 +13,7 @@ pub enum Route {
         item_id: String,
         audio_idx: Option<i32>,
         subtitle_idx: Option<i32>,
+        restart: bool,
     },
     Search,
     LiveTv,
@@ -40,6 +41,7 @@ impl Route {
                 item_id,
                 audio_idx,
                 subtitle_idx,
+                restart,
             } => {
                 let mut h = format!("#/video?id={}", encode_param(item_id));
                 if let Some(a) = audio_idx {
@@ -47,6 +49,9 @@ impl Route {
                 }
                 if let Some(s) = subtitle_idx {
                     h.push_str(&format!("&sub={s}"));
+                }
+                if *restart {
+                    h.push_str("&restart=1");
                 }
                 h
             }
@@ -101,6 +106,7 @@ impl Route {
                     item_id,
                     audio_idx: get("audio").and_then(|v| v.parse().ok()),
                     subtitle_idx: get("sub").and_then(|v| v.parse().ok()),
+                    restart: get("restart").as_deref() == Some("1"),
                 },
                 _ => Route::Home,
             },

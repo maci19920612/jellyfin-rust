@@ -120,13 +120,21 @@ pub fn app() -> Html {
 
     let on_play = {
         let on_navigate = on_navigate.clone();
-        Callback::from(move |(item_id, audio_idx, subtitle_idx): (String, Option<i32>, Option<i32>)| {
-            on_navigate.emit(Route::Video {
-                item_id,
-                audio_idx,
-                subtitle_idx,
-            });
-        })
+        Callback::from(
+            move |(item_id, audio_idx, subtitle_idx, restart): (
+                String,
+                Option<i32>,
+                Option<i32>,
+                bool,
+            )| {
+                on_navigate.emit(Route::Video {
+                    item_id,
+                    audio_idx,
+                    subtitle_idx,
+                    restart,
+                });
+            },
+        )
     };
 
     let on_logout = {
@@ -164,9 +172,10 @@ pub fn app() -> Html {
         item_id,
         audio_idx,
         subtitle_idx,
+        restart,
     } = (*route).clone()
     {
-        let key = item_id.clone();
+        let key = format!("{item_id}:{restart}");
         return html! {
             <VideoRouteView
                 key={key}
@@ -174,6 +183,7 @@ pub fn app() -> Html {
                 item_id={item_id}
                 audio_idx={audio_idx}
                 subtitle_idx={subtitle_idx}
+                restart={restart}
             />
         };
     }
@@ -444,6 +454,7 @@ struct VideoRouteProps {
     item_id: String,
     audio_idx: Option<i32>,
     subtitle_idx: Option<i32>,
+    restart: bool,
 }
 
 #[function_component(VideoRouteView)]
@@ -471,6 +482,7 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
                 item={loaded}
                 initial_audio_index={props.audio_idx}
                 initial_subtitle_index={props.subtitle_idx}
+                restart={props.restart}
                 on_close={Callback::from(|_| router::navigate_back())}
             />
         },
@@ -644,7 +656,7 @@ fn setup_wizard(props: &SetupProps) -> Html {
 struct HomeProps {
     auth: SessionAuth,
     on_navigate: Callback<Route>,
-    on_play: Callback<(String, Option<i32>, Option<i32>)>,
+    on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
 }
 
 #[function_component(HomeView)]
@@ -793,7 +805,7 @@ fn render_landscape_card(
     item: &BaseItemDto,
     token: &str,
     on_navigate: Callback<Route>,
-    on_play: Callback<(String, Option<i32>, Option<i32>)>,
+    on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
 ) -> Html {
     let id = item.id.clone();
     let play_id = item.id.clone();
@@ -832,7 +844,7 @@ fn render_landscape_card(
                                     title="Play"
                                     onclick={Callback::from(move |e: MouseEvent| {
                                         e.stop_propagation();
-                                        on_play.emit((play_id.clone(), None, None));
+                                        on_play.emit((play_id.clone(), None, None, false));
                                     })}
                                 >{icons::play_arrow(26)}</button>
                             </div>
@@ -882,7 +894,7 @@ struct LibraryGridProps {
     title: String,
     query: String,
     on_navigate: Callback<Route>,
-    on_play: Callback<(String, Option<i32>, Option<i32>)>,
+    on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
 }
 
 #[function_component(LibraryGridView)]
@@ -988,12 +1000,12 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                 <div class="jf-btn-group">
                                     <button
                                         class="jf-btn-primary"
-                                        onclick={Callback::from(move |_| on_play.emit((first_id.clone(), None, None)))}
+                                        onclick={Callback::from(move |_| on_play.emit((first_id.clone(), None, None, false)))}
                                     >{icons::play_arrow(18)}<span>{"Play All"}</span></button>
                                     <button
                                         class="jf-btn-primary"
                                         title="Shuffle"
-                                        onclick={Callback::from(move |_| on_play2.emit((first_id2.clone(), None, None)))}
+                                        onclick={Callback::from(move |_| on_play2.emit((first_id2.clone(), None, None, false)))}
                                     >{icons::shuffle(18)}</button>
                                 </div>
                             }
@@ -1151,7 +1163,7 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                                                             title="Play"
                                                                             onclick={Callback::from(move |e: MouseEvent| {
                                                                                 e.stop_propagation();
-                                                                                on_play.emit((play_id.clone(), None, None));
+                                                                                on_play.emit((play_id.clone(), None, None, false));
                                                                             })}
                                                                         >{icons::play_arrow(26)}</button>
                                                                     </div>
@@ -1227,7 +1239,7 @@ struct ItemDetailProps {
     auth: SessionAuth,
     item_id: String,
     on_navigate: Callback<Route>,
-    on_play: Callback<(String, Option<i32>, Option<i32>)>,
+    on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
     on_toast: Callback<String>,
 }
 
@@ -1474,14 +1486,24 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                             {
                                 if let Some(target_id) = playable_id {
                                     let on_play = props.on_play.clone();
+                                    let on_restart = props.on_play.clone();
+                                    let target_restart = target_id.clone();
                                     let a = *selected_audio;
                                     let s = *selected_sub;
                                     html! {
-                                        <button
-                                            class="jf-action-circle play"
-                                            title="Play"
-                                            onclick={Callback::from(move |_| on_play.emit((target_id.clone(), a, s)))}
-                                        >{icons::play_arrow(22)}</button>
+                                        <>
+                                            <button
+                                                class="jf-action-circle play"
+                                                title="Play"
+                                                onclick={Callback::from(move |_| on_play.emit((target_id.clone(), a, s, false)))}
+                                            >{icons::play_arrow(22)}</button>
+                                            <button
+                                                class="jf-action-circle"
+                                                title="Restart from beginning"
+                                                aria-label="Restart from beginning"
+                                                onclick={Callback::from(move |_| on_restart.emit((target_restart.clone(), a, s, true)))}
+                                            >{icons::replay(20)}</button>
+                                        </>
                                     }
                                 } else {
                                     html! {}
@@ -2120,7 +2142,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                 title="Play Episode"
                                                                 onclick={Callback::from(move |e: MouseEvent| {
                                                                     e.stop_propagation();
-                                                                    on_play.emit((play_id.clone(), None, None));
+                                                                    on_play.emit((play_id.clone(), None, None, false));
                                                                 })}
                                                             >{icons::play_arrow(20)}</button>
                                                         </div>
@@ -2496,9 +2518,29 @@ fn dashboard_view(props: &DashboardProps) -> Html {
         ("users", "Users"),
     ];
 
+    let on_restart_server = {
+        let auth = props.auth.clone();
+        let on_toast = props.on_toast.clone();
+        Callback::from(move |_| {
+            let auth = auth.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::post_empty("/System/Restart", Some(&auth.token), None).await {
+                    Ok(_) => on_toast.emit("Server restarted and transcode cache cleared".to_string()),
+                    Err(e) => on_toast.emit(format!("Restart failed: {e}")),
+                }
+            });
+        })
+    };
+
     html! {
         <main class="jf-main">
-            <h1 class="jf-grid-title" style="margin-bottom:18px;">{"Server Dashboard"}</h1>
+            <div class="jf-lib-toolbar">
+                <h1 class="jf-grid-title">{"Server Dashboard"}</h1>
+                <button class="jf-btn-secondary" onclick={on_restart_server}>
+                    {icons::replay(16)}<span>{"Restart Server"}</span>
+                </button>
+            </div>
             <div class="jf-dashboard-layout">
                 <aside class="jf-dashboard-nav">
                     <div class="jf-dashboard-nav-title">{"Server"}</div>

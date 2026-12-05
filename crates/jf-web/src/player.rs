@@ -115,6 +115,8 @@ pub struct PlayerProps {
     pub item: BaseItemDto,
     pub initial_audio_index: Option<i32>,
     pub initial_subtitle_index: Option<i32>,
+    #[prop_or(false)]
+    pub restart: bool,
     pub on_close: Callback<()>,
 }
 
@@ -232,12 +234,16 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
     let audio_idx = use_state(|| props.initial_audio_index);
     let subtitle_idx = use_state(|| props.initial_subtitle_index);
-    let resume_secs = props
-        .item
-        .user_data
-        .as_ref()
-        .map(|u| u.playback_position_ticks as f64 / 10_000_000.0)
-        .unwrap_or(0.0);
+    let resume_secs = if props.restart {
+        0.0
+    } else {
+        props
+            .item
+            .user_data
+            .as_ref()
+            .map(|u| u.playback_position_ticks as f64 / 10_000_000.0)
+            .unwrap_or(0.0)
+    };
     let base_offset = use_state(|| if resume_secs > 5.0 { resume_secs } else { 0.0 });
     let current_time = use_state(|| *base_offset);
     let duration_secs = use_state(|| {

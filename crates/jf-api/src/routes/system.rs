@@ -1,6 +1,6 @@
 use axum::extract::{Query, State};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use http::{header, StatusCode};
@@ -20,6 +20,7 @@ pub fn routes() -> Router<AppState> {
         .route("/System/Info", get(system_info))
         .route("/System/Info/Public", get(public_system_info))
         .route("/System/Ping", get(ping).post(ping))
+        .route("/System/Restart", post(restart_server))
         .route("/System/Endpoint", get(system_endpoint))
         .route("/System/Configuration", get(get_configuration).post(update_configuration))
         .route("/System/ActivityLog/Entries", get(activity_log_entries))
@@ -39,6 +40,17 @@ async fn health() -> &'static str {
 
 async fn ping() -> &'static str {
     "Jellyfin Server"
+}
+
+async fn restart_server(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state.transcode.cleanup_all().await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn public_system_info(
