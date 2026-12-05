@@ -1436,3 +1436,92 @@ async fn media_volume_directory_browser_and_readonly_isolation_e2e() {
         .collect();
     assert_eq!(media_entries.len(), 2);
 }
+
+fn write_test_bmp(path: &std::path::Path, w: u32, h: u32) {
+    let row_stride = (w * 3).div_ceil(4) * 4;
+    let pixel_bytes = row_stride * h;
+    let file_size = 54 + pixel_bytes;
+    let mut buf = Vec::with_capacity(file_size as usize);
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(w as i32).to_le_bytes());
+    buf.extend_from_slice(&(h as i32).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&pixel_bytes.to_le_bytes());
+    buf.extend_from_slice(&2835u32.to_le_bytes());
+    buf.extend_from_slice(&2835u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.resize(file_size as usize, 0x64);
+    std::fs::write(path, buf).unwrap();
+}
+
+#[tokio::test]
+async fn image_resize_and_disk_cache_e2e() {
+    let h = TestHarness::new("img_resize").await;
+    let (_, _) = h.complete_setup_and_login().await;
+
+    let lib = h
+        .state
+        .db
+        .create_library("Movies", "movies", &["/media".to_string()])
+        .await
+        .unwrap();
+    let movie = mk_item_row("movresize1", &lib.id, "Movie", "Big Poster");
+    h.state.db.upsert_item(&movie).await.unwrap();
+
+    // Create a large 1200x800 BMP poster
+    let src_path = h.tmp_dir.join("big_poster.bmp");
+    write_test_bmp(&src_path, 1200, 800);
+    let orig_len = std::fs::metadata(&src_path).unwrap().len() as usize;
+    h.state
+        .db
+        .upsert_item_image("movresize1", "Primary", &src_path.to_string_lossy())
+        .await
+        .unwrap();
+
+    // Request downscaled 300px-wide JPEG
+    let req1 = Request::builder()
+        .method(Method::GET)
+        .uri("/Items/movresize1/Images/Primary?maxWidth=300&quality=85")
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs1, body1) = h.send(req1).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs1.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "image/jpeg"
+    );
+    assert!(body1.starts_with(&[0xFF, 0xD8]), "expected JPEG output");
+    assert!(
+        body1.len() < orig_len / 10,
+        "downscaled JPEG ({} bytes) should be much smaller than original ({} bytes)",
+        body1.len(),
+        orig_len
+    );
+    let etag1 = hdrs1.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+
+    // Confirm downscaled variant is cached on disk in app_data/cache/images/
+    let cache_dir = h.tmp_dir.join("cache").join("images");
+    let cached_files: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(cached_files.len(), 1);
+
+    // Second request with If-None-Match returns 304 Not Modified from cache
+    let req2 = Request::builder()
+        .method(Method::GET)
+        .uri("/Items/movresize1/Images/Primary?maxWidth=300&quality=85")
+        .header(header::IF_NONE_MATCH, &etag1)
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, body2) = h.send(req2).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(body2.is_empty());
+}

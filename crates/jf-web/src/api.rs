@@ -359,7 +359,34 @@ pub fn image_url_tagged(item_id: &str, kind: &str, token: &str, tag: Option<&str
     }
 }
 
-pub fn item_image_url(item: &BaseItemDto, kind: &str, token: &str) -> String {
+pub fn image_url_sized(
+    item_id: &str,
+    kind: &str,
+    token: &str,
+    tag: Option<&str>,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> String {
+    let mut url = image_url_tagged(item_id, kind, token, tag);
+    if let Some(w) = max_width {
+        url.push_str(&format!("&maxWidth={w}"));
+    }
+    if let Some(h) = max_height {
+        url.push_str(&format!("&maxHeight={h}"));
+    }
+    if max_width.is_some() || max_height.is_some() {
+        url.push_str("&quality=90");
+    }
+    url
+}
+
+pub fn item_image_url_sized(
+    item: &BaseItemDto,
+    kind: &str,
+    token: &str,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> String {
     let tag = if kind.eq_ignore_ascii_case("Backdrop") {
         item.backdrop_image_tags
             .first()
@@ -368,7 +395,12 @@ pub fn item_image_url(item: &BaseItemDto, kind: &str, token: &str) -> String {
     } else {
         item.image_tags.get(kind).map(|s| s.as_str())
     };
-    image_url_tagged(&item.id, kind, token, tag)
+    image_url_sized(&item.id, kind, token, tag, max_width, max_height)
+}
+
+#[allow(dead_code)]
+pub fn item_image_url(item: &BaseItemDto, kind: &str, token: &str) -> String {
+    item_image_url_sized(item, kind, token, None, None)
 }
 
 #[cfg(test)]
@@ -457,6 +489,10 @@ mod tests {
         assert_eq!(
             item_image_url(&item, "Backdrop", "tok"),
             "/Items/item123/Images/Backdrop?api_key=tok&tag=bd987654"
+        );
+        assert_eq!(
+            item_image_url_sized(&item, "Primary", "tok", Some(300), None),
+            "/Items/item123/Images/Primary?api_key=tok&tag=abcdef123456&maxWidth=300&quality=90"
         );
     }
 }

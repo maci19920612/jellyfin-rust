@@ -835,7 +835,7 @@ fn home_view(props: &HomeProps) -> Html {
                                     <div class={classes!("jf-media-thumb", (!has_cover).then_some("jf-lib-card-teal"))}>
                                         {
                                             if let Some(cid) = cover_id {
-                                                let img = api::image_url(&cid, "Primary", &props.auth.token);
+                                                let img = api::image_url_sized(&cid, "Primary", &props.auth.token, None, Some(480), None);
                                                 html! {
                                                     <>
                                                         <img src={img} alt={v.name.clone()} loading="lazy" />
@@ -1011,7 +1011,7 @@ fn render_shelf_poster_card(
 ) -> Html {
     let id = item.id.clone();
     let play_id = item.id.clone();
-    let img = api::item_image_url(item, "Primary", token);
+    let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
     let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
@@ -1090,7 +1090,7 @@ fn render_landscape_card(
 ) -> Html {
     let id = item.id.clone();
     let play_id = item.id.clone();
-    let img = api::item_image_url(item, "Primary", token);
+    let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
     let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
@@ -1393,7 +1393,7 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                     {
                                         for filtered.iter().map(|item| {
                                             let id = item.id.clone();
-                                            let img = api::item_image_url(item, "Primary", &props.auth.token);
+                                            let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
                                             let on_navigate = props.on_navigate.clone();
                                             html! {
                                                 <div
@@ -1423,7 +1423,7 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                         for filtered.iter().map(|item| {
                                             let id = item.id.clone();
                                             let play_id = item.id.clone();
-                                            let img = api::item_image_url(item, "Primary", &props.auth.token);
+                                            let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
                                             let on_navigate = props.on_navigate.clone();
                                             let on_play = props.on_play.clone();
                                             let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
@@ -1687,12 +1687,19 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     };
     let primary_img = format!(
         "{}&v={}",
-        api::image_url_tagged(poster_owner_id, "Primary", &props.auth.token, poster_tag),
+        api::image_url_sized(
+            poster_owner_id,
+            "Primary",
+            &props.auth.token,
+            poster_tag,
+            Some(440),
+            None,
+        ),
         *img_bust
     );
     let backdrop_img = format!(
         "{}&v={}",
-        api::item_image_url(&cur, "Backdrop", &props.auth.token),
+        api::item_image_url_sized(&cur, "Backdrop", &props.auth.token, Some(1280), None),
         *img_bust
     );
     let is_fav = cur.user_data.as_ref().map(|u| u.is_favorite).unwrap_or(false);
@@ -2470,7 +2477,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                         {
                                             for seasons.iter().map(|s| {
                                                 let id = s.id.clone();
-                                                let img = api::item_image_url(s, "Primary", &props.auth.token);
+                                                let img = api::item_image_url_sized(s, "Primary", &props.auth.token, Some(300), None);
                                                 let on_navigate = props.on_navigate.clone();
                                                 html! {
                                                     <div
@@ -2507,7 +2514,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 let id_played = ep.id.clone();
                                                 let id_fav = ep.id.clone();
                                                 let play_id = ep.id.clone();
-                                                let img = api::item_image_url(ep, "Primary", &props.auth.token);
+                                                let img = api::item_image_url_sized(ep, "Primary", &props.auth.token, Some(400), None);
                                                 let on_navigate = props.on_navigate.clone();
                                                 let on_nav_info = props.on_navigate.clone();
                                                 let on_nav_more = props.on_navigate.clone();
@@ -2670,7 +2677,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     for more_from_season.iter().map(|ep| {
                                                         let id = ep.id.clone();
                                                         let play_id = ep.id.clone();
-                                                        let img = api::item_image_url(ep, "Primary", &props.auth.token);
+                                                        let img = api::item_image_url_sized(ep, "Primary", &props.auth.token, Some(400), None);
                                                         let pct = ep.progress_pct();
                                                         let played = ep.user_data.as_ref().map(|u| u.played).unwrap_or(false);
                                                         let on_navigate = props.on_navigate.clone();
@@ -2855,7 +2862,7 @@ fn search_view(props: &SearchProps) -> Html {
                 {
                     for results.iter().map(|item| {
                         let id = item.id.clone();
-                        let img = api::item_image_url(item, "Primary", &props.auth.token);
+                        let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
                         let on_navigate = props.on_navigate.clone();
                         html! {
                             <div

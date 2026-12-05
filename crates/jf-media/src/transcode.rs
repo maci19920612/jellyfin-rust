@@ -345,6 +345,151 @@ fn extract_thumbnail_sync(media_path: &Path, output_path: &Path) -> bool {
     false
 }
 
+/// Computes proportional downscaled dimensions to fit within `(max_width, max_height)` without
+/// ever upscaling. Returns `None` if the source image already fits within the requested bounds.
+pub fn compute_image_resize_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let scale_w = max_width
+        .filter(|&mw| mw > 0 && src_w > mw)
+        .map(|mw| mw as f64 / src_w as f64)
+        .unwrap_or(1.0);
+    let scale_h = max_height
+        .filter(|&mh| mh > 0 && src_h > mh)
+        .map(|mh| mh as f64 / src_h as f64)
+        .unwrap_or(1.0);
+    let scale = scale_w.min(scale_h);
+    if scale >= 1.0 {
+        return None;
+    }
+    let dst_w = (((src_w as f64 * scale).round() as u32) & !1).max(2);
+    let dst_h = (((src_h as f64 * scale).round() as u32) & !1).max(2);
+    if dst_w >= src_w && dst_h >= src_h {
+        return None;
+    }
+    Some((dst_w, dst_h))
+}
+
+/// Downscales an image at `src_path` natively via libavcodec + libswscale (LANCZOS) into a JPEG
+/// cached at `dst_path`. Returns `Some(jpeg_bytes)` when downscaled, or `None` if the image is
+/// already within bounds or cannot be decoded.
+pub async fn resize_image_jpeg(
+    src_path: &Path,
+    dst_path: &Path,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    quality: Option<u8>,
+) -> Option<Vec<u8>> {
+    let src = src_path.to_path_buf();
+    let dst = dst_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        resize_image_jpeg_sync(&src, &dst, max_width, max_height, quality)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn resize_image_jpeg_sync(
+    src_path: &Path,
+    dst_path: &Path,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
+    quality: Option<u8>,
+) -> Option<Vec<u8>> {
+    ensure_ffmpeg_init();
+    let mut ictx = ffmpeg::format::input(src_path).ok()?;
+    let stream = ictx.streams().best(ffmpeg::media::Type::Video)?;
+    let stream_idx = stream.index();
+    let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
+    let mut decoder = ctx.decoder().video().ok()?;
+
+    let mut decoded = ffmpeg::frame::Video::empty();
+    let mut got_frame = false;
+    for (s, pkt) in ictx.packets() {
+        if s.index() != stream_idx {
+            continue;
+        }
+        if decoder.send_packet(&pkt).is_ok() && decoder.receive_frame(&mut decoded).is_ok() {
+            got_frame = true;
+            break;
+        }
+    }
+    if !got_frame {
+        let _ = decoder.send_eof();
+        if decoder.receive_frame(&mut decoded).is_ok() {
+            got_frame = true;
+        }
+    }
+    if !got_frame {
+        return None;
+    }
+
+    let src_w = decoded.width();
+    let src_h = decoded.height();
+    let (dst_w, dst_h) = compute_image_resize_dimensions(src_w, src_h, max_width, max_height)?;
+
+    let mut scaler = ffmpeg::software::scaling::Context::get(
+        decoded.format(),
+        src_w,
+        src_h,
+        ffmpeg::format::Pixel::YUVJ420P,
+        dst_w,
+        dst_h,
+        ffmpeg::software::scaling::Flags::LANCZOS,
+    )
+    .ok()?;
+
+    let mut scaled = ffmpeg::frame::Video::empty();
+    scaler.run(&decoded, &mut scaled).ok()?;
+    scaled.set_pts(Some(0));
+
+    let q_pct = quality.unwrap_or(90).clamp(10, 100);
+    // Map JPEG quality (100=best..10=lowest) to FFmpeg MJPEG qscale (2..=20)
+    let qscale = ((100 - q_pct) as i32 * 18 / 90 + 2).clamp(2, 20);
+    unsafe {
+        (*scaled.as_mut_ptr()).quality = qscale * ffi::FF_QP2LAMBDA as i32;
+    }
+
+    let mjpeg_codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MJPEG)?;
+    let enc_ctx = ffmpeg::codec::context::Context::new_with_codec(mjpeg_codec);
+    let mut enc_video = enc_ctx.encoder().video().ok()?;
+    enc_video.set_width(dst_w);
+    enc_video.set_height(dst_h);
+    enc_video.set_format(ffmpeg::format::Pixel::YUVJ420P);
+    enc_video.set_time_base(ffmpeg::Rational::new(1, 25));
+    unsafe {
+        (*enc_video.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_QSCALE as c_int;
+        (*enc_video.as_mut_ptr()).global_quality = qscale * ffi::FF_QP2LAMBDA as i32;
+    }
+
+    let mut encoder = enc_video.open_as(mjpeg_codec).ok()?;
+    encoder.send_frame(&scaled).ok()?;
+    let _ = encoder.send_eof();
+
+    let mut jpeg_pkt = ffmpeg::Packet::empty();
+    if encoder.receive_packet(&mut jpeg_pkt).is_ok()
+        && let Some(data) = jpeg_pkt.data()
+    {
+        let out = data.to_vec();
+        if let Some(parent) = dst_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_path = dst_path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+        if std::fs::write(&tmp_path, &out).is_ok() {
+            let _ = std::fs::rename(&tmp_path, dst_path);
+        }
+        return Some(out);
+    }
+    None
+}
+
 struct StreamSink {
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
     closed: bool,
@@ -1198,5 +1343,26 @@ mod tests {
             compute_scaled_dimensions(1280, 720, ffmpeg::Rational::new(0, 1), Some(360)),
             (640, 360)
         );
+    }
+
+    #[test]
+    fn compute_image_resize_dimensions_scales_without_upscaling() {
+        // 1000x1500 portrait poster -> maxWidth=300 -> 300x450
+        assert_eq!(
+            compute_image_resize_dimensions(1000, 1500, Some(300), None),
+            Some((300, 450))
+        );
+        // 1920x1080 backdrop -> maxWidth=480, maxHeight=480 -> 480x270
+        assert_eq!(
+            compute_image_resize_dimensions(1920, 1080, Some(480), Some(480)),
+            Some((480, 270))
+        );
+        // Never upscales when already smaller than requested bounds
+        assert_eq!(
+            compute_image_resize_dimensions(240, 360, Some(300), None),
+            None
+        );
+        // Both None -> None
+        assert_eq!(compute_image_resize_dimensions(1920, 1080, None, None), None);
     }
 }

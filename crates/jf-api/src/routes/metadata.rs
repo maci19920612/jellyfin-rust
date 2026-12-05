@@ -233,6 +233,16 @@ async fn clear_cached_visuals(state: &AppState, norm_id: &str, image_type: Optio
         )
         .await;
     }
+    // Remove any cached downscaled image variants for this item
+    let cache_dir = state.data_dir.join("cache").join("images");
+    if let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await {
+        let prefix = format!("{norm_id}_");
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
 }
 
 async fn refresh_item(

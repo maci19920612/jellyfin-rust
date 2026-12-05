@@ -13,8 +13,14 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ImageQuery {
     tag: Option<String>,
+    #[serde(alias = "maxWidth", alias = "fillWidth", alias = "width")]
+    max_width: Option<u32>,
+    #[serde(alias = "maxHeight", alias = "fillHeight", alias = "height")]
+    max_height: Option<u32>,
+    quality: Option<u8>,
 }
 
 /// Computes a deterministic 128-bit hex content ETag from image bytes so any change
@@ -92,36 +98,94 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
+async fn serve_file_with_resize_cache(
+    state: &AppState,
+    norm_id: &str,
+    image_type: &str,
+    src_path: &FsPath,
+    req_headers: &HeaderMap,
+    q: &ImageQuery,
+) -> Option<Response> {
+    let orig_bytes = tokio::fs::read(src_path).await.ok()?;
+    let has_resize = q.max_width.is_some_and(|w| w > 0) || q.max_height.is_some_and(|h| h > 0);
+    if has_resize {
+        let src_hash = compute_bytes_etag(&orig_bytes)
+            .trim_matches('"')
+            .to_string();
+        let mw = q.max_width.unwrap_or(0);
+        let mh = q.max_height.unwrap_or(0);
+        let qual = q.quality.unwrap_or(90).clamp(10, 100);
+        let cache_dir = state.data_dir.join("cache").join("images");
+        let cache_file = cache_dir.join(format!(
+            "{norm_id}_{}_{src_hash}_w{mw}_h{mh}_q{qual}.jpg",
+            image_type.to_ascii_lowercase()
+        ));
+
+        if let Ok(cached_bytes) = tokio::fs::read(&cache_file).await {
+            return Some(build_image_response(
+                cached_bytes,
+                "image/jpeg".to_string(),
+                req_headers,
+                q.tag.as_deref(),
+            ));
+        }
+
+        if let Some(resized) = jf_media::resize_image_jpeg(
+            src_path,
+            &cache_file,
+            q.max_width,
+            q.max_height,
+            Some(qual),
+        )
+        .await
+        {
+            return Some(build_image_response(
+                resized,
+                "image/jpeg".to_string(),
+                req_headers,
+                q.tag.as_deref(),
+            ));
+        }
+    }
+
+    let mime = mime_guess::from_path(src_path)
+        .first_or_octet_stream()
+        .to_string();
+    Some(build_image_response(
+        orig_bytes,
+        mime,
+        req_headers,
+        q.tag.as_deref(),
+    ))
+}
+
 async fn serve_image(
     state: &AppState,
     item_id: &str,
     image_type: &str,
     req_headers: &HeaderMap,
-    query_tag: Option<&str>,
+    q: &ImageQuery,
 ) -> Result<Response, ApiError> {
+    let norm_id = jf_db::normalize_id(item_id);
+
     if let Some(img) = state.db.get_item_image(item_id, image_type).await? {
         let path = FsPath::new(&img.path);
-        if let Ok(bytes) = tokio::fs::read(path).await {
-            let mime = mime_guess::from_path(path)
-                .first_or_octet_stream()
-                .to_string();
-            return Ok(build_image_response(bytes, mime, req_headers, query_tag));
+        if let Some(resp) =
+            serve_file_with_resize_cache(state, &norm_id, image_type, path, req_headers, q).await
+        {
+            return Ok(resp);
         }
     }
-
-    let norm_id = jf_db::normalize_id(item_id);
 
     // For Series and Season Primary covers, fetch official 2:3 poster artwork (and backfill
     // overview/genres/rating/year) via TVMaze before falling back to video frame thumbnails.
     if image_type.eq_ignore_ascii_case("Primary")
-        && let Some(bytes) = try_fetch_series_or_season_poster(state, &norm_id).await
+        && let Some(poster_path) = try_fetch_series_or_season_poster(state, &norm_id).await
+        && let Some(resp) =
+            serve_file_with_resize_cache(state, &norm_id, image_type, &poster_path, req_headers, q)
+                .await
     {
-        return Ok(build_image_response(
-            bytes,
-            "image/jpeg".to_string(),
-            req_headers,
-            query_tag,
-        ));
+        return Ok(resp);
     }
 
     // Native libav* JPEG thumbnail fallback for Primary / Backdrop images
@@ -133,14 +197,17 @@ async fn serve_image(
             let _ = jf_media::extract_thumbnail_jpeg(FsPath::new(&video_path), &thumb_path).await;
         }
         if thumb_path.is_file()
-            && let Ok(bytes) = tokio::fs::read(&thumb_path).await
-        {
-            return Ok(build_image_response(
-                bytes,
-                "image/jpeg".to_string(),
+            && let Some(resp) = serve_file_with_resize_cache(
+                state,
+                &norm_id,
+                image_type,
+                &thumb_path,
                 req_headers,
-                query_tag,
-            ));
+                q,
+            )
+            .await
+        {
+            return Ok(resp);
         }
     }
 
@@ -149,7 +216,10 @@ async fn serve_image(
     )))
 }
 
-async fn try_fetch_series_or_season_poster(state: &AppState, norm_id: &str) -> Option<Vec<u8>> {
+async fn try_fetch_series_or_season_poster(
+    state: &AppState,
+    norm_id: &str,
+) -> Option<std::path::PathBuf> {
     let mut item = state.db.get_item_by_id(norm_id).await.ok()??;
     if item.item_type != "Series" && item.item_type != "Season" {
         return None;
@@ -157,10 +227,8 @@ async fn try_fetch_series_or_season_poster(state: &AppState, norm_id: &str) -> O
 
     let poster_dir = state.data_dir.join("posters");
     let poster_path = poster_dir.join(format!("{norm_id}.jpg"));
-    if poster_path.is_file()
-        && let Ok(bytes) = tokio::fs::read(&poster_path).await
-    {
-        return Some(bytes);
+    if poster_path.is_file() {
+        return Some(poster_path);
     }
 
     let series_name = if item.item_type == "Series" {
@@ -221,8 +289,9 @@ async fn try_fetch_series_or_season_poster(state: &AppState, norm_id: &str) -> O
             .db
             .upsert_item_image(norm_id, "Primary", &poster_path.to_string_lossy())
             .await;
+        return Some(poster_path);
     }
-    Some(bytes)
+    None
 }
 
 async fn resolve_video_path_for_thumb(
@@ -268,7 +337,7 @@ async fn get_image(
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &item_id, &image_type, &headers, q.tag.as_deref()).await
+    serve_image(&state, &item_id, &image_type, &headers, &q).await
 }
 
 async fn get_image_indexed(
@@ -277,5 +346,5 @@ async fn get_image_indexed(
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &item_id, &image_type, &headers, q.tag.as_deref()).await
+    serve_image(&state, &item_id, &image_type, &headers, &q).await
 }
