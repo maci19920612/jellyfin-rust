@@ -239,7 +239,7 @@ fn build_stream_url(
         return format!("/Videos/{item_id}/stream?static=true&api_key={token}");
     }
     let mut url = format!("/Videos/{item_id}/transcode.mp4?api_key={token}");
-    if start_secs > 1.0 {
+    if start_secs > 0.5 {
         let ticks = (start_secs * 10_000_000.0) as i64;
         url.push_str(&format!("&startTimeTicks={ticks}"));
     }
@@ -253,6 +253,10 @@ fn build_stream_url(
         url.push_str(&format!("&videoBitrate={bitrate}"));
     }
     url
+}
+
+fn resolve_displayed_time(current_time: f64, scrubbing_time: Option<f64>) -> f64 {
+    scrubbing_time.unwrap_or(current_time).max(0.0)
 }
 
 #[function_component(VideoPlayer)]
@@ -287,7 +291,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
             .unwrap_or(0.0)
     };
     let base_offset = use_state(|| if resume_secs > 5.0 { resume_secs } else { 0.0 });
+    let seek_generation = use_state(|| 0u64);
     let current_time = use_state(|| *base_offset);
+    let scrubbing_time = use_state(|| Option::<f64>::None);
     let duration_secs = use_state(|| {
         props
             .item
@@ -421,10 +427,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
         *audio_idx,
     );
 
-    // Show loading spinner whenever a new stream URL begins loading
+    // Show loading spinner whenever a new stream URL or seek generation begins loading
     {
         let is_buffering = is_buffering.clone();
-        use_effect_with(stream_url.clone(), move |_| {
+        use_effect_with((stream_url.clone(), *seek_generation), move |_| {
             is_buffering.set(true);
             || ()
         });
@@ -453,10 +459,18 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let video_ref = video_ref.clone();
         let current_time = current_time.clone();
         let duration_secs = duration_secs.clone();
+        let scrubbing_active = scrubbing_time.is_some();
+        let buffering = *is_buffering;
         let base = *base_offset;
         Callback::from(move |_| {
+            if scrubbing_active {
+                return;
+            }
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 let t = v.current_time();
+                if !is_direct && buffering && t < 0.05 {
+                    return;
+                }
                 let total = if is_direct {
                     let d = v.duration();
                     if d.is_finite() && d > 0.0 {
@@ -490,17 +504,29 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let seek_to = {
         let video_ref = video_ref.clone();
         let base_offset = base_offset.clone();
+        let seek_generation = seek_generation.clone();
         let current_time = current_time.clone();
+        let scrubbing_time = scrubbing_time.clone();
+        let is_buffering = is_buffering.clone();
         let max_dur = *duration_secs;
         Callback::from(move |target: f64| {
             let clamped = target.clamp(0.0, if max_dur > 0.0 { max_dur } else { target });
+            scrubbing_time.set(None);
             current_time.set(clamped);
             if is_direct {
                 if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                     v.set_current_time(clamped);
                 }
             } else {
+                // Immediately abort the previous HTTP transcode stream before remounting <video>
+                if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                    let _ = v.pause();
+                    let _ = v.remove_attribute("src");
+                    v.load();
+                }
+                is_buffering.set(true);
                 base_offset.set(clamped);
+                seek_generation.set(*seek_generation + 1);
             }
         })
     };
@@ -597,13 +623,34 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    let on_scrubber_input = {
+        let scrubbing_time = scrubbing_time.clone();
+        Callback::from(move |e: InputEvent| {
+            let input: HtmlInputElement = e.target_unchecked_into();
+            if let Ok(val) = input.value().parse::<f64>() {
+                scrubbing_time.set(Some(val));
+            }
+        })
+    };
+
     let on_scrubber_change = {
         let seek_to = seek_to.clone();
+        let scrubbing_time = scrubbing_time.clone();
         Callback::from(move |e: Event| {
             let input: HtmlInputElement = e.target_unchecked_into();
             if let Ok(val) = input.value().parse::<f64>() {
+                scrubbing_time.set(None);
                 seek_to.emit(val);
+            } else {
+                scrubbing_time.set(None);
             }
+        })
+    };
+
+    let on_scrubber_blur = {
+        let scrubbing_time = scrubbing_time.clone();
+        Callback::from(move |_| {
+            scrubbing_time.set(None);
         })
     };
 
@@ -761,8 +808,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
         _ => props.item.name.clone(),
     };
 
-    let remaining = (*duration_secs - *current_time).max(0.0);
+    let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
+    let remaining = (*duration_secs - displayed_time).max(0.0);
     let ends_at = format_ends_at(remaining);
+    let video_key = format!("{}:{}", stream_url, *seek_generation);
     let osd_cls = if *osd_visible { "" } else { "jf-osd-hidden" };
     let root_osd_cls = if *osd_visible {
         "jf-osd-active"
@@ -796,7 +845,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         >
             <video
                 ref={video_ref.clone()}
-                key={stream_url.clone()}
+                key={video_key}
                 class="jf-player-video"
                 style={format!("object-fit:{};", aspect.css_object_fit())}
                 src={stream_url}
@@ -1299,19 +1348,21 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 })}
             >
                 <div class="jf-scrubber-row">
-                    <span class="jf-time-label">{format_hms(*current_time)}</span>
+                    <span class="jf-time-label">{format_hms(displayed_time)}</span>
                     <input
                         type="range"
                         class="jf-range jf-scrubber"
                         min="0"
                         max={duration_secs.max(1.0).to_string()}
                         step="1"
-                        value={current_time.to_string()}
+                        value={displayed_time.to_string()}
                         style={format!(
                             "--jf-range-pct:{:.3}%;",
-                            ((*current_time / duration_secs.max(1.0)) * 100.0).clamp(0.0, 100.0)
+                            ((displayed_time / duration_secs.max(1.0)) * 100.0).clamp(0.0, 100.0)
                         )}
+                        oninput={on_scrubber_input}
                         onchange={on_scrubber_change}
+                        onblur={on_scrubber_blur}
                     />
                     <span class="jf-time-label right">{format!("-{}", format_hms(remaining))}</span>
                 </div>
@@ -1559,5 +1610,22 @@ mod tests {
         assert!(transcode_url.contains("&audioStreamIndex=2"));
         assert!(transcode_url.contains("&maxHeight=720"));
         assert!(transcode_url.contains("&videoBitrate=4000000"));
+    }
+
+    #[test]
+    fn scrubber_displayed_time_prefers_active_drag_over_playback_ticks() {
+        // During normal playback, displayed time tracks current_time
+        assert_eq!(resolve_displayed_time(125.4, None), 125.4);
+        // While dragging/scrubbing, displayed time stays locked to the user's scrub position
+        assert_eq!(resolve_displayed_time(125.4, Some(600.0)), 600.0);
+        // Negative values are clamped to 0.0
+        assert_eq!(resolve_displayed_time(-5.0, None), 0.0);
+        assert_eq!(resolve_displayed_time(12.0, Some(-1.0)), 0.0);
+
+        // Seeking past 0.5s includes startTimeTicks; seeking to 0.0s omits it
+        let url_zero = build_stream_url("abc", "tok", false, QualityPreset::Auto, 0.0, None);
+        assert!(!url_zero.contains("startTimeTicks"));
+        let url_one = build_stream_url("abc", "tok", false, QualityPreset::Auto, 1.0, None);
+        assert!(url_one.contains("&startTimeTicks=10000000"));
     }
 }

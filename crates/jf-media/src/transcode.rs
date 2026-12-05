@@ -918,6 +918,97 @@ impl VideoTranscoder {
     }
 }
 
+/// Estimates one video frame's duration in `in_vid_tb` ticks for backfilling
+/// missing Matroska DTS values on leading I/P frames after a seek.
+fn estimate_frame_duration(in_vid_fps: ffmpeg::Rational, in_vid_tb: ffmpeg::Rational) -> i64 {
+    if in_vid_fps.numerator() > 0
+        && in_vid_fps.denominator() > 0
+        && in_vid_tb.numerator() > 0
+        && in_vid_tb.denominator() > 0
+    {
+        let num = in_vid_fps.denominator() as i128 * in_vid_tb.denominator() as i128;
+        let den = in_vid_fps.numerator() as i128 * in_vid_tb.numerator() as i128;
+        if den > 0 {
+            return ((num + den / 2) / den).max(1) as i64;
+        }
+    }
+    if in_vid_tb.numerator() > 0 && in_vid_tb.denominator() > 0 {
+        ((in_vid_tb.denominator() as i64) / (24 * in_vid_tb.numerator() as i64)).max(1)
+    } else {
+        1
+    }
+}
+
+/// Pure timestamp rebaser for video remuxing.
+///
+/// Matroska containers omit DTS on the first few packets after a seek (until
+/// libavformat observes enough frames to infer B-frame reorder delay). Naively
+/// substituting PTS for missing DTS on a future-displayed P-frame jumps DTS
+/// forward, crushing all subsequent B-frames and freezing the first video frame.
+/// Instead, we buffer leading `dts = None` packets until the first real DTS
+/// anchor arrives and backfill their DTS by stepping backward by `frame_dur`.
+#[derive(Debug)]
+struct RemuxVideoTimestampState {
+    frame_dur: i64,
+    base_dts: Option<i64>,
+    last_dts: Option<i64>,
+}
+
+impl RemuxVideoTimestampState {
+    fn new(frame_dur: i64) -> Self {
+        Self {
+            frame_dur: frame_dur.max(1),
+            base_dts: None,
+            last_dts: None,
+        }
+    }
+
+    /// Computes `(rebased_dts, rebased_pts)` for a packet once `base_dts` is set.
+    fn rebase_packet(&mut self, raw_dts: Option<i64>, raw_pts: Option<i64>) -> (i64, i64) {
+        let base = *self
+            .base_dts
+            .get_or_insert_with(|| raw_dts.or(raw_pts).unwrap_or(0));
+        let mut dts = match raw_dts {
+            Some(d) => d - base,
+            None => self.last_dts.map(|prev| prev + self.frame_dur).unwrap_or(0),
+        };
+        if let Some(prev) = self.last_dts
+            && dts <= prev
+        {
+            dts = prev + 1;
+        }
+        self.last_dts = Some(dts);
+        let mut pts = match raw_pts {
+            Some(p) => p - base,
+            None => dts,
+        };
+        if pts < dts {
+            pts = dts;
+        }
+        (dts, pts)
+    }
+
+    /// Establishes `base_dts` from the first observed real `anchor_dts` after
+    /// `pending_count` leading packets that had `dts = None`, returning the
+    /// synthetic raw DTS values for each pending packet.
+    fn backfill_leading_dts(&mut self, pending_count: usize, anchor_dts: i64) -> Vec<i64> {
+        let first_dts = anchor_dts - (pending_count as i64) * self.frame_dur;
+        self.base_dts = Some(first_dts);
+        (0..pending_count)
+            .map(|i| first_dts + (i as i64) * self.frame_dur)
+            .collect()
+    }
+}
+
+fn packet_ts_seconds(ts: Option<i64>, tb: ffmpeg::Rational) -> Option<f64> {
+    let v = ts?;
+    if tb.denominator() > 0 {
+        Some(v as f64 * tb.numerator() as f64 / tb.denominator() as f64)
+    } else {
+        None
+    }
+}
+
 fn run_fmp4_stream_sync(
     input_path: &Path,
     copy_video: bool,
@@ -1045,11 +1136,28 @@ fn run_fmp4_stream_sync(
         let out_aud_tb = out_aud_idx
             .map(|idx| (*(*(*octx).streams.offset(idx as isize))).time_base);
 
-        let mut first_vid_dts: Option<i64> = None;
-        let mut last_vid_dts: Option<i64> = None;
-        let mut waiting_keyframe = video_tx.is_none();
+        let frame_dur = estimate_frame_duration(in_vid_fps, in_vid_tb);
+        let mut vid_ts = RemuxVideoTimestampState::new(frame_dur);
+        let mut pending_vid: Vec<ffmpeg::Packet> = Vec::new();
+        let mut waiting_keyframe = true;
+        let mut first_vid_pts_sec: Option<f64> = None;
+        let mut audio_started = false;
 
-        for (stream, mut packet) in ictx.packets() {
+        let write_remux_vid = |mut pkt: ffmpeg::Packet,
+                               raw_dts: Option<i64>,
+                               vid_ts: &mut RemuxVideoTimestampState| {
+            let raw_pts = pkt.pts();
+            let (dts, pts) = vid_ts.rebase_packet(raw_dts, raw_pts);
+            let p = pkt.as_mut_ptr();
+            (*p).dts = dts;
+            (*p).pts = pts;
+            (*p).stream_index = out_vid_idx;
+            (*p).pos = -1;
+            ffi::av_packet_rescale_ts(p, in_vid_tb.into(), out_vid_tb);
+            let _ = ffi::av_interleaved_write_frame(octx, p);
+        };
+
+        for (stream, packet) in ictx.packets() {
             if (*sink).closed || (*sink).tx.is_closed() {
                 (*sink).closed = true;
                 info!(path = %input_path.display(), "stopping fMP4 transcode: client disconnected");
@@ -1057,6 +1165,13 @@ fn run_fmp4_stream_sync(
             }
             let s_idx = stream.index();
             if s_idx == in_vid_idx {
+                if waiting_keyframe {
+                    if !packet.is_key() {
+                        continue;
+                    }
+                    waiting_keyframe = false;
+                    first_vid_pts_sec = packet_ts_seconds(packet.pts().or(packet.dts()), in_vid_tb);
+                }
                 if let Some(ref mut vtx) = video_tx {
                     let enc_tb = (*vtx.encoder.as_ptr()).time_base;
                     let _ = vtx.process_packet(Some(&packet), |mut out_pkt| {
@@ -1066,48 +1181,50 @@ fn run_fmp4_stream_sync(
                         let _ = ffi::av_interleaved_write_frame(octx, p);
                         Ok(())
                     });
-                } else {
-                    if waiting_keyframe {
-                        if !packet.is_key() {
-                            continue;
+                } else if vid_ts.base_dts.is_none() {
+                    if let Some(anchor_dts) = packet.dts() {
+                        let synth = vid_ts.backfill_leading_dts(pending_vid.len(), anchor_dts);
+                        for (p_pkt, s_dts) in pending_vid.drain(..).zip(synth) {
+                            write_remux_vid(p_pkt, Some(s_dts), &mut vid_ts);
                         }
-                        waiting_keyframe = false;
-                    }
-                    let raw_dts = packet.dts().or(packet.pts()).unwrap_or(0);
-                    let base = *first_vid_dts.get_or_insert(raw_dts);
-                    let p = packet.as_mut_ptr();
-                    let mut dts = if (*p).dts != ffi::AV_NOPTS_VALUE {
-                        (*p).dts - base
+                        write_remux_vid(packet, Some(anchor_dts), &mut vid_ts);
                     } else {
-                        raw_dts - base
-                    };
-                    if let Some(prev) = last_vid_dts
-                        && dts <= prev
-                    {
-                        dts = prev + 1;
+                        pending_vid.push(packet);
+                        if pending_vid.len() >= 16 {
+                            for p_pkt in pending_vid.drain(..) {
+                                let d = p_pkt.dts();
+                                write_remux_vid(p_pkt, d, &mut vid_ts);
+                            }
+                        }
                     }
-                    last_vid_dts = Some(dts);
-                    let mut pts = if (*p).pts != ffi::AV_NOPTS_VALUE {
-                        (*p).pts - base
-                    } else {
-                        dts
-                    };
-                    if pts < dts {
-                        pts = dts;
-                    }
-                    (*p).dts = dts;
-                    (*p).pts = pts;
-                    (*p).stream_index = out_vid_idx;
-                    (*p).pos = -1;
-                    ffi::av_packet_rescale_ts(p, in_vid_tb.into(), out_vid_tb);
-                    let _ = ffi::av_interleaved_write_frame(octx, p);
+                } else {
+                    let d = packet.dts();
+                    write_remux_vid(packet, d, &mut vid_ts);
                 }
-            } else if let Some((in_aud_idx, _, _)) = audio_info
+            } else if let Some((in_aud_idx, in_aud_tb, _)) = audio_info
                 && s_idx == in_aud_idx
                 && !waiting_keyframe
                 && let (Some(atx), Some(aud_out_idx), Some(aud_tb)) =
                     (audio_tx.as_mut(), out_aud_idx, out_aud_tb)
             {
+                if let (Some(vid_start), Some(aud_ts)) = (
+                    first_vid_pts_sec,
+                    packet_ts_seconds(packet.pts().or(packet.dts()), in_aud_tb),
+                ) {
+                    // Drop audio packets that belong before the first video keyframe
+                    if !audio_started && aud_ts < vid_start - 0.04 {
+                        continue;
+                    }
+                    if !audio_started {
+                        let delta = aud_ts - vid_start;
+                        if delta > 0.04 && delta < 5.0 {
+                            atx.next_pts = (delta * 48_000.0).round() as i64;
+                        }
+                        audio_started = true;
+                    }
+                } else {
+                    audio_started = true;
+                }
                 let enc_tb = (*atx.encoder.as_ptr()).time_base;
                 let _ = atx.process_packet(Some(&packet), |mut out_pkt| {
                     let p = out_pkt.as_mut_ptr();
@@ -1120,6 +1237,10 @@ fn run_fmp4_stream_sync(
         }
 
         if !(*sink).closed && !(*sink).tx.is_closed() {
+            for p_pkt in pending_vid.drain(..) {
+                let d = p_pkt.dts();
+                write_remux_vid(p_pkt, d, &mut vid_ts);
+            }
             if let Some(ref mut vtx) = video_tx {
                 let enc_tb = (*vtx.encoder.as_ptr()).time_base;
                 let _ = vtx.process_packet(None, |mut out_pkt| {
@@ -1364,5 +1485,47 @@ mod tests {
         );
         // Both None -> None
         assert_eq!(compute_image_resize_dimensions(1920, 1080, None, None), None);
+    }
+
+    #[test]
+    fn remux_timestamp_state_backfills_missing_mkv_dts_after_seek() {
+        // 23.976fps in 1/1000ms timebase -> 42ms frame duration
+        let fd = estimate_frame_duration(
+            ffmpeg::Rational::new(24000, 1001),
+            ffmpeg::Rational::new(1, 1000),
+        );
+        assert_eq!(fd, 42);
+
+        // Real-world Matroska packet sequence after seeking to 600s:
+        // P0 (I): pts=598598, dts=None
+        // P1 (P): pts=598765, dts=None
+        // P2 (B): pts=598681, dts=Some(598598)
+        // P3 (B): pts=598640, dts=Some(598640)
+        // P4 (B): pts=598723, dts=Some(598681)
+        let mut state = RemuxVideoTimestampState::new(fd);
+        let synth = state.backfill_leading_dts(2, 598_598);
+        assert_eq!(synth, vec![598_514, 598_556]);
+
+        let p0 = state.rebase_packet(Some(synth[0]), Some(598_598));
+        let p1 = state.rebase_packet(Some(synth[1]), Some(598_765));
+        let p2 = state.rebase_packet(Some(598_598), Some(598_681));
+        let p3 = state.rebase_packet(Some(598_640), Some(598_640));
+        let p4 = state.rebase_packet(Some(598_681), Some(598_723));
+
+        // DTS must be strictly monotonic ~42ms steps starting at 0
+        assert_eq!(p0, (0, 84));
+        assert_eq!(p1, (42, 251));
+        assert_eq!(p2, (84, 167));
+        assert_eq!(p3, (126, 126));
+        assert_eq!(p4, (167, 209));
+
+        // Sorted presentation timestamps must form smooth ~42ms intervals (no frozen first frame)
+        let mut pts_order = [p0.1, p1.1, p2.1, p3.1, p4.1];
+        pts_order.sort_unstable();
+        assert_eq!(pts_order, [84, 126, 167, 209, 251]);
+        for pair in pts_order.windows(2) {
+            let step = pair[1] - pair[0];
+            assert!((41..=42).contains(&step), "unexpected PTS gap: {step}ms");
+        }
     }
 }
