@@ -221,6 +221,16 @@ impl MusicBrainzProvider {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TvMazeCastMember {
+    pub name: String,
+    pub role: Option<String>,
+    #[serde(rename = "Type")]
+    pub person_type: String,
+    pub image_url: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TvMazeShowMetadata {
     pub name: String,
@@ -228,8 +238,10 @@ pub struct TvMazeShowMetadata {
     pub premiered_year: Option<i32>,
     pub rating: Option<f64>,
     pub genres: Vec<String>,
+    pub studio: Option<String>,
     pub poster_url: Option<String>,
     pub season_posters: HashMap<i32, String>,
+    pub cast: Vec<TvMazeCastMember>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,9 +262,33 @@ struct TvMazeSeason {
 }
 
 #[derive(Debug, Deserialize)]
+struct TvMazePerson {
+    name: String,
+    image: Option<TvMazeImage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeCharacter {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeCastEntry {
+    person: TvMazePerson,
+    character: Option<TvMazeCharacter>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvMazeNetwork {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct TvMazeEmbedded {
     #[serde(default)]
     seasons: Vec<TvMazeSeason>,
+    #[serde(default)]
+    cast: Vec<TvMazeCastEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,6 +299,9 @@ struct TvMazeShowResponse {
     #[serde(default)]
     genres: Vec<String>,
     rating: Option<TvMazeRating>,
+    network: Option<TvMazeNetwork>,
+    #[serde(rename = "webChannel")]
+    web_channel: Option<TvMazeNetwork>,
     image: Option<TvMazeImage>,
     #[serde(rename = "_embedded")]
     embedded: Option<TvMazeEmbedded>,
@@ -294,7 +333,11 @@ impl TvMazeProvider {
         let resp = self
             .client
             .get("https://api.tvmaze.com/singlesearch/shows")
-            .query(&[("q", series_name), ("embed", "seasons")])
+            .query(&[
+                ("q", series_name),
+                ("embed[]", "seasons"),
+                ("embed[]", "cast"),
+            ])
             .send()
             .await
             .ok()?;
@@ -306,6 +349,7 @@ impl TvMazeProvider {
             .image
             .and_then(|img| img.original.or(img.medium));
         let mut season_posters = HashMap::new();
+        let mut cast = Vec::new();
         if let Some(emb) = show.embedded {
             for s in emb.seasons {
                 if let (Some(num), Some(url)) = (
@@ -315,11 +359,23 @@ impl TvMazeProvider {
                     season_posters.insert(num, url);
                 }
             }
+            for c in emb.cast.into_iter().take(24) {
+                cast.push(TvMazeCastMember {
+                    name: c.person.name,
+                    role: c.character.map(|ch| ch.name),
+                    person_type: "Actor".to_string(),
+                    image_url: c.person.image.and_then(|img| img.medium.or(img.original)),
+                });
+            }
         }
         let premiered_year = show
             .premiered
             .and_then(|d| d.get(0..4)?.parse::<i32>().ok());
         let overview = show.summary.map(|s| strip_html(&s)).filter(|s| !s.is_empty());
+        let studio = show
+            .web_channel
+            .or(show.network)
+            .map(|n| n.name);
 
         Some(TvMazeShowMetadata {
             name: show.name,
@@ -327,8 +383,10 @@ impl TvMazeProvider {
             premiered_year,
             rating: show.rating.and_then(|r| r.average),
             genres: show.genres,
+            studio,
             poster_url,
             season_posters,
+            cast,
         })
     }
 

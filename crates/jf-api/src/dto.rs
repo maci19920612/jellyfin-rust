@@ -259,6 +259,38 @@ pub struct MediaSourceInfoDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+pub struct PersonDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(rename = "Type", default = "default_actor_type")]
+    pub person_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+}
+
+fn default_actor_type() -> String {
+    "Actor".to_string()
+}
+
+fn parse_people_json(raw: &str) -> Vec<PersonDto> {
+    if let Ok(structured) = serde_json::from_str::<Vec<PersonDto>>(raw) {
+        return structured;
+    }
+    serde_json::from_str::<Vec<String>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|name| PersonDto {
+            name,
+            role: None,
+            person_type: "Actor".to_string(),
+            image_url: None,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct BaseItemDto {
     pub name: String,
     pub server_id: String,
@@ -295,6 +327,10 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artists: Vec<String>,
     pub genres: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub studios: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<PersonDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub chapters: Vec<ChapterInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +414,8 @@ impl BaseItemDto {
             album: row.album_name.clone(),
             artists: row.artist_names(),
             genres: row.genres(),
+            studios: row.studios(),
+            people: parse_people_json(&row.people_json),
             chapters: row.chapters(),
             community_rating: row.community_rating,
             official_rating: row.official_rating.clone(),
@@ -417,6 +455,8 @@ impl BaseItemDto {
             album: None,
             artists: vec![],
             genres: vec![],
+            studios: vec![],
+            people: vec![],
             chapters: vec![],
             community_rating: None,
             official_rating: None,

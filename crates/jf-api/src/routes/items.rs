@@ -45,6 +45,7 @@ pub fn routes() -> Router<AppState> {
                 .post(crate::routes::metadata::update_item_metadata)
                 .delete(delete_item),
         )
+        .route("/Items/{item_id}/Similar", get(similar_items))
         .route("/Users/{user_id}/Items/{item_id}", get(get_item_for_user))
 }
 
@@ -236,6 +237,43 @@ async fn query_items_for_user(
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     run_item_query(&state, &auth.user.id, params).await
+}
+
+async fn similar_items(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(params): Query<ItemsQueryParams>,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let norm = jf_db::normalize_id(&item_id);
+    let Some(cur) = state.db.get_item_by_id(&norm).await? else {
+        return Ok(Json(QueryResult {
+            items: vec![],
+            total_record_count: 0,
+            start_index: 0,
+        }));
+    };
+    let limit = params.limit.unwrap_or(12);
+    let (rows, _) = state
+        .db
+        .query_items(&ItemQuery {
+            include_item_types: vec![cur.item_type],
+            limit: Some(limit + 1),
+            ..Default::default()
+        })
+        .await?;
+    let filtered: Vec<ItemRow> = rows
+        .into_iter()
+        .filter(|r| r.id != norm)
+        .take(limit as usize)
+        .collect();
+    let total = filtered.len() as i64;
+    let items = hydrate_items(&state, &auth.user.id, &filtered).await?;
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: total,
+        start_index: 0,
+    }))
 }
 
 async fn resume_items(

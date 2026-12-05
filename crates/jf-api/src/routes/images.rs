@@ -134,6 +134,16 @@ async fn try_fetch_series_or_season_poster(state: &AppState, norm_id: &str) -> O
             item.genres_json = serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
             changed = true;
         }
+        if item.studios_json == "[]"
+            && let Some(ref st) = show.studio
+        {
+            item.studios_json = serde_json::to_string(&vec![st]).unwrap_or_else(|_| "[]".into());
+            changed = true;
+        }
+        if item.people_json == "[]" && !show.cast.is_empty() {
+            item.people_json = serde_json::to_string(&show.cast).unwrap_or_else(|_| "[]".into());
+            changed = true;
+        }
         if changed {
             let _ = state.db.upsert_item(&item).await;
         }

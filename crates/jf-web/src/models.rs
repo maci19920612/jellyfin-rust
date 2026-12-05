@@ -199,6 +199,18 @@ pub struct PlaybackInfoResponse {
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
+pub struct PersonDto {
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(rename = "Type", default)]
+    pub person_type: String,
+    #[serde(default)]
+    pub image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
 pub struct BaseItemDto {
     pub id: String,
     pub name: String,
@@ -232,6 +244,10 @@ pub struct BaseItemDto {
     pub container: Option<String>,
     #[serde(default)]
     pub genres: Vec<String>,
+    #[serde(default)]
+    pub studios: Vec<String>,
+    #[serde(default)]
+    pub people: Vec<PersonDto>,
     #[serde(default)]
     pub image_tags: HashMap<String, String>,
     #[serde(default)]

@@ -332,6 +332,12 @@ pub async fn fetch_item(auth: &SessionAuth, id: &str) -> Result<BaseItemDto, Str
     get_json(&format!("/Users/{}/Items/{id}", auth.user.id), Some(&auth.token)).await
 }
 
+pub async fn fetch_similar(auth: &SessionAuth, id: &str) -> Result<Vec<BaseItemDto>, String> {
+    let q: QueryResult<BaseItemDto> =
+        get_json(&format!("/Items/{id}/Similar?Limit=12"), Some(&auth.token)).await?;
+    Ok(q.items)
+}
+
 pub async fn fetch_seasons(auth: &SessionAuth, series_id: &str) -> Result<Vec<BaseItemDto>, String> {
     let q: QueryResult<BaseItemDto> =
         get_json(&format!("/Shows/{series_id}/Seasons"), Some(&auth.token)).await?;

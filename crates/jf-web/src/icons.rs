@@ -193,3 +193,7 @@ pub fn delete_icon(size: u32) -> Html {
 pub fn playlist_add(size: u32) -> Html {
     svg_icon("M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z", size)
 }
+
+pub fn person(size: u32) -> Html {
+    svg_icon("M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z", size)
+}

@@ -345,6 +345,16 @@ async fn refresh_item(
                     item.genres_json =
                         serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
                 }
+                if let Some(ref st) = show.studio
+                    && (full_refresh || item.studios_json == "[]")
+                {
+                    item.studios_json =
+                        serde_json::to_string(&vec![st]).unwrap_or_else(|_| "[]".into());
+                }
+                if !show.cast.is_empty() && (full_refresh || item.people_json == "[]") {
+                    item.people_json =
+                        serde_json::to_string(&show.cast).unwrap_or_else(|_| "[]".into());
+                }
             }
             let poster_url = if item.item_type == "Season" {
                 item.index_number

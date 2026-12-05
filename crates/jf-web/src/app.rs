@@ -1451,6 +1451,10 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let item = use_state(|| Option::<BaseItemDto>::None);
     let seasons = use_state(Vec::<BaseItemDto>::new);
     let episodes = use_state(Vec::<BaseItemDto>::new);
+    let series_first_ep = use_state(|| Option::<String>::None);
+    let similar = use_state(Vec::<BaseItemDto>::new);
+    let cast_row_ref = use_node_ref();
+    let similar_row_ref = use_node_ref();
     let selected_audio = use_state(|| Option::<i32>::None);
     let selected_sub = use_state(|| Option::<i32>::None);
     let reload_tick = use_state(|| 0u32);
@@ -1480,6 +1484,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
         let item_st = item.clone();
         let seasons_st = seasons.clone();
         let episodes_st = episodes.clone();
+        let series_first_ep_st = series_first_ep.clone();
+        let similar_st = similar.clone();
         let selected_audio = selected_audio.clone();
         let selected_sub = selected_sub.clone();
         use_effect_with((item_id.clone(), *reload_tick), move |_| {
@@ -1499,10 +1505,14 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                             if let Ok(s) = api::fetch_seasons(&auth, &fetched.id).await {
                                 seasons_st.set(s);
                             }
+                            if let Ok(eps) = api::fetch_episodes(&auth, &fetched.id, None).await {
+                                series_first_ep_st.set(eps.first().map(|e| e.id.clone()));
+                            }
                             episodes_st.set(Vec::new());
                         }
                         "Season" => {
                             seasons_st.set(Vec::new());
+                            series_first_ep_st.set(None);
                             if let Some(sid) = &fetched.series_id
                                 && let Ok(eps) =
                                     api::fetch_episodes(&auth, sid, Some(&fetched.id)).await
@@ -1513,7 +1523,15 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                         _ => {
                             seasons_st.set(Vec::new());
                             episodes_st.set(Vec::new());
+                            series_first_ep_st.set(None);
                         }
+                    }
+                    if matches!(fetched.item_type.as_str(), "Series" | "Movie")
+                        && let Ok(sim) = api::fetch_similar(&auth, &fetched.id).await
+                    {
+                        similar_st.set(sim);
+                    } else {
+                        similar_st.set(Vec::new());
                     }
                     item_st.set(Some(fetched));
                 }
@@ -1564,6 +1582,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let playable_id = match cur.item_type.as_str() {
         "Movie" | "Episode" | "Audio" => Some(cur.id.clone()),
         "Season" => episodes.first().map(|e| e.id.clone()),
+        "Series" => (*series_first_ep).clone(),
         _ => None,
     };
 
@@ -1667,7 +1686,18 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 }
                             }
                             <div class="jf-detail-meta">
-                                { if let Some(y) = cur.production_year { html! { <span>{y}</span> } } else { html! {} } }
+                                {
+                                    if let Some(y) = cur.production_year {
+                                        let yr = if cur.item_type == "Series" {
+                                            format!("{y} - Present")
+                                        } else {
+                                            y.to_string()
+                                        };
+                                        html! { <span>{yr}</span> }
+                                    } else {
+                                        html! {}
+                                    }
+                                }
                                 { if let Some(rt) = cur.runtime_minutes_label() { html! { <span>{rt}</span> } } else { html! {} } }
                                 { if let Some(r) = &cur.official_rating { html! { <span class="jf-rating-tag">{r}</span> } } else { html! {} } }
                                 {
@@ -2254,11 +2284,33 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                     }
 
                     {
-                        if !cur.genres.is_empty() {
+                        if !cur.studios.is_empty() || !cur.genres.is_empty() {
                             html! {
                                 <div class="jf-meta-table">
-                                    <div class="jf-stream-label">{"Genres"}</div>
-                                    <div>{cur.genres.join(", ")}</div>
+                                    {
+                                        if !cur.studios.is_empty() {
+                                            html! {
+                                                <>
+                                                    <div class="jf-stream-label">{"Studio"}</div>
+                                                    <div>{cur.studios.join(", ")}</div>
+                                                </>
+                                            }
+                                        } else {
+                                            html! {}
+                                        }
+                                    }
+                                    {
+                                        if !cur.genres.is_empty() {
+                                            html! {
+                                                <>
+                                                    <div class="jf-stream-label">{"Genres"}</div>
+                                                    <div>{cur.genres.join(", ")}</div>
+                                                </>
+                                            }
+                                        } else {
+                                            html! {}
+                                        }
+                                    }
                                 </div>
                             }
                         } else {
@@ -2363,6 +2415,94 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                     }
                 </div>
             </div>
+
+            {
+                if !cur.people.is_empty() || !similar.is_empty() {
+                    let cast_left = cast_row_ref.clone();
+                    let cast_right = cast_row_ref.clone();
+                    let sim_left = similar_row_ref.clone();
+                    let sim_right = similar_row_ref.clone();
+                    html! {
+                        <div class="jf-detail-secondary">
+                            {
+                                if !cur.people.is_empty() {
+                                    html! {
+                                        <section class="jf-section">
+                                            <div class="jf-section-head">
+                                                <h2 class="jf-section-title">{"Cast & Crew"}</h2>
+                                                <div class="jf-scroll-arrows">
+                                                    <button class="jf-scroll-btn" title="Scroll Left" onclick={Callback::from(move |_| scroll_row(&cast_left, -600.0))}>{icons::chevron_left(20)}</button>
+                                                    <button class="jf-scroll-btn" title="Scroll Right" onclick={Callback::from(move |_| scroll_row(&cast_right, 600.0))}>{icons::chevron_right(20)}</button>
+                                                </div>
+                                            </div>
+                                            <div ref={cast_row_ref} class="jf-row">
+                                                {
+                                                    for cur.people.iter().enumerate().map(|(idx, p)| {
+                                                        let bg_cls = format!("jf-cast-photo jf-card-bg-{}", idx % 5);
+                                                        let role_txt = p
+                                                            .role
+                                                            .as_ref()
+                                                            .filter(|r| !r.is_empty())
+                                                            .map(|r| format!("as {r}"))
+                                                            .unwrap_or_else(|| p.person_type.clone());
+                                                        html! {
+                                                            <div class="jf-cast-card">
+                                                                <div class={bg_cls}>
+                                                                    {
+                                                                        if let Some(url) = &p.image_url {
+                                                                            html! { <img src={url.clone()} alt={p.name.clone()} loading="lazy" /> }
+                                                                        } else {
+                                                                            icons::person(52)
+                                                                        }
+                                                                    }
+                                                                </div>
+                                                                <div class="jf-card-caption">{&p.name}</div>
+                                                                <div class="jf-card-sub">{role_txt}</div>
+                                                            </div>
+                                                        }
+                                                    })
+                                                }
+                                            </div>
+                                        </section>
+                                    }
+                                } else {
+                                    html! {}
+                                }
+                            }
+
+                            {
+                                if !similar.is_empty() {
+                                    html! {
+                                        <section class="jf-section">
+                                            <div class="jf-section-head">
+                                                <h2 class="jf-section-title">{"More Like This"}</h2>
+                                                <div class="jf-scroll-arrows">
+                                                    <button class="jf-scroll-btn" title="Scroll Left" onclick={Callback::from(move |_| scroll_row(&sim_left, -600.0))}>{icons::chevron_left(20)}</button>
+                                                    <button class="jf-scroll-btn" title="Scroll Right" onclick={Callback::from(move |_| scroll_row(&sim_right, 600.0))}>{icons::chevron_right(20)}</button>
+                                                </div>
+                                            </div>
+                                            <div ref={similar_row_ref} class="jf-row">
+                                                {
+                                                    for similar.iter().map(|s| render_shelf_poster_card(
+                                                        s,
+                                                        &props.auth.token,
+                                                        props.on_navigate.clone(),
+                                                        props.on_play.clone(),
+                                                    ))
+                                                }
+                                            </div>
+                                        </section>
+                                    }
+                                } else {
+                                    html! {}
+                                }
+                            }
+                        </div>
+                    }
+                } else {
+                    html! {}
+                }
+            }
         </div>
     }
 }
