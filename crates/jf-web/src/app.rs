@@ -256,7 +256,7 @@ pub fn app() -> Html {
                             move |_| on_navigate.emit(Route::Home)
                         })}
                     >
-                        {icons::jellyfin_logo(22)}
+                        {icons::jellyfin_logo(26)}
                         <span>{server_label}</span>
                     </button>
                     <nav class="jf-nav">
