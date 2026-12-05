@@ -197,3 +197,62 @@ pub fn playlist_add(size: u32) -> Html {
 pub fn person(size: u32) -> Html {
     svg_icon("M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z", size)
 }
+
+pub fn home_icon(size: u32) -> Html {
+    html! {
+        <svg width={size.to_string()} height={size.to_string()} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="display:block;flex-shrink:0;">
+            <polygon points="12,3 3,11 6,11 6,20 10,20 10,14 14,14 14,20 18,20 18,11 21,11" />
+        </svg>
+    }
+}
+
+pub fn play_circle(size: u32) -> Html {
+    html! {
+        <svg width={size.to_string()} height={size.to_string()} viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display:block;flex-shrink:0;">
+            <circle cx="12" cy="12" r="9.5" fill="currentColor" />
+            <polygon points="10,8.2 16.5,12 10,15.8" fill="#181818" />
+        </svg>
+    }
+}
+
+pub fn keyboard_icon(size: u32) -> Html {
+    html! {
+        <svg width={size.to_string()} height={size.to_string()} viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display:block;flex-shrink:0;">
+            <rect x="2.5" y="5.5" width="19" height="13" rx="2" fill="currentColor" />
+            <rect x="5" y="8" width="2" height="2" fill="#181818" />
+            <rect x="8.5" y="8" width="2" height="2" fill="#181818" />
+            <rect x="12" y="8" width="2" height="2" fill="#181818" />
+            <rect x="15.5" y="8" width="3" height="2" fill="#181818" />
+            <rect x="6" y="11.5" width="2" height="2" fill="#181818" />
+            <rect x="9.5" y="11.5" width="2" height="2" fill="#181818" />
+            <rect x="13" y="11.5" width="2" height="2" fill="#181818" />
+            <rect x="8" y="15" width="8" height="1.8" fill="#181818" />
+        </svg>
+    }
+}
+
+pub fn quick_connect_icon(size: u32) -> Html {
+    html! {
+        <svg width={size.to_string()} height={size.to_string()} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block;flex-shrink:0;">
+            <rect x="7" y="2.5" width="11" height="19" rx="2" />
+            <rect x="3" y="10.5" width="6.5" height="5.5" rx="1" fill="currentColor" stroke="none" />
+            <path d="M4.5 10.5V8.8a1.8 1.8 0 0 1 3.6 0v1.7" />
+        </svg>
+    }
+}
+
+pub fn arrow_up(size: u32) -> Html {
+    html! {
+        <svg width={size.to_string()} height={size.to_string()} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block;flex-shrink:0;">
+            <polyline points="6 15 12 9 18 15" />
+        </svg>
+    }
+}
+
+pub fn arrow_down(size: u32) -> Html {
+    html! {
+        <svg width={size.to_string()} height={size.to_string()} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:block;flex-shrink:0;">
+            <polyline points="6 9 12 15 18 9" />
+        </svg>
+    }
+}

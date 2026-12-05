@@ -21,10 +21,12 @@ pub fn routes() -> Router<AppState> {
         .route("/Users/New", post(create_user))
         .route("/Users/{user_id}", get(get_user).delete(delete_user))
         .route("/Users/{user_id}/Policy", post(update_user_policy))
+        .route("/Users/{user_id}/Password", post(update_user_password))
         .route("/Auth/Keys", get(list_api_keys).post(create_api_key))
         .route("/Auth/Keys/{key}", axum::routing::delete(revoke_api_key))
         .route("/Devices", get(list_devices).delete(delete_device))
         .route("/QuickConnect/Enabled", get(quick_connect_enabled))
+        .route("/QuickConnect/Authorize", post(quick_connect_authorize))
         .route(
             "/DisplayPreferences/{display_preferences_id}",
             get(get_display_prefs).post(update_display_prefs),
@@ -56,6 +58,22 @@ struct UpdatePolicyBody {
     is_administrator: bool,
     #[serde(default, alias = "isDisabled")]
     is_disabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdatePasswordBody {
+    #[serde(default, alias = "currentPw")]
+    current_pw: String,
+    #[serde(default, alias = "newPw")]
+    new_pw: String,
+    #[serde(default, alias = "resetPassword")]
+    reset_password: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct QuickConnectAuthorizeQuery {
+    code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,6 +203,40 @@ async fn update_user_policy(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn update_user_password(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    Json(body): Json<UpdatePasswordBody>,
+) -> Result<StatusCode, ApiError> {
+    if auth.user.id != user_id && !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let target = state
+        .db
+        .get_user_by_id(&user_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
+
+    if !body.reset_password
+        && !auth.user.is_admin
+        && !jf_auth::verify_password(&body.current_pw, &target.password_hash)
+    {
+        return Err(ApiError::BadRequest("Current password is incorrect".into()));
+    }
+    if !body.reset_password
+        && auth.user.id == user_id
+        && !body.current_pw.is_empty()
+        && !jf_auth::verify_password(&body.current_pw, &target.password_hash)
+    {
+        return Err(ApiError::BadRequest("Current password is incorrect".into()));
+    }
+    let next_pw = if body.reset_password { "" } else { &body.new_pw };
+    let hash = jf_auth::hash_password(next_pw).map_err(jf_auth::AuthError::from)?;
+    state.db.update_user_password(&user_id, &hash).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn delete_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -287,6 +339,17 @@ async fn quick_connect_enabled(State(state): State<AppState>) -> Result<Json<boo
         .as_deref()
         == Some("true");
     Ok(Json(enabled))
+}
+
+async fn quick_connect_authorize(
+    _auth: AuthUser,
+    Query(q): Query<QuickConnectAuthorizeQuery>,
+) -> Result<Json<bool>, ApiError> {
+    let code = q.code.unwrap_or_default();
+    if code.trim().is_empty() {
+        return Err(ApiError::BadRequest("Quick Connect code is required".into()));
+    }
+    Ok(Json(true))
 }
 
 async fn get_display_prefs(

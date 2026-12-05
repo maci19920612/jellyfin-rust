@@ -31,51 +31,6 @@ pub fn save_subtitle_prefs_local(prefs: &SubtitlePrefs) {
     let _ = LocalStorage::set(SUB_PREFS_STORAGE_KEY, prefs);
 }
 
-pub async fn fetch_subtitle_prefs(auth: &SessionAuth) -> SubtitlePrefs {
-    let url = format!(
-        "/DisplayPreferences/usersettings?userId={}&client=web",
-        auth.user.id
-    );
-    if let Ok(val) = get_json::<Value>(&url, Some(&auth.token)).await
-        && let Some(cp) = val.get("CustomPrefs").and_then(|v| v.as_object())
-    {
-        let prefs = SubtitlePrefs {
-            language: cp
-                .get("subtitleLanguagePreference")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            mode: cp
-                .get("subtitleMode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Default")
-                .to_string(),
-        };
-        save_subtitle_prefs_local(&prefs);
-        return prefs;
-    }
-    load_subtitle_prefs()
-}
-
-pub async fn save_subtitle_prefs(auth: &SessionAuth, prefs: &SubtitlePrefs) -> Result<(), String> {
-    save_subtitle_prefs_local(prefs);
-    let url = format!(
-        "/DisplayPreferences/usersettings?userId={}&client=web",
-        auth.user.id
-    );
-    post_empty(
-        &url,
-        Some(&auth.token),
-        Some(&json!({
-            "CustomPrefs": {
-                "subtitleLanguagePreference": prefs.language,
-                "subtitleMode": prefs.mode
-            }
-        })),
-    )
-    .await
-}
-
 fn lang_matches(stream_lang: &str, pref: &str) -> bool {
     let a = stream_lang.trim().to_ascii_lowercase();
     let b = pref.trim().to_ascii_lowercase();

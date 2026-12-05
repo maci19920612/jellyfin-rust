@@ -9,6 +9,7 @@ use crate::icons;
 use crate::models::*;
 use crate::player::VideoPlayer;
 use crate::router::{self, Route};
+use crate::settings::{self, QuickConnectView, SettingsView};
 
 fn format_item_ends_at(runtime_ticks: Option<i64>) -> Option<String> {
     let rt = runtime_ticks?;
@@ -71,13 +72,13 @@ pub fn app() -> Html {
         Callback::from(move |msg: String| toast.set(Some(msg)))
     };
 
-    // Load user's saved subtitle preferences from server when signed in
+    // Load user's saved preferences (display, home, playback, subtitles, controls) when signed in
     {
         let auth_opt = (*session).clone();
         use_effect_with(auth_opt.as_ref().map(|a| a.user.id.clone()), move |_| {
             if let Some(a) = auth_opt {
                 spawn_local(async move {
-                    let _ = api::fetch_subtitle_prefs(&a).await;
+                    let _ = settings::fetch_user_prefs(&a).await;
                 });
             }
             || ()
@@ -160,23 +161,6 @@ pub fn app() -> Html {
             session.set(None);
             router::push_route(&Route::Home);
             route.set(Route::Home);
-        })
-    };
-
-    let on_scan = {
-        let auth = auth.clone();
-        let show_toast = show_toast.clone();
-        let user_menu_open = user_menu_open.clone();
-        Callback::from(move |_| {
-            user_menu_open.set(false);
-            let auth = auth.clone();
-            let show_toast = show_toast.clone();
-            spawn_local(async move {
-                match api::post_empty("/Library/Refresh", Some(&auth.token), None).await {
-                    Ok(_) => show_toast.emit("Library scan started".to_string()),
-                    Err(e) => show_toast.emit(format!("Scan failed: {e}")),
-                }
-            });
         })
     };
 
@@ -310,32 +294,43 @@ pub fn app() -> Html {
                     >{icons::search(20)}</button>
                     <button
                         class="jf-avatar"
-                        title={auth.user.name.clone()}
+                        title="User Menu"
+                        aria-label="User Menu"
                         onclick={Callback::from({
                             let user_menu_open = user_menu_open.clone();
                             move |_| user_menu_open.set(!*user_menu_open)
                         })}
                     >
-                        {auth.user.name.chars().next().unwrap_or('U').to_string()}
+                        {
+                            if let Some(url) = settings::load_user_avatar(&auth.user.id) {
+                                html! { <img src={url} alt={auth.user.name.clone()} style="width:100%;height:100%;object-fit:cover;border-radius:50%;" /> }
+                            } else {
+                                icons::person(20)
+                            }
+                        }
                     </button>
 
                     {
                         if *user_menu_open {
                             html! {
                                 <div class="jf-user-menu">
-                                    <div class="jf-user-menu-head">
-                                        <div class="jf-user-menu-name">{&auth.user.name}</div>
-                                        <div class="jf-user-menu-role">
-                                            {if auth.user.policy.is_administrator { "Administrator" } else { "User" }}
-                                        </div>
-                                    </div>
                                     <button
                                         class="jf-menu-item"
                                         onclick={Callback::from({
                                             let on_navigate = on_navigate.clone();
-                                            move |_| on_navigate.emit(Route::Settings)
+                                            move |_| on_navigate.emit(Route::Settings {
+                                                section: Some("profile".to_string()),
+                                            })
                                         })}
-                                    >{icons::settings(18)}<span>{"Subtitles & Settings"}</span></button>
+                                    >{icons::person(18)}<span>{"Profile"}</span></button>
+                                    <button
+                                        class="jf-menu-item"
+                                        onclick={Callback::from({
+                                            let on_navigate = on_navigate.clone();
+                                            move |_| on_navigate.emit(Route::Settings { section: None })
+                                        })}
+                                    >{icons::settings(18)}<span>{"Settings"}</span></button>
+                                    <div class="jf-menu-divider" />
                                     {
                                         if auth.user.policy.is_administrator {
                                             html! {
@@ -349,15 +344,29 @@ pub fn app() -> Html {
                                                             })
                                                         })}
                                                     >{icons::dashboard(18)}<span>{"Dashboard"}</span></button>
-                                                    <button class="jf-menu-item" onclick={on_scan}>
-                                                        {icons::refresh(18)}<span>{"Scan All Libraries"}</span>
-                                                    </button>
+                                                    <button
+                                                        class="jf-menu-item"
+                                                        onclick={Callback::from({
+                                                            let on_navigate = on_navigate.clone();
+                                                            move |_| on_navigate.emit(Route::Dashboard {
+                                                                tab: "libraries".to_string(),
+                                                            })
+                                                        })}
+                                                    >{icons::edit(18)}<span>{"Metadata Manager"}</span></button>
+                                                    <div class="jf-menu-divider" />
                                                 </>
                                             }
                                         } else {
                                             html! {}
                                         }
                                     }
+                                    <button
+                                        class="jf-menu-item"
+                                        onclick={Callback::from({
+                                            let on_navigate = on_navigate.clone();
+                                            move |_| on_navigate.emit(Route::QuickConnect)
+                                        })}
+                                    >{icons::quick_connect_icon(18)}<span>{"Quick Connect"}</span></button>
                                     <button class="jf-menu-item" onclick={on_logout}>
                                         {icons::logout(18)}<span>{"Sign Out"}</span>
                                     </button>
@@ -468,8 +477,19 @@ pub fn app() -> Html {
                     Route::SyncPlay => html! {
                         <SyncPlayView auth={auth.clone()} />
                     },
-                    Route::Settings => html! {
-                        <UserSettingsView auth={auth.clone()} on_toast={show_toast.clone()} />
+                    Route::Settings { section } => html! {
+                        <SettingsView
+                            auth={auth.clone()}
+                            section={section}
+                            on_navigate={on_navigate.clone()}
+                            on_toast={show_toast.clone()}
+                        />
+                    },
+                    Route::QuickConnect => html! {
+                        <QuickConnectView
+                            auth={auth.clone()}
+                            on_toast={show_toast.clone()}
+                        />
                     },
                     Route::Dashboard { tab } => html! {
                         <DashboardView
@@ -2998,138 +3018,6 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                     }
                 }
             </div>
-        </main>
-    }
-}
-
-#[derive(Properties, PartialEq)]
-struct UserSettingsProps {
-    auth: SessionAuth,
-    on_toast: Callback<String>,
-}
-
-#[function_component(UserSettingsView)]
-fn user_settings_view(props: &UserSettingsProps) -> Html {
-    let prefs = use_state(api::load_subtitle_prefs);
-
-    {
-        let auth = props.auth.clone();
-        let prefs = prefs.clone();
-        use_effect_with(auth.user.id.clone(), move |_| {
-            spawn_local(async move {
-                let loaded = api::fetch_subtitle_prefs(&auth).await;
-                prefs.set(loaded);
-            });
-            || ()
-        });
-    }
-
-    let languages = [
-        ("", "None (Off)"),
-        ("eng", "English"),
-        ("hun", "Hungarian"),
-        ("ger", "German"),
-        ("fre", "French"),
-        ("spa", "Spanish"),
-        ("ita", "Italian"),
-        ("por", "Portuguese"),
-        ("rus", "Russian"),
-        ("jpn", "Japanese"),
-        ("kor", "Korean"),
-        ("chi", "Chinese"),
-        ("pol", "Polish"),
-        ("dut", "Dutch"),
-        ("cze", "Czech"),
-        ("ara", "Arabic"),
-        ("tur", "Turkish"),
-        ("swe", "Swedish"),
-        ("nob", "Norwegian"),
-        ("dan", "Danish"),
-        ("fin", "Finnish"),
-        ("rum", "Romanian"),
-        ("ukr", "Ukrainian"),
-    ];
-
-    let modes = [
-        ("Default", "Default (match preferred language)"),
-        ("Always", "Always play subtitles"),
-        ("OnlyForced", "Only forced subtitles"),
-        ("Smart", "Smart"),
-        ("None", "No subtitles"),
-    ];
-
-    let cur_lang = prefs.language.clone();
-    let cur_mode = prefs.mode.clone();
-
-    let on_save = {
-        let auth = props.auth.clone();
-        let prefs_val = (*prefs).clone();
-        let on_toast = props.on_toast.clone();
-        Callback::from(move |e: SubmitEvent| {
-            e.prevent_default();
-            let auth = auth.clone();
-            let prefs_val = prefs_val.clone();
-            let on_toast = on_toast.clone();
-            spawn_local(async move {
-                match api::save_subtitle_prefs(&auth, &prefs_val).await {
-                    Ok(_) => on_toast.emit("Subtitle preferences saved".to_string()),
-                    Err(err) => on_toast.emit(format!("Save failed: {err}")),
-                }
-            });
-        })
-    };
-
-    html! {
-        <main class="jf-main">
-            <h1 class="jf-grid-title" style="margin-bottom:18px;">{"Subtitle Settings"}</h1>
-            <form class="jf-panel" style="max-width:560px;" onsubmit={on_save}>
-                <h3>{"Default Subtitle Preferences"}</h3>
-                <div class="jf-field">
-                    <label>{"Preferred Subtitle Language"}</label>
-                    <select
-                        class="jf-select"
-                        onchange={Callback::from({
-                            let prefs = prefs.clone();
-                            move |e: Event| {
-                                let s: HtmlSelectElement = e.target_unchecked_into();
-                                let mut next = (*prefs).clone();
-                                next.language = s.value();
-                                prefs.set(next);
-                            }
-                        })}
-                    >
-                        {
-                            for languages.iter().map(|&(code, label)| html! {
-                                <option value={code} selected={cur_lang == code}>{label}</option>
-                            })
-                        }
-                    </select>
-                </div>
-                <div class="jf-field">
-                    <label>{"Subtitle Mode"}</label>
-                    <select
-                        class="jf-select"
-                        onchange={Callback::from({
-                            let prefs = prefs.clone();
-                            move |e: Event| {
-                                let s: HtmlSelectElement = e.target_unchecked_into();
-                                let mut next = (*prefs).clone();
-                                next.mode = s.value();
-                                prefs.set(next);
-                            }
-                        })}
-                    >
-                        {
-                            for modes.iter().map(|&(code, label)| html! {
-                                <option value={code} selected={cur_mode == code}>{label}</option>
-                            })
-                        }
-                    </select>
-                </div>
-                <div style="margin-top:16px;">
-                    <button class="jf-btn-primary" type="submit">{"Save"}</button>
-                </div>
-            </form>
         </main>
     }
 }

@@ -1072,10 +1072,12 @@ input, select { font: inherit; color: var(--text); }
 }
 
 .jf-player-video::cue {
-  background: rgba(0, 0, 0, 0.65);
-  color: #ffffff;
-  font-family: "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.9);
+  background: rgba(0, 0, 0, 0.72);
+  color: var(--jf-cue-color, #ffffff);
+  font-family: var(--jf-cue-font, "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: var(--jf-cue-size, 1.15em);
+  font-weight: var(--jf-cue-weight, 400);
+  text-shadow: var(--jf-cue-shadow, 0 2px 4px rgba(0, 0, 0, 0.9));
 }
 
 .jf-osd-top {
@@ -1441,6 +1443,243 @@ input, select { font: inherit; color: var(--text); }
 .jf-table th {
   color: var(--text-muted);
   font-weight: 500;
+}
+
+/* User popup menu divider & settings pages */
+.jf-menu-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 4px 0;
+}
+
+.jf-settings-hub {
+  max-width: 720px;
+  margin: 0 auto 60px;
+  padding: 86px 24px 0;
+}
+
+.jf-settings-hub-title {
+  font-size: 24px;
+  font-weight: 400;
+  margin: 0 0 18px;
+  color: var(--text);
+}
+
+.jf-settings-hub-list {
+  background: var(--bg-card);
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.jf-settings-hub-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 15px 18px;
+  text-align: left;
+  font-size: 15px;
+  color: var(--text);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  transition: background 0.14s;
+}
+
+.jf-settings-hub-row:last-child {
+  border-bottom: none;
+}
+
+.jf-settings-hub-row:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.jf-settings-hub-icon {
+  color: rgba(255, 255, 255, 0.78);
+  display: inline-flex;
+  align-items: center;
+}
+
+.jf-settings-page {
+  max-width: 720px;
+  margin: 0 auto 72px;
+  padding: 84px 24px 0;
+}
+
+.jf-settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.jf-settings-section-title {
+  font-size: 20px;
+  font-weight: 400;
+  margin: 18px 0 4px;
+  color: var(--text);
+}
+
+.jf-settings-subtitle {
+  font-size: 15px;
+  font-weight: 500;
+  margin: 12px 0 2px;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.jf-profile-head {
+  display: flex;
+  align-items: center;
+  gap: 32px;
+  margin-bottom: 28px;
+}
+
+.jf-profile-avatar-lg {
+  width: 128px;
+  height: 128px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.06);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.jf-profile-avatar-lg img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.jf-profile-meta h1 {
+  margin: 0 0 12px;
+  font-size: 26px;
+  font-weight: 400;
+}
+
+.jf-avatar-picker-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  max-width: 420px;
+}
+
+.jf-check-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0;
+}
+
+.jf-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.jf-check-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.jf-field-help {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.62);
+  line-height: 1.45;
+  margin-top: 2px;
+}
+
+.jf-save-full {
+  width: 100%;
+  margin-top: 16px;
+  padding: 12px 16px;
+  font-weight: 600;
+  font-size: 14px;
+  text-align: center;
+  justify-content: center;
+}
+
+.jf-sub-appearance-banner {
+  background: linear-gradient(90deg, #aa5cc3 0%, #00a4dc 100%);
+  color: #ffffff;
+  text-align: center;
+  padding: 16px 20px;
+  border-radius: 3px;
+  font-size: 15px;
+  font-weight: 500;
+  margin: 6px 0 8px;
+}
+
+.jf-color-bar {
+  width: 100%;
+  height: 36px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 3px;
+  background: #ffffff;
+  padding: 2px;
+  cursor: pointer;
+}
+
+.jf-sub-preview-box {
+  background: #000000;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  padding: 28px 18px;
+  text-align: center;
+}
+
+.jf-lib-order-list {
+  background: var(--bg-card);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.jf-lib-order-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.jf-lib-order-row:last-child {
+  border-bottom: none;
+}
+
+.jf-lib-order-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+}
+
+.jf-lib-order-badge {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.jf-lib-order-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.jf-home-lib-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 @media (max-width: 820px) {

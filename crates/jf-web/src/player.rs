@@ -545,6 +545,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    let user_prefs = crate::settings::load_user_prefs();
+    let skip_back_secs = user_prefs.skip_back_secs.max(1) as f64;
+    let skip_fwd_secs = user_prefs.skip_forward_secs.max(1) as f64;
+    let auto_next = user_prefs.play_next_episode_auto;
+
     let on_ended = {
         let seek_to = seek_to.clone();
         let video_ref = video_ref.clone();
@@ -561,7 +566,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 }
             }
             RepeatMode::None => {
-                if let Some(nid) = next_ep_id.clone() {
+                if auto_next && let Some(nid) = next_ep_id.clone() {
                     jump_to_episode.emit(nid);
                 }
             }
@@ -595,13 +600,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let on_skip_back = {
         let seek_to = seek_to.clone();
         let cur = *current_time;
-        Callback::from(move |_| seek_to.emit((cur - 10.0).max(0.0)))
+        Callback::from(move |_| seek_to.emit((cur - skip_back_secs).max(0.0)))
     };
 
     let on_skip_fwd = {
         let seek_to = seek_to.clone();
         let cur = *current_time;
-        Callback::from(move |_| seek_to.emit(cur + 30.0))
+        Callback::from(move |_| seek_to.emit(cur + skip_fwd_secs))
     };
 
     let on_volume_input = {
