@@ -184,9 +184,60 @@ pub struct AdminConfig {
     pub nfo_save_image_paths: bool,
     pub nfo_enable_path_substitution: bool,
     pub nfo_copy_extrafanart: bool,
-    // Per-library & per-user extended settings
+    // Playback -> Transcoding
+    pub hwaccel: String,
+    pub allow_hevc_encoding: bool,
+    pub allow_av1_encoding: bool,
+    pub tonemapping_algo: String,
+    pub tonemapping_range: String,
+    pub tonemapping_desat: String,
+    pub tonemapping_peak: String,
+    pub tonemapping_param: String,
+    pub transcoding_threads: String,
+    pub ffmpeg_path: String,
+    pub transcode_path: String,
+    pub fallback_font_path: String,
+    pub enable_fallback_fonts: bool,
+    pub enable_vbr_audio: bool,
+    pub audio_boost_downmix: String,
+    pub stereo_downmix_algo: String,
+    pub audio_seek_strategy: String,
+    pub max_muxing_queue_size: String,
+    pub encoding_preset: String,
+    pub h265_crf: String,
+    pub h264_crf: String,
+    pub deinterlace_method: String,
+    pub deinterlace_double_rate: bool,
+    pub allow_subtitle_extraction_on_fly: bool,
+    pub throttle_transcodes: bool,
+    pub delete_segments: bool,
+    pub throttle_after: String,
+    pub time_to_keep_segments: String,
+    // Playback -> Resume
+    pub min_resume_pct: u32,
+    pub max_resume_pct: u32,
+    pub min_audiobook_resume_mins: u32,
+    pub audiobook_remaining_mins: u32,
+    pub min_resume_duration_secs: u32,
+    // Playback -> Streaming
+    pub internet_bitrate_limit_mbps: String,
+    // Playback -> Trickplay
+    pub trickplay_hw_decoding: bool,
+    pub trickplay_hw_mjpeg: bool,
+    pub trickplay_keyframes_only: bool,
+    pub trickplay_scan_behavior: String,
+    pub trickplay_process_priority: String,
+    pub trickplay_image_interval: u32,
+    pub trickplay_width_resolutions: String,
+    pub trickplay_tile_width: u32,
+    pub trickplay_tile_height: u32,
+    pub trickplay_jpeg_quality: u32,
+    pub trickplay_qscale: u32,
+    pub trickplay_threads: u32,
+    // Per-library, per-user & custom device names
     pub library_settings: HashMap<String, LibrarySettings>,
     pub user_policies: HashMap<String, UserExtendedPolicy>,
+    pub device_names: HashMap<String, String>,
 }
 
 impl Default for AdminConfig {
@@ -204,8 +255,55 @@ impl Default for AdminConfig {
             nfo_save_image_paths: true,
             nfo_enable_path_substitution: true,
             nfo_copy_extrafanart: false,
+            hwaccel: "Apple VideoToolbox".into(),
+            allow_hevc_encoding: false,
+            allow_av1_encoding: false,
+            tonemapping_algo: "BT.2390".into(),
+            tonemapping_range: "Auto".into(),
+            tonemapping_desat: "0".into(),
+            tonemapping_peak: "100".into(),
+            tonemapping_param: String::new(),
+            transcoding_threads: "Auto".into(),
+            ffmpeg_path: "Native libav (embedded)".into(),
+            transcode_path: String::new(),
+            fallback_font_path: String::new(),
+            enable_fallback_fonts: false,
+            enable_vbr_audio: false,
+            audio_boost_downmix: "2".into(),
+            stereo_downmix_algo: "None".into(),
+            audio_seek_strategy: "TimestampAndAudio".into(),
+            max_muxing_queue_size: "2048".into(),
+            encoding_preset: "Auto".into(),
+            h265_crf: "28".into(),
+            h264_crf: "23".into(),
+            deinterlace_method: "Yet Another Deinterlacing Filter (YADIF)".into(),
+            deinterlace_double_rate: false,
+            allow_subtitle_extraction_on_fly: true,
+            throttle_transcodes: false,
+            delete_segments: false,
+            throttle_after: "180".into(),
+            time_to_keep_segments: "720".into(),
+            min_resume_pct: 5,
+            max_resume_pct: 90,
+            min_audiobook_resume_mins: 5,
+            audiobook_remaining_mins: 5,
+            min_resume_duration_secs: 300,
+            internet_bitrate_limit_mbps: String::new(),
+            trickplay_hw_decoding: false,
+            trickplay_hw_mjpeg: false,
+            trickplay_keyframes_only: false,
+            trickplay_scan_behavior: "Non Blocking - queues generation, then returns".into(),
+            trickplay_process_priority: "Below Normal".into(),
+            trickplay_image_interval: 10000,
+            trickplay_width_resolutions: "320".into(),
+            trickplay_tile_width: 10,
+            trickplay_tile_height: 10,
+            trickplay_jpeg_quality: 90,
+            trickplay_qscale: 4,
+            trickplay_threads: 1,
             library_settings: HashMap::new(),
             user_policies: HashMap::new(),
+            device_names: HashMap::new(),
         }
     }
 }
@@ -315,6 +413,10 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     };
 
     let libs_expanded = use_state(|| true);
+    let playback_expanded = use_state(|| true);
+    let editing_device = use_state(|| Option::<Value>::None);
+    let editing_device_name = use_state(String::new);
+    let activity_filter = use_state(|| "All".to_string());
     let libraries = use_state(Vec::<VirtualFolderDto>::new);
     let views = use_state(Vec::<BaseItemDto>::new);
     let users = use_state(Vec::<UserDto>::new);
@@ -612,6 +714,10 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
         tab.as_str(),
         "libraries" | "libraries-display" | "libraries-metadata" | "libraries-nfo"
     );
+    let is_playback_subtab = matches!(
+        tab.as_str(),
+        "playback-transcoding" | "playback-resume" | "playback-streaming" | "playback-trickplay"
+    );
 
     html! {
         <div class="jf-admin-shell">
@@ -674,6 +780,45 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                                     class={classes!("jf-admin-subnav-item", (tab == "libraries-nfo").then_some("active"))}
                                     onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("libraries-nfo") })}
                                 >{"NFO Settings"}</button>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
+
+                <button
+                    class={classes!("jf-admin-nav-item", "jf-admin-nav-accordion", is_playback_subtab.then_some("open"))}
+                    onclick={Callback::from({
+                        let playback_expanded = playback_expanded.clone();
+                        move |_| playback_expanded.set(!*playback_expanded)
+                    })}
+                >
+                    <span style="display:inline-flex;align-items:center;gap:12px;">
+                        {icons::play_circle(18)}<span>{"Playback"}</span>
+                    </span>
+                    {if *playback_expanded { icons::arrow_up(15) } else { icons::arrow_down(15) }}
+                </button>
+                {
+                    if *playback_expanded {
+                        html! {
+                            <div class="jf-admin-subnav">
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "playback-transcoding").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("playback-transcoding") })}
+                                >{"Transcoding"}</button>
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "playback-resume").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("playback-resume") })}
+                                >{"Resume"}</button>
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "playback-streaming").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("playback-streaming") })}
+                                >{"Streaming"}</button>
+                                <button
+                                    class={classes!("jf-admin-subnav-item", (tab == "playback-trickplay").then_some("active"))}
+                                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("playback-trickplay") })}
+                                >{"Trickplay"}</button>
                             </div>
                         }
                     } else {
@@ -768,8 +913,21 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                         "libraries-display" => render_libraries_display(&admin_cfg, &save_server_config),
                         "libraries-metadata" => render_libraries_metadata(&general, &admin_cfg, &save_server_config),
                         "libraries-nfo" => render_libraries_nfo(&users, &admin_cfg, &save_server_config),
-                        "devices" => render_devices(&sessions),
-                        "activity" => render_activity(&activity),
+                        "playback-transcoding" => render_playback_transcoding(&admin_cfg, &save_server_config),
+                        "playback-resume" => render_playback_resume(&admin_cfg, &save_server_config),
+                        "playback-streaming" => render_playback_streaming(&admin_cfg, &save_server_config),
+                        "playback-trickplay" => render_playback_trickplay(&admin_cfg, &save_server_config),
+                        "devices" => render_devices(
+                            &props.auth,
+                            &sessions,
+                            &admin_cfg,
+                            &editing_device,
+                            &editing_device_name,
+                            &reload_tick,
+                            &save_server_config,
+                            &props.on_toast,
+                        ),
+                        "activity" => render_activity(&activity, &activity_filter),
                         "apikeys" => render_api_keys(&props.auth, &api_keys, &key_app, &reload_tick, &props.on_toast),
                         "tasks" => render_tasks(&props.auth, &tasks, &reload_tick, &props.on_toast),
                         _ => render_overview(
@@ -2640,50 +2798,617 @@ fn render_libraries_nfo(
     }
 }
 
-fn render_devices(sessions: &[Value]) -> Html {
+fn admin_text_field(
+    label: &str,
+    value: &str,
+    help: Option<&str>,
+    on_change: Callback<String>,
+) -> Html {
     html! {
-        <div>
-            <h1 class="jf-admin-page-title">{"Devices"}</h1>
-            <div class="jf-admin-card">
-                <table class="jf-table">
-                    <thead><tr><th>{"Device"}</th><th>{"Client"}</th><th>{"User"}</th><th>{"Version"}</th></tr></thead>
-                    <tbody>
-                        {
-                            for sessions.iter().map(|s| html! {
-                                <tr>
-                                    <td>{s.get("DeviceName").and_then(|v| v.as_str()).unwrap_or("Browser")}</td>
-                                    <td>{s.get("Client").and_then(|v| v.as_str()).unwrap_or("Web")}</td>
-                                    <td>{s.get("UserName").and_then(|v| v.as_str()).unwrap_or("—")}</td>
-                                    <td>{s.get("ApplicationVersion").and_then(|v| v.as_str()).unwrap_or("—")}</td>
-                                </tr>
-                            })
-                        }
-                    </tbody>
-                </table>
-            </div>
+        <div class="jf-field">
+            <label>{label}</label>
+            <input
+                class="jf-input"
+                value={value.to_string()}
+                oninput={Callback::from(move |e: InputEvent| {
+                    let i: HtmlInputElement = e.target_unchecked_into();
+                    on_change.emit(i.value());
+                })}
+            />
+            {
+                if let Some(h) = help {
+                    html! { <div class="jf-field-help">{h}</div> }
+                } else {
+                    html! {}
+                }
+            }
         </div>
     }
 }
 
-fn render_activity(activity: &[Value]) -> Html {
+fn admin_num_field(
+    label: &str,
+    value: u32,
+    help: Option<&str>,
+    on_change: Callback<u32>,
+) -> Html {
+    html! {
+        <div class="jf-field">
+            <label>{label}</label>
+            <input
+                type="number"
+                class="jf-input"
+                value={value.to_string()}
+                oninput={Callback::from(move |e: InputEvent| {
+                    let i: HtmlInputElement = e.target_unchecked_into();
+                    if let Ok(n) = i.value().parse::<u32>() {
+                        on_change.emit(n);
+                    }
+                })}
+            />
+            {
+                if let Some(h) = help {
+                    html! { <div class="jf-field-help">{h}</div> }
+                } else {
+                    html! {}
+                }
+            }
+        </div>
+    }
+}
+
+fn render_playback_transcoding(
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let ac = (**admin_cfg).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("Transcoding settings saved");
+        })
+    };
+    let upd_s = |f: fn(&mut AdminConfig, String)| {
+        let admin_cfg = admin_cfg.clone();
+        Callback::from(move |v: String| {
+            let mut next = (*admin_cfg).clone();
+            f(&mut next, v);
+            admin_cfg.set(next);
+        })
+    };
+    let upd_b = |f: fn(&mut AdminConfig, bool)| {
+        let admin_cfg = admin_cfg.clone();
+        Callback::from(move |v: bool| {
+            let mut next = (*admin_cfg).clone();
+            f(&mut next, v);
+            admin_cfg.set(next);
+        })
+    };
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"Transcoding"}</h2>
+                {admin_select(
+                    "Hardware acceleration",
+                    &ac.hwaccel,
+                    &[
+                        ("None", "None"),
+                        ("Apple VideoToolbox", "Apple VideoToolbox"),
+                        ("VAAPI", "Video Acceleration API (VAAPI)"),
+                        ("NVENC", "Nvidia NVENC"),
+                        ("QSV", "Intel QuickSync (QSV)"),
+                        ("AMF", "AMD AMF"),
+                    ],
+                    Some("Hardware acceleration requires additional configuration."),
+                    upd_s(|c, v| c.hwaccel = v),
+                )}
+
+                <h3 class="jf-settings-subtitle">{"Encoding format options"}</h3>
+                <div class="jf-field-help">{"Select the video encoding that Jellyfin should transcode to. H264 encoding will always be enabled."}</div>
+                {admin_check("Allow encoding in HEVC format", ac.allow_hevc_encoding, None, upd_b(|c, v| c.allow_hevc_encoding = v))}
+                {admin_check("Allow encoding in AV1 format", ac.allow_av1_encoding, None, upd_b(|c, v| c.allow_av1_encoding = v))}
+
+                {admin_select(
+                    "Select the Tone-mapping algorithm to use",
+                    &ac.tonemapping_algo,
+                    &[("BT.2390", "BT.2390"), ("Clip", "Clip"), ("Linear", "Linear"), ("Gamma", "Gamma"), ("Reinhard", "Reinhard"), ("Hable", "Hable"), ("Mobius", "Mobius")],
+                    Some("Tone mapping can be fine-tuned. The recommended value is BT.2390."),
+                    upd_s(|c, v| c.tonemapping_algo = v),
+                )}
+                {admin_select(
+                    "Tone-mapping range",
+                    &ac.tonemapping_range,
+                    &[("Auto", "Auto"), ("TV", "TV"), ("PC", "PC")],
+                    Some("Select the output color range. Auto is the same as the input range."),
+                    upd_s(|c, v| c.tonemapping_range = v),
+                )}
+                {admin_text_field("Tone-mapping desat", &ac.tonemapping_desat, Some("Apply desaturation for highlights that exceed this level of brightness. Recommended value is 0 (disable)."), upd_s(|c, v| c.tonemapping_desat = v))}
+                {admin_text_field("Tone-mapping peak", &ac.tonemapping_peak, Some("Override the embedded metadata value for the input signal with this peak value instead. Default is 100 (1000nit)."), upd_s(|c, v| c.tonemapping_peak = v))}
+                {admin_text_field("Tone-mapping param", &ac.tonemapping_param, Some("Tune the tone mapping algorithm. Generally leave it blank."), upd_s(|c, v| c.tonemapping_param = v))}
+
+                {admin_select(
+                    "Transcoding thread count",
+                    &ac.transcoding_threads,
+                    &[("Auto", "Auto"), ("1", "1"), ("2", "2"), ("4", "4"), ("8", "8"), ("16", "16")],
+                    Some("Select the maximum number of threads to use when transcoding."),
+                    upd_s(|c, v| c.transcoding_threads = v),
+                )}
+                {admin_text_field("FFmpeg path", &ac.ffmpeg_path, Some("Native libav libraries are statically/dynamically linked directly inside jf-server."), upd_s(|c, v| c.ffmpeg_path = v))}
+                {admin_text_field("Transcode path", &ac.transcode_path, Some("Specify a custom path for the transcode files served to clients. Leave blank to use the server default."), upd_s(|c, v| c.transcode_path = v))}
+                {admin_text_field("Fallback font folder path", &ac.fallback_font_path, None, upd_s(|c, v| c.fallback_font_path = v))}
+                {admin_check("Enable fallback fonts", ac.enable_fallback_fonts, Some("Enable custom alternate fonts. This can avoid the problem of incorrect subtitle rendering."), upd_b(|c, v| c.enable_fallback_fonts = v))}
+                {admin_check("Enable VBR audio encoding", ac.enable_vbr_audio, Some("Variable bitrate offers better quality to average bitrate ratio."), upd_b(|c, v| c.enable_vbr_audio = v))}
+                {admin_text_field("Audio boost when downmixing", &ac.audio_boost_downmix, Some("Boost audio when downmixing. A value of one will preserve the original volume."), upd_s(|c, v| c.audio_boost_downmix = v))}
+                {admin_select(
+                    "Stereo Downmix Algorithm",
+                    &ac.stereo_downmix_algo,
+                    &[("None", "None"), ("Dave750", "Dave750"), ("NightmodeDialogue", "NightmodeDialogue"), ("RFC7845", "RFC7845"), ("AC-4", "AC-4")],
+                    Some("Algorithm used to downmix multichannel audio to stereo."),
+                    upd_s(|c, v| c.stereo_downmix_algo = v),
+                )}
+                {admin_select(
+                    "Audio seek strategy",
+                    &ac.audio_seek_strategy,
+                    &[("TimestampAndAudio", "TimestampAndAudio"), ("AudioOnly", "AudioOnly"), ("None", "None")],
+                    Some("The strategy to use when seeking in HLS streams."),
+                    upd_s(|c, v| c.audio_seek_strategy = v),
+                )}
+                {admin_text_field("Max muxing queue size", &ac.max_muxing_queue_size, Some("Maximum number of packets that can be buffered while waiting for all streams to initialize. Recommended value is 2048."), upd_s(|c, v| c.max_muxing_queue_size = v))}
+                {admin_select(
+                    "Encoding preset",
+                    &ac.encoding_preset,
+                    &[("Auto", "Auto"), ("ultrafast", "ultrafast"), ("superfast", "superfast"), ("veryfast", "veryfast"), ("faster", "faster"), ("fast", "fast"), ("medium", "medium"), ("slow", "slow")],
+                    Some("Pick a faster value to improve performance, or a slower value to improve quality."),
+                    upd_s(|c, v| c.encoding_preset = v),
+                )}
+                {admin_text_field("H265 encoding CRF", &ac.h265_crf, None, upd_s(|c, v| c.h265_crf = v))}
+                {admin_text_field("H264 encoding CRF", &ac.h264_crf, Some("The 'Constant Rate Factor' (CRF) is the default quality setting for software encoders. Default is 23 for x264 and 28 for x265."), upd_s(|c, v| c.h264_crf = v))}
+                {admin_select(
+                    "Deinterlacing method",
+                    &ac.deinterlace_method,
+                    &[("Yet Another Deinterlacing Filter (YADIF)", "Yet Another Deinterlacing Filter (YADIF)"), ("BWDIF", "Bob Weaver Deinterlacing Filter (BWDIF)")],
+                    Some("Select the deinterlacing method to use when software transcoding interlaced content."),
+                    upd_s(|c, v| c.deinterlace_method = v),
+                )}
+                {admin_check("Double the frame rate when deinterlacing", ac.deinterlace_double_rate, Some("This setting uses the field rate when deinterlacing, often referred to as bob deinterlacing."), upd_b(|c, v| c.deinterlace_double_rate = v))}
+                {admin_check("Allow subtitle extraction on the fly", ac.allow_subtitle_extraction_on_fly, Some("Embedded subtitles can be extracted from videos and delivered to clients in plain text."), upd_b(|c, v| c.allow_subtitle_extraction_on_fly = v))}
+                {admin_check("Throttle Transcodes", ac.throttle_transcodes, Some("When a transcode or remux gets far enough ahead from the current playback position, pause the process so it will consume fewer resources."), upd_b(|c, v| c.throttle_transcodes = v))}
+                {admin_check("Delete segments", ac.delete_segments, Some("Delete old segments after they have been downloaded by the client."), upd_b(|c, v| c.delete_segments = v))}
+                {admin_text_field("Throttle after", &ac.throttle_after, Some("Time in seconds after which the transcoder will be throttled."), upd_s(|c, v| c.throttle_after = v))}
+                {admin_text_field("Time to keep segments", &ac.time_to_keep_segments, Some("Time in seconds for which segments should be kept after they are downloaded by the client."), upd_s(|c, v| c.time_to_keep_segments = v))}
+
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+fn render_playback_resume(
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let ac = (**admin_cfg).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("Resume settings saved");
+        })
+    };
+    let upd_u = |f: fn(&mut AdminConfig, u32)| {
+        let admin_cfg = admin_cfg.clone();
+        Callback::from(move |v: u32| {
+            let mut next = (*admin_cfg).clone();
+            f(&mut next, v);
+            admin_cfg.set(next);
+        })
+    };
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"Resume"}</h2>
+                {admin_num_field("Minimum resume percentage", ac.min_resume_pct, Some("Titles are assumed unplayed if stopped before this time."), upd_u(|c, v| c.min_resume_pct = v))}
+                {admin_num_field("Maximum resume percentage", ac.max_resume_pct, Some("Titles are assumed fully played if stopped after this time."), upd_u(|c, v| c.max_resume_pct = v))}
+                {admin_num_field("Minimum Audiobook resume in minutes", ac.min_audiobook_resume_mins, Some("Titles are assumed unplayed if stopped before this time."), upd_u(|c, v| c.min_audiobook_resume_mins = v))}
+                {admin_num_field("Audiobook remaining minutes to resume", ac.audiobook_remaining_mins, Some("Titles are assumed fully played if stopped when the remaining duration is less than this value."), upd_u(|c, v| c.audiobook_remaining_mins = v))}
+                {admin_num_field("Minimum resume duration", ac.min_resume_duration_secs, Some("The shortest video length in seconds that will save playback location and let you resume."), upd_u(|c, v| c.min_resume_duration_secs = v))}
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+fn render_playback_streaming(
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let ac = (**admin_cfg).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("Streaming settings saved");
+        })
+    };
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"Streaming"}</h2>
+                {admin_text_field(
+                    "Internet streaming bitrate limit (Mbps)",
+                    &ac.internet_bitrate_limit_mbps,
+                    Some("An optional per-stream bitrate limit for all out of network devices. This is useful to prevent devices from requesting a higher bitrate than your internet connection can handle."),
+                    Callback::from({
+                        let admin_cfg = admin_cfg.clone();
+                        move |v: String| {
+                            let mut next = (*admin_cfg).clone();
+                            next.internet_bitrate_limit_mbps = v;
+                            admin_cfg.set(next);
+                        }
+                    }),
+                )}
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+fn render_playback_trickplay(
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    save_server_config: &Callback<&'static str>,
+) -> Html {
+    let ac = (**admin_cfg).clone();
+    let on_submit = {
+        let save_server_config = save_server_config.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            save_server_config.emit("Trickplay settings saved");
+        })
+    };
+    let upd_b = |f: fn(&mut AdminConfig, bool)| {
+        let admin_cfg = admin_cfg.clone();
+        Callback::from(move |v: bool| {
+            let mut next = (*admin_cfg).clone();
+            f(&mut next, v);
+            admin_cfg.set(next);
+        })
+    };
+    let upd_u = |f: fn(&mut AdminConfig, u32)| {
+        let admin_cfg = admin_cfg.clone();
+        Callback::from(move |v: u32| {
+            let mut next = (*admin_cfg).clone();
+            f(&mut next, v);
+            admin_cfg.set(next);
+        })
+    };
+    let upd_s = |f: fn(&mut AdminConfig, String)| {
+        let admin_cfg = admin_cfg.clone();
+        Callback::from(move |v: String| {
+            let mut next = (*admin_cfg).clone();
+            f(&mut next, v);
+            admin_cfg.set(next);
+        })
+    };
+    html! {
+        <div class="jf-admin-form-wrap">
+            <form class="jf-settings-form" onsubmit={on_submit}>
+                <h2 class="jf-settings-section-title">{"Trickplay"}</h2>
+                {admin_check("Enable hardware decoding", ac.trickplay_hw_decoding, None, upd_b(|c, v| c.trickplay_hw_decoding = v))}
+                {admin_check("Enable hardware accelerated MJPEG encoding", ac.trickplay_hw_mjpeg, Some("Currently only available on QSV, VA-API, VideoToolbox and RKMPP."), upd_b(|c, v| c.trickplay_hw_mjpeg = v))}
+                {admin_check("Only generate images from key frames", ac.trickplay_keyframes_only, Some("Extract key frames only for significantly faster processing with less accurate timing."), upd_b(|c, v| c.trickplay_keyframes_only = v))}
+                {admin_select(
+                    "Scan Behavior",
+                    &ac.trickplay_scan_behavior,
+                    &[
+                        ("Non Blocking - queues generation, then returns", "Non Blocking - queues generation, then returns"),
+                        ("Blocking - waits for generation before completing scan", "Blocking - waits for generation before completing scan"),
+                    ],
+                    Some("The default behavior is non blocking, which will add media to the library before trickplay generation is done."),
+                    upd_s(|c, v| c.trickplay_scan_behavior = v),
+                )}
+                {admin_select(
+                    "Process Priority",
+                    &ac.trickplay_process_priority,
+                    &[("Idle", "Idle"), ("Below Normal", "Below Normal"), ("Normal", "Normal"), ("High", "High")],
+                    Some("Setting this lower or higher will determine how the CPU prioritizes trickplay generation."),
+                    upd_s(|c, v| c.trickplay_process_priority = v),
+                )}
+                {admin_num_field("Image Interval", ac.trickplay_image_interval, Some("Interval of time (ms) between each new trickplay image."), upd_u(|c, v| c.trickplay_image_interval = v))}
+                {admin_text_field("Width Resolutions", &ac.trickplay_width_resolutions, Some("Comma separated list of the widths (px) that trickplay images will be generated at."), upd_s(|c, v| c.trickplay_width_resolutions = v))}
+                {admin_num_field("Tile Width", ac.trickplay_tile_width, Some("Maximum number of images per tile in the X direction."), upd_u(|c, v| c.trickplay_tile_width = v))}
+                {admin_num_field("Tile Height", ac.trickplay_tile_height, Some("Maximum number of images per tile in the Y direction."), upd_u(|c, v| c.trickplay_tile_height = v))}
+                {admin_num_field("JPEG Quality", ac.trickplay_jpeg_quality, Some("The JPEG compression quality for trickplay images."), upd_u(|c, v| c.trickplay_jpeg_quality = v))}
+                {admin_num_field("Qscale", ac.trickplay_qscale, Some("The quality scale of images output, with 2 being the highest quality and 31 being the lowest."), upd_u(|c, v| c.trickplay_qscale = v))}
+                {admin_num_field("FFmpeg Threads", ac.trickplay_threads, Some("The number of threads used for trickplay generation."), upd_u(|c, v| c.trickplay_threads = v))}
+                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
+            </form>
+        </div>
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_devices(
+    auth: &SessionAuth,
+    sessions: &[Value],
+    admin_cfg: &UseStateHandle<AdminConfig>,
+    editing_device: &UseStateHandle<Option<Value>>,
+    editing_device_name: &UseStateHandle<String>,
+    reload_tick: &UseStateHandle<u32>,
+    save_server_config: &Callback<&'static str>,
+    on_toast: &Callback<String>,
+) -> Html {
+    let total = sessions.len();
+    let on_delete_all = {
+        let auth = auth.clone();
+        let ids: Vec<String> = sessions
+            .iter()
+            .filter_map(|s| s.get("DeviceId").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        let reload_tick = reload_tick.clone();
+        let on_toast = on_toast.clone();
+        Callback::from(move |_| {
+            let auth = auth.clone();
+            let ids = ids.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                for id in ids {
+                    let _ = api::delete_empty(
+                        &format!("/Devices?id={}", js_sys::encode_uri_component(&id)),
+                        Some(&auth.token),
+                    )
+                    .await;
+                }
+                reload_tick.set(*reload_tick + 1);
+                on_toast.emit("Devices cleared".to_string());
+            });
+        })
+    };
+
     html! {
         <div>
-            <h1 class="jf-admin-page-title">{"Activity"}</h1>
-            <div class="jf-admin-card">
+            <h1 class="jf-admin-page-title">{"Devices"}</h1>
+            <div class="jf-admin-table-shell">
+                <div class="jf-admin-table-toolbar">
+                    <button class="jf-btn jf-btn-danger" onclick={on_delete_all}>
+                        {icons::delete_icon(16)}<span>{"Delete All"}</span>
+                    </button>
+                </div>
                 <table class="jf-table">
-                    <thead><tr><th>{"Event"}</th><th>{"Type"}</th><th>{"Date"}</th></tr></thead>
+                    <thead>
+                        <tr>
+                            <th>{"Last active"}</th>
+                            <th>{"Device"}</th>
+                            <th>{"App name"}</th>
+                            <th>{"User"}</th>
+                            <th style="width:92px;"></th>
+                        </tr>
+                    </thead>
                     <tbody>
                         {
-                            for activity.iter().map(|a| html! {
-                                <tr>
-                                    <td>{a.get("Name").and_then(|v| v.as_str()).unwrap_or("—")}</td>
-                                    <td>{a.get("Type").and_then(|v| v.as_str()).unwrap_or("—")}</td>
-                                    <td>{a.get("Date").and_then(|v| v.as_str()).unwrap_or("—")}</td>
-                                </tr>
+                            for sessions.iter().map(|s| {
+                                let dev_id = s.get("DeviceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let raw_dev = s.get("DeviceName").and_then(|v| v.as_str()).unwrap_or("Browser").to_string();
+                                let dev_name = admin_cfg.device_names.get(&dev_id).cloned().unwrap_or(raw_dev);
+                                let client = s.get("Client").and_then(|v| v.as_str()).unwrap_or("Jellyfin Web");
+                                let ver = s.get("ApplicationVersion").and_then(|v| v.as_str()).unwrap_or("10.10.0");
+                                let user = s.get("UserName").and_then(|v| v.as_str()).unwrap_or("—");
+                                let last = s.get("LastActivityDate").and_then(|v| v.as_str()).unwrap_or("");
+                                let short_last = last.get(..19).unwrap_or(last).replace('T', " ");
+                                let s_edit = s.clone();
+                                let dev_edit_name = dev_name.clone();
+                                let editing_device = editing_device.clone();
+                                let editing_device_name = editing_device_name.clone();
+                                let auth_del = auth.clone();
+                                let del_id = dev_id.clone();
+                                let reload_del = reload_tick.clone();
+                                let toast_del = on_toast.clone();
+                                html! {
+                                    <tr>
+                                        <td>{if short_last.is_empty() { "Just now".to_string() } else { short_last }}</td>
+                                        <td>
+                                            <span style="display:inline-flex;align-items:center;gap:8px;">
+                                                {icons::tv(16)}<span>{dev_name}</span>
+                                            </span>
+                                        </td>
+                                        <td>{format!("{client} {ver}")}</td>
+                                        <td>
+                                            <span style="display:inline-flex;align-items:center;gap:8px;">
+                                                <span class="jf-mini-avatar">{icons::person(14)}</span>
+                                                <span>{user}</span>
+                                            </span>
+                                        </td>
+                                        <td>
+                                            <div style="display:inline-flex;gap:4px;">
+                                                <button
+                                                    class="jf-icon-btn"
+                                                    title="Edit device"
+                                                    onclick={Callback::from(move |_| {
+                                                        editing_device_name.set(dev_edit_name.clone());
+                                                        editing_device.set(Some(s_edit.clone()));
+                                                    })}
+                                                >{icons::edit(16)}</button>
+                                                <button
+                                                    class="jf-icon-btn"
+                                                    style="color:#ef5350;"
+                                                    title="Delete device"
+                                                    onclick={Callback::from(move |_| {
+                                                        let auth_del = auth_del.clone();
+                                                        let del_id = del_id.clone();
+                                                        let reload_del = reload_del.clone();
+                                                        let toast_del = toast_del.clone();
+                                                        spawn_local(async move {
+                                                            let _ = api::delete_empty(
+                                                                &format!("/Devices?id={}", js_sys::encode_uri_component(&del_id)),
+                                                                Some(&auth_del.token),
+                                                            ).await;
+                                                            reload_del.set(*reload_del + 1);
+                                                            toast_del.emit("Device deleted".to_string());
+                                                        });
+                                                    })}
+                                                >{icons::delete_icon(16)}</button>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                }
                             })
                         }
                     </tbody>
                 </table>
+                <div class="jf-table-pagination">
+                    <span>{"Rows per page: 25"}</span>
+                    <span>{format!("1-{total} of {total}")}</span>
+                </div>
+            </div>
+
+            {
+                if let Some(dev) = (**editing_device).clone() {
+                    let dev_id = dev.get("DeviceId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let last = dev.get("LastActivityDate").and_then(|v| v.as_str()).unwrap_or("Just now").to_string();
+                    let app = format!(
+                        "{} {}",
+                        dev.get("Client").and_then(|v| v.as_str()).unwrap_or("Jellyfin Web"),
+                        dev.get("ApplicationVersion").and_then(|v| v.as_str()).unwrap_or("10.10.0")
+                    );
+                    let user = dev.get("UserName").and_then(|v| v.as_str()).unwrap_or("—").to_string();
+                    let on_save_dev = {
+                        let admin_cfg = admin_cfg.clone();
+                        let editing_device = editing_device.clone();
+                        let editing_device_name = editing_device_name.clone();
+                        let save_server_config = save_server_config.clone();
+                        Callback::from(move |_| {
+                            let mut next = (*admin_cfg).clone();
+                            next.device_names.insert(dev_id.clone(), (*editing_device_name).clone());
+                            admin_cfg.set(next);
+                            save_server_config.emit("Device updated");
+                            editing_device.set(None);
+                        })
+                    };
+                    html! {
+                        <div class="jf-modal-backdrop" onclick={Callback::from({
+                            let editing_device = editing_device.clone();
+                            move |_| editing_device.set(None)
+                        })}>
+                            <div class="jf-edit-device-modal" onclick={Callback::from(|e: MouseEvent| e.stop_propagation())}>
+                                <h3 style="text-align:center;margin:0 0 18px;font-weight:500;">{"Edit"}</h3>
+                                <div class="jf-field">
+                                    <label>{"Last active"}</label>
+                                    <input class="jf-input" value={last} disabled=true />
+                                </div>
+                                <div class="jf-field">
+                                    <label>{"Device"}</label>
+                                    <input
+                                        class="jf-input"
+                                        value={(**editing_device_name).clone()}
+                                        oninput={Callback::from({
+                                            let editing_device_name = editing_device_name.clone();
+                                            move |e: InputEvent| {
+                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                editing_device_name.set(i.value());
+                                            }
+                                        })}
+                                    />
+                                </div>
+                                <div class="jf-field">
+                                    <label>{"App name"}</label>
+                                    <input class="jf-input" value={app} disabled=true />
+                                </div>
+                                <div class="jf-field">
+                                    <label>{"User"}</label>
+                                    <input class="jf-input" value={user} disabled=true />
+                                </div>
+                                <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px;">
+                                    <button
+                                        type="button"
+                                        class="jf-btn jf-btn-primary"
+                                        onclick={Callback::from({
+                                            let editing_device = editing_device.clone();
+                                            move |_| editing_device.set(None)
+                                        })}
+                                    >{"Cancel"}</button>
+                                    <button type="button" class="jf-btn jf-btn-primary" onclick={on_save_dev}>{"Save"}</button>
+                                </div>
+                            </div>
+                        </div>
+                    }
+                } else {
+                    html! {}
+                }
+            }
+        </div>
+    }
+}
+
+fn render_activity(activity: &[Value], filter: &UseStateHandle<String>) -> Html {
+    let cur_filter = (**filter).clone();
+    let filtered: Vec<&Value> = activity
+        .iter()
+        .filter(|a| match cur_filter.as_str() {
+            "User" => a.get("UserId").and_then(|v| v.as_str()).is_some(),
+            "System" => a.get("UserId").and_then(|v| v.as_str()).is_none(),
+            _ => true,
+        })
+        .collect();
+    let total = filtered.len();
+    html! {
+        <div>
+            <h1 class="jf-admin-page-title">{"Activity"}</h1>
+            <div class="jf-admin-table-shell">
+                <div class="jf-admin-table-toolbar">
+                    <div class="jf-segmented-group">
+                        {
+                            for ["All", "User", "System"].iter().map(|opt| {
+                                let o = (*opt).to_string();
+                                let filter = filter.clone();
+                                html! {
+                                    <button
+                                        class={classes!("jf-segmented-btn", (cur_filter == *opt).then_some("active"))}
+                                        onclick={Callback::from(move |_| filter.set(o.clone()))}
+                                    >{*opt}</button>
+                                }
+                            })
+                        }
+                    </div>
+                </div>
+                <table class="jf-table">
+                    <thead>
+                        <tr>
+                            <th>{"Time"}</th>
+                            <th>{"Level"}</th>
+                            <th>{"User"}</th>
+                            <th>{"Name"}</th>
+                            <th>{"Overview"}</th>
+                            <th>{"Type"}</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {
+                            for filtered.iter().map(|a| {
+                                let date = a.get("Date").and_then(|v| v.as_str()).unwrap_or("");
+                                let short_date = date.get(..19).unwrap_or(date).replace('T', " ");
+                                let level = a.get("Severity").and_then(|v| v.as_str()).unwrap_or("Information");
+                                let name = a.get("Name").and_then(|v| v.as_str()).unwrap_or("—");
+                                let overview = a.get("ShortOverview").and_then(|v| v.as_str()).unwrap_or("");
+                                let etype = a.get("Type").and_then(|v| v.as_str()).unwrap_or("—");
+                                html! {
+                                    <tr>
+                                        <td>{short_date}</td>
+                                        <td><span class="jf-level-pill">{level}</span></td>
+                                        <td><span class="jf-mini-avatar">{icons::person(14)}</span></td>
+                                        <td>{name}</td>
+                                        <td style="color:var(--text-muted);">{overview}</td>
+                                        <td>{etype}</td>
+                                    </tr>
+                                }
+                            })
+                        }
+                    </tbody>
+                </table>
+                <div class="jf-table-pagination">
+                    <span>{"Rows per page: 25"}</span>
+                    <span>{format!("1-{total} of {total}")}</span>
+                </div>
             </div>
         </div>
     }
@@ -2794,54 +3519,77 @@ fn render_tasks(
     reload_tick: &UseStateHandle<u32>,
     on_toast: &Callback<String>,
 ) -> Html {
+    let mut categories: Vec<String> = Vec::new();
+    for t in tasks {
+        let cat = t
+            .get("Category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Library")
+            .to_string();
+        if !categories.contains(&cat) {
+            categories.push(cat);
+        }
+    }
+
     html! {
-        <div>
-            <h1 class="jf-admin-page-title">{"Scheduled Tasks"}</h1>
-            <div class="jf-admin-card">
-                <table class="jf-table">
-                    <thead><tr><th>{"Task"}</th><th>{"Category"}</th><th>{"State"}</th><th>{"Action"}</th></tr></thead>
-                    <tbody>
-                        {
-                            for tasks.iter().map(|t| {
-                                let id = t.get("Id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let name = t.get("Name").and_then(|v| v.as_str()).unwrap_or("Task").to_string();
-                                let cat = t.get("Category").and_then(|v| v.as_str()).unwrap_or("System").to_string();
-                                let state = t.get("State").and_then(|v| v.as_str()).unwrap_or("Idle").to_string();
-                                let auth = auth.clone();
-                                let reload_tick = reload_tick.clone();
-                                let on_toast = on_toast.clone();
-                                html! {
-                                    <tr>
-                                        <td>{name}</td>
-                                        <td>{cat}</td>
-                                        <td>{state}</td>
-                                        <td>
-                                            <button
-                                                class="jf-btn jf-btn-primary"
-                                                onclick={Callback::from(move |_| {
-                                                    let auth = auth.clone();
-                                                    let id = id.clone();
-                                                    let reload_tick = reload_tick.clone();
-                                                    let on_toast = on_toast.clone();
-                                                    spawn_local(async move {
-                                                        match api::post_empty(&format!("/ScheduledTasks/Running/{id}"), Some(&auth.token), None).await {
-                                                            Ok(_) => {
-                                                                reload_tick.set(*reload_tick + 1);
-                                                                on_toast.emit("Task started".to_string());
+        <div class="jf-admin-form-wrap">
+            {
+                for categories.iter().map(|cat| {
+                    let cat_tasks: Vec<&Value> = tasks
+                        .iter()
+                        .filter(|t| t.get("Category").and_then(|v| v.as_str()).unwrap_or("Library") == cat.as_str())
+                        .collect();
+                    html! {
+                        <div style="margin-bottom:26px;">
+                            <h2 class="jf-settings-section-title" style="margin-bottom:10px;">{cat}</h2>
+                            <div class="jf-task-group-card">
+                                {
+                                    for cat_tasks.iter().map(|t| {
+                                        let id = t.get("Id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        let name = t.get("Name").and_then(|v| v.as_str()).unwrap_or("Task").to_string();
+                                        let state = t.get("State").and_then(|v| v.as_str()).unwrap_or("Idle").to_string();
+                                        let desc = t.get("Description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        let subtitle = if desc.is_empty() { format!("State: {state}") } else { format!("{desc} · {state}") };
+                                        let auth = auth.clone();
+                                        let reload_tick = reload_tick.clone();
+                                        let on_toast = on_toast.clone();
+                                        html! {
+                                            <div class="jf-task-row">
+                                                <div class="jf-task-left">
+                                                    <span class="jf-task-clock-badge">{icons::refresh(16)}</span>
+                                                    <div>
+                                                        <div class="jf-task-name">{name}</div>
+                                                        <div class="jf-task-sub">{subtitle}</div>
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    class="jf-icon-btn"
+                                                    title="Run task"
+                                                    onclick={Callback::from(move |_| {
+                                                        let auth = auth.clone();
+                                                        let id = id.clone();
+                                                        let reload_tick = reload_tick.clone();
+                                                        let on_toast = on_toast.clone();
+                                                        spawn_local(async move {
+                                                            match api::post_empty(&format!("/ScheduledTasks/Running/{id}"), Some(&auth.token), None).await {
+                                                                Ok(_) => {
+                                                                    reload_tick.set(*reload_tick + 1);
+                                                                    on_toast.emit("Task started".to_string());
+                                                                }
+                                                                Err(err) => on_toast.emit(format!("Task failed: {err}")),
                                                             }
-                                                            Err(err) => on_toast.emit(format!("Task failed: {err}")),
-                                                        }
-                                                    });
-                                                })}
-                                            >{"Run"}</button>
-                                        </td>
-                                    </tr>
+                                                        });
+                                                    })}
+                                                >{icons::play_arrow(18)}</button>
+                                            </div>
+                                        }
+                                    })
                                 }
-                            })
-                        }
-                    </tbody>
-                </table>
-            </div>
+                            </div>
+                        </div>
+                    }
+                })
+            }
         </div>
     }
 }
