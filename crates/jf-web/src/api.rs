@@ -134,8 +134,20 @@ pub fn save_session(s: &SessionAuth) {
     let _ = LocalStorage::set(AUTH_STORAGE_KEY, s);
 }
 
+pub const AUTH_EXPIRED_EVENT: &str = "jf-auth-expired";
+
 pub fn clear_session() {
     LocalStorage::delete(AUTH_STORAGE_KEY);
+}
+
+fn handle_http_status(status: u16, had_token: bool) {
+    if status == 401 && had_token {
+        clear_session();
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(ev) = web_sys::Event::new(AUTH_EXPIRED_EVENT) {
+            let _ = gloo_utils::window().dispatch_event(&ev);
+        }
+    }
 }
 
 fn auth_header(token: Option<&str>) -> String {
@@ -157,6 +169,7 @@ pub async fn get_json<T: DeserializeOwned>(url: &str, token: Option<&str>) -> Re
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.ok() {
+        handle_http_status(resp.status(), token.is_some());
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.json::<T>().await.map_err(|e| e.to_string())
@@ -178,6 +191,7 @@ pub async fn post_json<T: DeserializeOwned>(
         .await
         .map_err(|e| e.to_string())?;
     if !resp.ok() {
+        handle_http_status(resp.status(), token.is_some());
         return Err(format!("HTTP {}", resp.status()));
     }
     resp.json::<T>().await.map_err(|e| e.to_string())
@@ -198,6 +212,7 @@ pub async fn post_empty(url: &str, token: Option<&str>, body: Option<&Value>) ->
         req.send().await.map_err(|e| e.to_string())?
     };
     if !resp.ok() {
+        handle_http_status(resp.status(), token.is_some());
         return Err(format!("HTTP {}", resp.status()));
     }
     Ok(())
@@ -210,6 +225,7 @@ pub async fn delete_empty(url: &str, token: Option<&str>) -> Result<(), String> 
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.ok() {
+        handle_http_status(resp.status(), token.is_some());
         return Err(format!("HTTP {}", resp.status()));
     }
     Ok(())
@@ -217,6 +233,10 @@ pub async fn delete_empty(url: &str, token: Option<&str>) -> Result<(), String> 
 
 pub async fn fetch_public_info() -> Result<PublicSystemInfo, String> {
     get_json("/System/Info/Public", None).await
+}
+
+pub async fn validate_session(auth: &SessionAuth) -> Result<UserDto, String> {
+    get_json("/Users/Me", Some(&auth.token)).await
 }
 
 pub async fn authenticate(username: &str, password: &str) -> Result<SessionAuth, String> {

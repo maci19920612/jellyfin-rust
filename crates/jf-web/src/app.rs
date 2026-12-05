@@ -40,20 +40,30 @@ pub fn app() -> Html {
     let user_views = use_state(Vec::<BaseItemDto>::new);
     let views_reload_tick = use_state(|| 0u32);
 
-    // Sync browser Back / Forward / hashchange events into Yew state
+    // Sync browser Back / Forward / hashchange & 401 session-expired events into Yew state
     {
         let route = route.clone();
         let user_menu_open = user_menu_open.clone();
+        let session = session.clone();
+        let toast = toast.clone();
         use_effect_with((), move |_| {
             let win = gloo_utils::window();
             if win.location().hash().unwrap_or_default().is_empty() {
                 router::push_route(&Route::Home);
             }
-            let listener = EventListener::new(&win, "hashchange", move |_| {
+            let hash_listener = EventListener::new(&win, "hashchange", move |_| {
                 user_menu_open.set(false);
                 route.set(router::current_route());
             });
-            move || drop(listener)
+            let auth_listener = EventListener::new(&win, api::AUTH_EXPIRED_EVENT, move |_| {
+                api::clear_session();
+                session.set(None);
+                toast.set(Some("Session expired — please sign in again".to_string()));
+            });
+            move || {
+                drop(hash_listener);
+                drop(auth_listener);
+            }
         });
     }
 
@@ -75,7 +85,7 @@ pub fn app() -> Html {
         Callback::from(move |msg: String| toast.set(Some(msg)))
     };
 
-    // Load user's saved preferences and library views when signed in (or when libraries change)
+    // Validate cached session and load user's saved preferences and library views when signed in
     {
         let auth_opt = (*session).clone();
         let user_views = user_views.clone();
@@ -85,6 +95,9 @@ pub fn app() -> Html {
             move |_| {
                 if let Some(a) = auth_opt {
                     spawn_local(async move {
+                        if api::validate_session(&a).await.is_err() {
+                            return;
+                        }
                         let prefs = settings::fetch_user_prefs(&a).await;
                         if let Ok(mut fetched) = api::fetch_views(&a).await {
                             if !prefs.library_order.is_empty() {
