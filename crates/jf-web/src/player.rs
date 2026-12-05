@@ -276,14 +276,21 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
     let is_direct = !needs_remux(&props.item, &streams) && *quality == QualityPreset::Auto;
 
-    // Focus root on mount for keyboard shortcuts
+    // Focus root on mount for keyboard shortcuts & abort active video HTTP stream on unmount
     {
         let root_ref = root_ref.clone();
+        let video_ref = video_ref.clone();
         use_effect_with((), move |_| {
             if let Some(el) = root_ref.cast::<web_sys::HtmlElement>() {
                 let _ = el.focus();
             }
-            || ()
+            move || {
+                if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                    let _ = v.pause();
+                    let _ = v.remove_attribute("src");
+                    v.load();
+                }
+            }
         });
     }
 

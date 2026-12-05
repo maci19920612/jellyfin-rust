@@ -44,6 +44,8 @@ struct PlaybackReportBody {
     position_ticks: i64,
     #[serde(default, alias = "isPaused")]
     is_paused: bool,
+    #[serde(default, alias = "playSessionId")]
+    play_session_id: Option<String>,
 }
 
 async fn list_sessions(
@@ -79,6 +81,9 @@ async fn report_playing_start(
             body.is_paused,
         )
         .await?;
+    if let Some(ref psid) = body.play_session_id {
+        state.transcode.stop_session(psid).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -107,6 +112,9 @@ async fn report_playing_progress(
             .update_playback_position(&auth.user.id, item_id, body.position_ticks, runtime)
             .await?;
     }
+    if let Some(ref psid) = body.play_session_id {
+        state.transcode.stop_session(psid).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -129,6 +137,9 @@ async fn report_playing_stopped(
             .db
             .update_playback_position(&auth.user.id, item_id, body.position_ticks, runtime)
             .await?;
+    }
+    if let Some(ref psid) = body.play_session_id {
+        state.transcode.stop_session(psid).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

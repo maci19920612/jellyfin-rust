@@ -862,7 +862,9 @@ fn run_fmp4_stream_sync(
         let mut waiting_keyframe = video_tx.is_none();
 
         for (stream, mut packet) in ictx.packets() {
-            if (*sink).closed {
+            if (*sink).closed || (*sink).tx.is_closed() {
+                (*sink).closed = true;
+                info!(path = %input_path.display(), "stopping fMP4 transcode: client disconnected");
                 break;
             }
             let s_idx = stream.index();
@@ -929,7 +931,7 @@ fn run_fmp4_stream_sync(
             }
         }
 
-        if !(*sink).closed {
+        if !(*sink).closed && !(*sink).tx.is_closed() {
             if let Some(ref mut vtx) = video_tx {
                 let enc_tb = (*vtx.encoder.as_ptr()).time_base;
                 let _ = vtx.process_packet(None, |mut out_pkt| {
