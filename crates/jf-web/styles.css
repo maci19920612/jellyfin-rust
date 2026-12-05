@@ -1050,11 +1050,32 @@ input, select { font: inherit; color: var(--text); }
   outline: none;
 }
 
+.jf-player-root.jf-osd-idle {
+  cursor: none;
+}
+
 .jf-player-video {
   width: 100%;
   height: 100%;
   object-fit: contain;
   background: #000;
+}
+
+/* Position native WebVTT subtitles cleanly above the bottom seekbar/OSD */
+.jf-player-video::-webkit-media-text-track-container {
+  transform: translateY(-28px);
+  transition: transform 0.25s ease-out;
+}
+
+.jf-player-root.jf-osd-active .jf-player-video::-webkit-media-text-track-container {
+  transform: translateY(-108px);
+}
+
+.jf-player-video::cue {
+  background: rgba(0, 0, 0, 0.65);
+  color: #ffffff;
+  font-family: "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.9);
 }
 
 .jf-osd-top {

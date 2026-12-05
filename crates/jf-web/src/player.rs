@@ -272,6 +272,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     });
     let open_menu = use_state(|| OpenMenu::None);
     let osd_visible = use_state(|| true);
+    let osd_hovered = use_state(|| false);
     let activity_tick = use_state(|| 0u32);
 
     let is_direct = !needs_remux(&props.item, &streams) && *quality == QualityPreset::Auto;
@@ -294,14 +295,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
-    // Auto-hide OSD after 3.5s of inactivity while playing & no menu open
+    // Auto-hide OSD & cursor after 3s of inactivity while playing & no menu open or OSD hovered
     {
         let osd_visible = osd_visible.clone();
         let paused = *is_paused;
         let menu = *open_menu;
-        use_effect_with((*activity_tick, paused, menu), move |_| {
-            let timer = if !paused && menu == OpenMenu::None {
-                Some(Timeout::new(3_500, move || {
+        let hovered = *osd_hovered;
+        use_effect_with((*activity_tick, paused, menu, hovered), move |_| {
+            let timer = if !paused && menu == OpenMenu::None && !hovered {
+                Some(Timeout::new(3_000, move || {
                     osd_visible.set(false);
                 }))
             } else {
@@ -622,6 +624,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let remaining = (*duration_secs - *current_time).max(0.0);
     let ends_at = format_ends_at(remaining);
     let osd_cls = if *osd_visible { "" } else { "jf-osd-hidden" };
+    let root_osd_cls = if *osd_visible {
+        "jf-osd-active"
+    } else {
+        "jf-osd-idle"
+    };
 
     let is_settings_open = matches!(
         *open_menu,
@@ -635,7 +642,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     html! {
         <div
             ref={root_ref}
-            class="jf-player-root"
+            class={classes!("jf-player-root", root_osd_cls)}
             tabindex="0"
             onkeydown={on_keydown}
             onmousemove={Callback::from({
@@ -1089,7 +1096,17 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 }
             }
 
-            <div class={classes!("jf-osd-bottom", osd_cls)}>
+            <div
+                class={classes!("jf-osd-bottom", osd_cls)}
+                onmouseenter={Callback::from({
+                    let osd_hovered = osd_hovered.clone();
+                    move |_| osd_hovered.set(true)
+                })}
+                onmouseleave={Callback::from({
+                    let osd_hovered = osd_hovered.clone();
+                    move |_| osd_hovered.set(false)
+                })}
+            >
                 <div class="jf-scrubber-row">
                     <span class="jf-time-label">{format_hms(*current_time)}</span>
                     <input
