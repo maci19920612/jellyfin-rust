@@ -218,14 +218,21 @@ pub fn start_fmp4_stream(
     hwaccel: HwAccel,
     start_secs: Option<f64>,
     max_height: Option<u32>,
+    video_bitrate: Option<u32>,
 ) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let in_path = input_path.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        if let Err(e) =
-            run_fmp4_stream_sync(&in_path, copy_video, hwaccel, start_secs, max_height, tx.clone())
-        {
+        if let Err(e) = run_fmp4_stream_sync(
+            &in_path,
+            copy_video,
+            hwaccel,
+            start_secs,
+            max_height,
+            video_bitrate,
+            tx.clone(),
+        ) {
             warn!(error = %e, "native libav fMP4 stream ended with error");
             let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
         }
@@ -588,6 +595,33 @@ struct VideoTranscoder {
     next_pts: i64,
 }
 
+/// Computes square-pixel (SAR 1:1) output dimensions that preserve the source's true
+/// display aspect ratio (DAR = coded_w/coded_h * sar_num/sar_den) when scaling to `max_height`.
+pub fn compute_scaled_dimensions(
+    src_w: u32,
+    src_h: u32,
+    sar: ffmpeg::Rational,
+    max_height: Option<u32>,
+) -> (u32, u32) {
+    let src_w = src_w.max(2);
+    let src_h = src_h.max(2);
+    let (sar_num, sar_den) = if sar.numerator() > 0 && sar.denominator() > 0 {
+        (sar.numerator() as u128, sar.denominator() as u128)
+    } else {
+        (1u128, 1u128)
+    };
+
+    let dst_h = match max_height {
+        Some(mh) if src_h > mh => (mh & !1).max(2),
+        _ => (src_h & !1).max(2),
+    };
+    let numer = src_w as u128 * sar_num * dst_h as u128;
+    let denom = src_h as u128 * sar_den;
+    let raw_w = ((numer + denom / 2) / denom) as u32;
+    let dst_w = ((raw_w + 1) & !1).max(2);
+    (dst_w, dst_h)
+}
+
 impl VideoTranscoder {
     fn open_h264_encoder(
         codec_name: &str,
@@ -607,6 +641,7 @@ impl VideoTranscoder {
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
         enc_v.set_width(dst_w);
         enc_v.set_height(dst_h);
+        enc_v.set_aspect_ratio(ffmpeg::Rational::new(1, 1));
         enc_v.set_format(ffmpeg::format::Pixel::YUV420P);
         enc_v.set_bit_rate(bitrate);
         enc_v.set_time_base(fps.invert());
@@ -633,6 +668,7 @@ impl VideoTranscoder {
     fn new(
         in_params: ffmpeg::codec::Parameters,
         in_fps: ffmpeg::Rational,
+        stream_sar: ffmpeg::Rational,
         hwaccel: HwAccel,
         max_height: Option<u32>,
         bitrate: usize,
@@ -644,17 +680,13 @@ impl VideoTranscoder {
             .video()
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
 
-        let src_w = decoder.width().max(2);
-        let src_h = decoder.height().max(2);
-        let (dst_w, dst_h) = if let Some(mh) = max_height
-            && src_h > mh
-        {
-            let h = mh & !1;
-            let w = (((src_w as u64 * h as u64) / src_h as u64) as u32).max(2) & !1;
-            (w, h)
+        let effective_sar = if stream_sar.numerator() > 0 && stream_sar.denominator() > 0 {
+            stream_sar
         } else {
-            (src_w & !1, src_h & !1)
+            decoder.aspect_ratio()
         };
+        let (dst_w, dst_h) =
+            compute_scaled_dimensions(decoder.width(), decoder.height(), effective_sar, max_height);
 
         let fps = if in_fps.numerator() > 0 && in_fps.denominator() > 0 {
             in_fps
@@ -747,6 +779,7 @@ fn run_fmp4_stream_sync(
     hwaccel: HwAccel,
     start_secs: Option<f64>,
     max_height: Option<u32>,
+    video_bitrate: Option<u32>,
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) -> Result<(), TranscodeError> {
     ensure_ffmpeg_init();
@@ -767,6 +800,8 @@ fn run_fmp4_stream_sync(
     let in_vid_idx = video_stream.index();
     let in_vid_tb = video_stream.time_base();
     let in_vid_fps = video_stream.avg_frame_rate();
+    let in_vid_sar: ffmpeg::Rational =
+        unsafe { (*video_stream.as_ptr()).sample_aspect_ratio.into() };
     let in_vid_params = video_stream.parameters();
 
     let audio_info = ictx
@@ -774,15 +809,17 @@ fn run_fmp4_stream_sync(
         .best(ffmpeg::media::Type::Audio)
         .map(|s| (s.index(), s.time_base(), s.parameters()));
 
-    let mut video_tx = if copy_video && max_height.is_none() {
+    let target_bitrate = video_bitrate.unwrap_or(4_000_000).clamp(150_000, 40_000_000) as usize;
+    let mut video_tx = if copy_video && max_height.is_none() && video_bitrate.is_none() {
         None
     } else {
         Some(VideoTranscoder::new(
             in_vid_params.clone(),
             in_vid_fps,
+            in_vid_sar,
             hwaccel,
             max_height,
-            4_000_000,
+            target_bitrate,
         )?)
     };
 
@@ -825,10 +862,16 @@ fn run_fmp4_stream_sync(
         if let Some(ref vtx) = video_tx {
             ffi::avcodec_parameters_from_context((*out_vid_stream).codecpar, vtx.encoder.as_ptr());
             (*out_vid_stream).time_base = (*vtx.encoder.as_ptr()).time_base;
+            (*out_vid_stream).sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
+            (*(*out_vid_stream).codecpar).sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
         } else {
             ffi::avcodec_parameters_copy((*out_vid_stream).codecpar, in_vid_params.as_ptr());
             (*(*out_vid_stream).codecpar).codec_tag = 0;
             (*out_vid_stream).time_base = in_vid_tb.into();
+            if in_vid_sar.numerator() > 0 && in_vid_sar.denominator() > 0 {
+                (*out_vid_stream).sample_aspect_ratio = in_vid_sar.into();
+                (*(*out_vid_stream).codecpar).sample_aspect_ratio = in_vid_sar.into();
+            }
         }
         let out_vid_idx = (*out_vid_stream).index;
 
@@ -1008,6 +1051,8 @@ fn run_hls_transcode_sync(
     let in_vid_idx = video_stream.index();
     let in_vid_tb = video_stream.time_base();
     let in_vid_fps = video_stream.avg_frame_rate();
+    let in_vid_sar: ffmpeg::Rational =
+        unsafe { (*video_stream.as_ptr()).sample_aspect_ratio.into() };
     let in_vid_params = video_stream.parameters();
 
     let audio_info = ictx
@@ -1022,6 +1067,7 @@ fn run_hls_transcode_sync(
         Some(VideoTranscoder::new(
             in_vid_params.clone(),
             in_vid_fps,
+            in_vid_sar,
             params.hwaccel,
             params.max_height,
             params.video_bitrate as usize,
@@ -1128,5 +1174,29 @@ mod tests {
         let m3u8 = build_master_playlist("abc123", "sess1", 4_000_000, 1920, 1080);
         assert!(m3u8.starts_with("#EXTM3U"));
         assert!(m3u8.contains("/Videos/abc123/hls/sess1/main.m3u8"));
+    }
+
+    #[test]
+    fn compute_scaled_dimensions_preserves_anamorphic_sar() {
+        // Square pixels 1920x800 (2.40:1) scaled to 240p -> 576x240
+        assert_eq!(
+            compute_scaled_dimensions(1920, 800, ffmpeg::Rational::new(1, 1), Some(240)),
+            (576, 240)
+        );
+        // Anamorphic 480p 640x480 with SAR 4:3 (16:9 DAR) scaled to 240p -> 428x240 (16:9 square pixels)
+        assert_eq!(
+            compute_scaled_dimensions(640, 480, ffmpeg::Rational::new(4, 3), Some(240)),
+            (428, 240)
+        );
+        // Anamorphic 480p 640x480 with SAR 16:9 (2.37:1 DAR) scaled to 240p -> 570x240
+        assert_eq!(
+            compute_scaled_dimensions(640, 480, ffmpeg::Rational::new(16, 9), Some(240)),
+            (570, 240)
+        );
+        // Unspecified SAR (0/1) falls back to 1:1
+        assert_eq!(
+            compute_scaled_dimensions(1280, 720, ffmpeg::Rational::new(0, 1), Some(360)),
+            (640, 360)
+        );
     }
 }

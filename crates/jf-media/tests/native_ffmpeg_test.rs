@@ -59,7 +59,7 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(vtt.contains("WEBVTT") && vtt.contains("Native libav subtitle"));
 
     // 5. Native fMP4 remux (H.264 copy + EAC3 -> AAC stereo)
-    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None);
+    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None);
     let mut remux_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         remux_bytes.extend_from_slice(&chunk.unwrap());
@@ -71,7 +71,7 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(pr.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
 
     // 6. Native fMP4 transcode (720p -> 480p) with VideoToolbox fallback + seek
-    let mut rx2 = start_fmp4_stream(&mkv_path, false, HwAccel::VideoToolbox, Some(1.0), Some(480));
+    let mut rx2 = start_fmp4_stream(&mkv_path, false, HwAccel::VideoToolbox, Some(1.0), Some(480), Some(1_500_000));
     let mut trans_bytes = Vec::new();
     while let Some(chunk) = rx2.recv().await {
         trans_bytes.extend_from_slice(&chunk.unwrap());

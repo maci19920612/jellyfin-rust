@@ -119,6 +119,7 @@ async fn transcode_fmp4(
         state.transcode.default_hwaccel(),
         start_secs,
         q.max_height,
+        q.video_bitrate,
     );
 
     let stream = ReceiverStream::new(rx);
