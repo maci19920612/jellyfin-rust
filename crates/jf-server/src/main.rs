@@ -65,7 +65,6 @@ async fn main() -> anyhow::Result<()> {
             let service = ServeDir::new(web_dir).fallback(ServeFile::new(index));
             app = app
                 .route("/", get(|| async { Redirect::temporary("/web/index.html") }))
-                .route("/web", get(|| async { Redirect::temporary("/web/index.html") }))
                 .nest_service("/web", service);
         } else {
             warn!(dir = %web_dir.display(), "configured web_dir does not exist");

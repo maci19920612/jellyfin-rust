@@ -317,6 +317,8 @@ pub struct BaseItemDto {
     pub user_data: Option<UserItemDataDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub media_sources: Vec<MediaSourceInfoDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub media_streams: Vec<MediaStreamInfo>,
 }
 
 impl BaseItemDto {
@@ -389,6 +391,7 @@ impl BaseItemDto {
             date_created: row.date_created.clone(),
             user_data: user_data.map(UserItemDataDto::from_row),
             media_sources,
+            media_streams: row.media_streams(),
         }
     }
 
@@ -427,6 +430,7 @@ impl BaseItemDto {
             date_created: lib.created_at.clone(),
             user_data: None,
             media_sources: vec![],
+            media_streams: vec![],
         }
     }
 }

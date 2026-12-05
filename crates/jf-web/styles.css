@@ -758,7 +758,7 @@ input, select { font: inherit; color: var(--text); }
 .jf-popover {
   position: absolute;
   right: 22px;
-  bottom: 72px;
+  bottom: 92px;
   min-width: 240px;
   max-height: 320px;
   overflow-y: auto;
