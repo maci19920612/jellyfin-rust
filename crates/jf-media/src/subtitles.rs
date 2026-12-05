@@ -97,10 +97,10 @@ fn parse_vtt_ts(ts: &str) -> Option<f64> {
     }
 }
 
-/// Shift all WebVTT cue timestamps backward by `offset_secs` so they align with
-/// a seeked/transcoded stream whose `t = 0.0` begins at `offset_secs` of the source.
+/// Shift all WebVTT cue timestamps by `-offset_secs` (positive `offset_secs` moves cues
+/// earlier, e.g. for seek offset; negative `offset_secs` delays cues).
 pub fn shift_vtt_timestamps(vtt: &str, offset_secs: f64) -> String {
-    if offset_secs <= 0.001 {
+    if offset_secs.abs() <= 0.001 {
         return vtt.to_string();
     }
     let normalized = vtt.replace("\r\n", "\n");

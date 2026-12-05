@@ -9,20 +9,90 @@ use crate::icons;
 use crate::models::{BaseItemDto, MediaStreamDto, SessionAuth};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlayMode {
-    AutoRemux,
-    Transcode720p,
-    Transcode480p,
-    DirectPlay,
+pub enum AspectRatio {
+    Auto,
+    Zoom,
+    Stretch,
 }
 
-impl PlayMode {
+impl AspectRatio {
     fn label(self) -> &'static str {
         match self {
-            PlayMode::AutoRemux => "Auto (Remux / AAC)",
-            PlayMode::Transcode720p => "720p - 4 Mbps",
-            PlayMode::Transcode480p => "480p - 1.8 Mbps",
-            PlayMode::DirectPlay => "Direct Play",
+            AspectRatio::Auto => "Auto",
+            AspectRatio::Zoom => "Zoom",
+            AspectRatio::Stretch => "Stretch",
+        }
+    }
+
+    fn css_object_fit(self) -> &'static str {
+        match self {
+            AspectRatio::Auto => "contain",
+            AspectRatio::Zoom => "cover",
+            AspectRatio::Stretch => "fill",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatMode {
+    RepeatAll,
+    RepeatOne,
+    None,
+}
+
+impl RepeatMode {
+    fn label(self) -> &'static str {
+        match self {
+            RepeatMode::RepeatAll => "Repeat all",
+            RepeatMode::RepeatOne => "Repeat one",
+            RepeatMode::None => "None",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QualityPreset {
+    Auto,
+    Mbps8,
+    Mbps6,
+    Mbps4,
+    Mbps3,
+    Mbps1_5,
+    Kbps720,
+    Kbps420,
+}
+
+impl QualityPreset {
+    fn label(self) -> &'static str {
+        match self {
+            QualityPreset::Auto => "Auto",
+            QualityPreset::Mbps8 => "8 Mbps",
+            QualityPreset::Mbps6 => "6 Mbps",
+            QualityPreset::Mbps4 => "4 Mbps",
+            QualityPreset::Mbps3 => "3 Mbps",
+            QualityPreset::Mbps1_5 => "1.5 Mbps",
+            QualityPreset::Kbps720 => "720 kbps",
+            QualityPreset::Kbps420 => "420 kbps",
+        }
+    }
+
+    fn summary_label(self) -> &'static str {
+        match self {
+            QualityPreset::Auto => "Auto 8 Mbps",
+            other => other.label(),
+        }
+    }
+
+    fn transcode_params(self) -> Option<(Option<u32>, u32)> {
+        match self {
+            QualityPreset::Auto => None,
+            QualityPreset::Mbps8 => Some((None, 8_000_000)),
+            QualityPreset::Mbps6 => Some((None, 6_000_000)),
+            QualityPreset::Mbps4 => Some((Some(720), 4_000_000)),
+            QualityPreset::Mbps3 => Some((Some(720), 3_000_000)),
+            QualityPreset::Mbps1_5 => Some((Some(480), 1_500_000)),
+            QualityPreset::Kbps720 => Some((Some(360), 720_000)),
+            QualityPreset::Kbps420 => Some((Some(240), 420_000)),
         }
     }
 }
@@ -32,7 +102,11 @@ enum OpenMenu {
     None,
     Subtitles,
     Audio,
-    Settings,
+    SettingsMain,
+    SettingsAspect,
+    SettingsSpeed,
+    SettingsQuality,
+    SettingsRepeat,
 }
 
 #[derive(Properties, PartialEq)]
@@ -73,6 +147,26 @@ fn format_ends_at(remaining_secs: f64) -> Option<String> {
     Some(format!("Ends at {h12}:{m:02} {suffix}"))
 }
 
+fn format_speed(sp: f64) -> String {
+    if (sp - 4.0).abs() < 0.01 {
+        "4.0x".to_string()
+    } else if (sp.fract()).abs() < 0.01 {
+        format!("{}x", sp as i32)
+    } else {
+        format!("{sp}x")
+    }
+}
+
+fn format_offset(sec: f64) -> String {
+    if sec.abs() < 0.05 {
+        "0s".to_string()
+    } else if sec > 0.0 {
+        format!("+{sec:.1}s")
+    } else {
+        format!("{sec:.1}s")
+    }
+}
+
 fn needs_remux(item: &BaseItemDto, streams: &[MediaStreamDto]) -> bool {
     let container = item
         .container
@@ -98,29 +192,29 @@ fn needs_remux(item: &BaseItemDto, streams: &[MediaStreamDto]) -> bool {
 fn build_stream_url(
     item_id: &str,
     token: &str,
-    mode: PlayMode,
+    is_direct: bool,
+    quality: QualityPreset,
     start_secs: f64,
     audio_idx: Option<i32>,
 ) -> String {
-    match mode {
-        PlayMode::DirectPlay => format!("/Videos/{item_id}/stream?static=true&api_key={token}"),
-        PlayMode::AutoRemux | PlayMode::Transcode720p | PlayMode::Transcode480p => {
-            let mut url = format!("/Videos/{item_id}/transcode.mp4?api_key={token}");
-            if start_secs > 1.0 {
-                let ticks = (start_secs * 10_000_000.0) as i64;
-                url.push_str(&format!("&startTimeTicks={ticks}"));
-            }
-            if let Some(a) = audio_idx {
-                url.push_str(&format!("&audioStreamIndex={a}"));
-            }
-            match mode {
-                PlayMode::Transcode720p => url.push_str("&maxHeight=720&videoBitrate=4000000"),
-                PlayMode::Transcode480p => url.push_str("&maxHeight=480&videoBitrate=1800000"),
-                _ => {}
-            }
-            url
-        }
+    if is_direct && quality == QualityPreset::Auto {
+        return format!("/Videos/{item_id}/stream?static=true&api_key={token}");
     }
+    let mut url = format!("/Videos/{item_id}/transcode.mp4?api_key={token}");
+    if start_secs > 1.0 {
+        let ticks = (start_secs * 10_000_000.0) as i64;
+        url.push_str(&format!("&startTimeTicks={ticks}"));
+    }
+    if let Some(a) = audio_idx {
+        url.push_str(&format!("&audioStreamIndex={a}"));
+    }
+    if let Some((max_h, bitrate)) = quality.transcode_params() {
+        if let Some(h) = max_h {
+            url.push_str(&format!("&maxHeight={h}"));
+        }
+        url.push_str(&format!("&videoBitrate={bitrate}"));
+    }
+    url
 }
 
 #[function_component(VideoPlayer)]
@@ -129,12 +223,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let root_ref = use_node_ref();
 
     let streams = use_state(|| props.item.media_streams.clone());
-    let default_mode = if needs_remux(&props.item, &props.item.media_streams) {
-        PlayMode::AutoRemux
-    } else {
-        PlayMode::DirectPlay
-    };
-    let mode = use_state(|| default_mode);
+    let quality = use_state(|| QualityPreset::Auto);
+    let aspect = use_state(|| AspectRatio::Auto);
+    let repeat_mode = use_state(|| RepeatMode::None);
+    let show_sub_offset = use_state(|| false);
+    let show_playback_info = use_state(|| false);
+    let sub_offset_secs = use_state(|| 0.0_f64);
+
     let audio_idx = use_state(|| props.initial_audio_index);
     let subtitle_idx = use_state(|| props.initial_subtitle_index);
     let resume_secs = props
@@ -167,6 +262,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let open_menu = use_state(|| OpenMenu::None);
     let osd_visible = use_state(|| true);
     let activity_tick = use_state(|| 0u32);
+
+    let is_direct = !needs_remux(&props.item, &streams) && *quality == QualityPreset::Auto;
 
     // Focus root on mount for keyboard shortcuts
     {
@@ -260,7 +357,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let stream_url = build_stream_url(
         &props.item.id,
         &props.auth.token,
-        *mode,
+        is_direct,
+        *quality,
         *base_offset,
         *audio_idx,
     );
@@ -275,6 +373,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         .filter(|s| s.stream_type == "Audio")
         .cloned()
         .collect();
+    let video_stream = streams.iter().find(|s| s.stream_type == "Video").cloned();
 
     let active_subtitle = (*subtitle_idx).and_then(|idx| {
         subtitle_streams
@@ -288,11 +387,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let current_time = current_time.clone();
         let duration_secs = duration_secs.clone();
         let base = *base_offset;
-        let cur_mode = *mode;
         Callback::from(move |_| {
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 let t = v.current_time();
-                let total = if cur_mode == PlayMode::DirectPlay {
+                let total = if is_direct {
                     let d = v.duration();
                     if d.is_finite() && d > 0.0 {
                         duration_secs.set(d);
@@ -326,17 +424,30 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let video_ref = video_ref.clone();
         let base_offset = base_offset.clone();
         let current_time = current_time.clone();
-        let cur_mode = *mode;
         let max_dur = *duration_secs;
         Callback::from(move |target: f64| {
             let clamped = target.clamp(0.0, if max_dur > 0.0 { max_dur } else { target });
             current_time.set(clamped);
-            if cur_mode == PlayMode::DirectPlay {
+            if is_direct {
                 if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                     v.set_current_time(clamped);
                 }
             } else {
                 base_offset.set(clamped);
+            }
+        })
+    };
+
+    let on_ended = {
+        let seek_to = seek_to.clone();
+        let video_ref = video_ref.clone();
+        let rep = *repeat_mode;
+        Callback::from(move |_| {
+            if matches!(rep, RepeatMode::RepeatOne | RepeatMode::RepeatAll) {
+                seek_to.emit(0.0);
+                if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                    let _ = v.play();
+                }
             }
         })
     };
@@ -494,6 +605,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let ends_at = format_ends_at(remaining);
     let osd_cls = if *osd_visible { "" } else { "jf-osd-hidden" };
 
+    let is_settings_open = matches!(
+        *open_menu,
+        OpenMenu::SettingsMain
+            | OpenMenu::SettingsAspect
+            | OpenMenu::SettingsSpeed
+            | OpenMenu::SettingsQuality
+            | OpenMenu::SettingsRepeat
+    );
+
     html! {
         <div
             ref={root_ref}
@@ -513,10 +633,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 ref={video_ref.clone()}
                 key={stream_url.clone()}
                 class="jf-player-video"
+                style={format!("object-fit:{};", aspect.css_object_fit())}
                 src={stream_url}
                 autoplay=true
                 playsinline=true
                 ontimeupdate={on_timeupdate}
+                onended={on_ended}
                 onplay={Callback::from({
                     let is_paused = is_paused.clone();
                     move |_| is_paused.set(false)
@@ -539,7 +661,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             >
                 {
                     if let Some(sub) = &active_subtitle {
-                        let start_ticks = if *mode != PlayMode::DirectPlay && *base_offset > 1.0 {
+                        let start_ticks = if !is_direct && *base_offset > 1.0 {
                             Some((*base_offset * 10_000_000.0) as i64)
                         } else {
                             None
@@ -551,7 +673,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         if let Some(ticks) = start_ticks {
                             sub_url.push_str(&format!("&startTimeTicks={ticks}"));
                         }
-                        let track_key = format!("{}:{}", sub.index, start_ticks.unwrap_or(0));
+                        if sub_offset_secs.abs() > 0.05 {
+                            sub_url.push_str(&format!("&offsetSeconds={:.1}", *sub_offset_secs));
+                        }
+                        let track_key = format!(
+                            "{}:{}:{:.1}",
+                            sub.index,
+                            start_ticks.unwrap_or(0),
+                            *sub_offset_secs
+                        );
                         html! {
                             <track
                                 key={track_key}
@@ -576,16 +706,114 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     {icons::arrow_back(22)}
                     <span>{header_title}</span>
                 </button>
-                <div style="font-size:12px;color:rgba(255,255,255,0.72);">{mode.label()}</div>
             </div>
+
+            // Top-center floating Subtitle Offset bar (official Jellyfin OSD)
+            {
+                if *show_sub_offset {
+                    let sub_offset_secs_cb = sub_offset_secs.clone();
+                    let show_sub_offset_cb = show_sub_offset.clone();
+                    html! {
+                        <div class="jf-sub-offset-bar">
+                            <div class="jf-sub-offset-head">
+                                <span style="width:20px;" />
+                                <span>{format_offset(*sub_offset_secs)}</span>
+                                <button
+                                    title="Close Subtitle Offset"
+                                    onclick={Callback::from(move |_| show_sub_offset_cb.set(false))}
+                                >{"✕"}</button>
+                            </div>
+                            <input
+                                type="range"
+                                class="jf-range"
+                                style="width:100%;"
+                                min="-30"
+                                max="30"
+                                step="0.5"
+                                value={format!("{:.1}", *sub_offset_secs)}
+                                oninput={Callback::from(move |e: InputEvent| {
+                                    let i: HtmlInputElement = e.target_unchecked_into();
+                                    if let Ok(v) = i.value().parse::<f64>() {
+                                        sub_offset_secs_cb.set(v);
+                                    }
+                                })}
+                            />
+                        </div>
+                    }
+                } else {
+                    html! {}
+                }
+            }
+
+            // Top-left floating Playback Info overlay (official Jellyfin OSD)
+            {
+                if *show_playback_info {
+                    let show_playback_info_cb = show_playback_info.clone();
+                    let play_method = if is_direct {
+                        "Direct Play"
+                    } else if *quality == QualityPreset::Auto {
+                        "Direct streaming (Remux / AAC)"
+                    } else {
+                        "Transcoding"
+                    };
+                    let stream_type = if is_direct { "Direct (http)" } else { "fMP4 (http)" };
+                    let vid_res = video_stream
+                        .as_ref()
+                        .and_then(|v| match (v.width, v.height) {
+                            (Some(w), Some(h)) => Some(format!("{w}x{h}")),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    let vid_codec = video_stream
+                        .as_ref()
+                        .and_then(|v| v.codec.clone())
+                        .unwrap_or_else(|| "Unknown".to_string())
+                        .to_uppercase();
+                    let aud_desc = audio_streams
+                        .first()
+                        .map(|a| a.label())
+                        .unwrap_or_else(|| "None".to_string());
+                    let container = props
+                        .item
+                        .container
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string());
+                    html! {
+                        <div class="jf-playback-info-box">
+                            <div class="jf-playback-info-head">
+                                <span>{"Playback Info"}</span>
+                                <button
+                                    title="Close Playback Info"
+                                    onclick={Callback::from(move |_| show_playback_info_cb.set(false))}
+                                >{"✕"}</button>
+                            </div>
+                            <div>{format!("Player: Html Video Player ({play_method})")}</div>
+                            <div>{format!("Stream type: {stream_type}")}</div>
+                            <div>{format!("Quality: {}", quality.summary_label())}</div>
+                            <div>{format!("Aspect ratio: {}", aspect.label())}</div>
+                            <div>{format!("Subtitle offset: {}", format_offset(*sub_offset_secs))}</div>
+
+                            <div class="jf-playback-info-sec">{"Direct Streaming Info"}</div>
+                            <div>{format!("Target codecs: H264 ({}), AAC", if *quality == QualityPreset::Auto { "direct" } else { "transcode" })}</div>
+
+                            <div class="jf-playback-info-sec">{"Original Media Info"}</div>
+                            <div>{format!("Container: {container}")}</div>
+                            <div>{format!("Video codec: {vid_codec} ({vid_res})")}</div>
+                            <div>{format!("Audio: {aud_desc}")}</div>
+                            <div>{format!("Subtitles: {} tracks", subtitle_streams.len())}</div>
+                        </div>
+                    }
+                } else {
+                    html! {}
+                }
+            }
 
             {
                 match *open_menu {
                     OpenMenu::Subtitles => html! {
                         <div class="jf-popover">
-                            <div class="jf-popover-title">{"Subtitles"}</div>
                             <button
-                                class={classes!("jf-popover-item", subtitle_idx.is_none().then_some("selected"))}
+                                class="jf-check-item"
                                 onclick={Callback::from({
                                     let subtitle_idx = subtitle_idx.clone();
                                     let open_menu = open_menu.clone();
@@ -595,8 +823,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     }
                                 })}
                             >
+                                <span>{ if subtitle_idx.is_none() { icons::check(17) } else { html! {} } }</span>
                                 <span>{"Off"}</span>
-                                { if subtitle_idx.is_none() { icons::check(16) } else { html! {} } }
                             </button>
                             {
                                 for subtitle_streams.iter().map(|s| {
@@ -606,14 +834,14 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     let open_menu = open_menu.clone();
                                     html! {
                                         <button
-                                            class={classes!("jf-popover-item", selected.then_some("selected"))}
+                                            class="jf-check-item"
                                             onclick={Callback::from(move |_| {
                                                 subtitle_idx.set(Some(idx));
                                                 open_menu.set(OpenMenu::None);
                                             })}
                                         >
+                                            <span>{ if selected { icons::check(17) } else { html! {} } }</span>
                                             <span>{s.label()}</span>
-                                            { if selected { icons::check(16) } else { html! {} } }
                                         </button>
                                     }
                                 })
@@ -622,7 +850,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     },
                     OpenMenu::Audio => html! {
                         <div class="jf-popover">
-                            <div class="jf-popover-title">{"Audio"}</div>
                             {
                                 for audio_streams.iter().map(|a| {
                                     let idx = a.index;
@@ -634,57 +861,122 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     let open_menu = open_menu.clone();
                                     html! {
                                         <button
-                                            class={classes!("jf-popover-item", selected.then_some("selected"))}
+                                            class="jf-check-item"
                                             onclick={Callback::from(move |_| {
                                                 audio_idx.set(Some(idx));
                                                 base_offset.set(cur);
                                                 open_menu.set(OpenMenu::None);
                                             })}
                                         >
+                                            <span>{ if selected { icons::check(17) } else { html! {} } }</span>
                                             <span>{a.label()}</span>
-                                            { if selected { icons::check(16) } else { html! {} } }
                                         </button>
                                     }
                                 })
                             }
                         </div>
                     },
-                    OpenMenu::Settings => {
-                        let modes = [
-                            PlayMode::AutoRemux,
-                            PlayMode::Transcode720p,
-                            PlayMode::Transcode480p,
-                            PlayMode::DirectPlay,
-                        ];
-                        let speeds = [0.75_f64, 1.0, 1.25, 1.5, 2.0];
+                    OpenMenu::SettingsMain => html! {
+                        <div class="jf-popover">
+                            <button
+                                class="jf-popover-item"
+                                onclick={Callback::from({
+                                    let open_menu = open_menu.clone();
+                                    move |_| open_menu.set(OpenMenu::SettingsAspect)
+                                })}
+                            >
+                                <span>{"Aspect Ratio"}</span>
+                                <span class="jf-settings-val">{aspect.label()}</span>
+                            </button>
+                            <button
+                                class="jf-popover-item"
+                                onclick={Callback::from({
+                                    let open_menu = open_menu.clone();
+                                    move |_| open_menu.set(OpenMenu::SettingsSpeed)
+                                })}
+                            >
+                                <span>{"Playback Speed"}</span>
+                                <span class="jf-settings-val">{format_speed(*playback_rate)}</span>
+                            </button>
+                            <button
+                                class="jf-popover-item"
+                                onclick={Callback::from({
+                                    let open_menu = open_menu.clone();
+                                    move |_| open_menu.set(OpenMenu::SettingsQuality)
+                                })}
+                            >
+                                <span>{"Quality"}</span>
+                                <span class="jf-settings-val">{quality.summary_label()}</span>
+                            </button>
+                            <button
+                                class="jf-popover-item"
+                                onclick={Callback::from({
+                                    let open_menu = open_menu.clone();
+                                    move |_| open_menu.set(OpenMenu::SettingsRepeat)
+                                })}
+                            >
+                                <span>{"Repeat Mode"}</span>
+                                <span class="jf-settings-val">{repeat_mode.label()}</span>
+                            </button>
+                            <button
+                                class="jf-popover-item"
+                                onclick={Callback::from({
+                                    let show_sub_offset = show_sub_offset.clone();
+                                    let open_menu = open_menu.clone();
+                                    move |_| {
+                                        show_sub_offset.set(!*show_sub_offset);
+                                        open_menu.set(OpenMenu::None);
+                                    }
+                                })}
+                            >
+                                <span>{"Subtitle Offset"}</span>
+                                <span class="jf-settings-val">{if sub_offset_secs.abs() > 0.05 { format_offset(*sub_offset_secs) } else { String::new() }}</span>
+                            </button>
+                            <button
+                                class="jf-popover-item"
+                                onclick={Callback::from({
+                                    let show_playback_info = show_playback_info.clone();
+                                    let open_menu = open_menu.clone();
+                                    move |_| {
+                                        show_playback_info.set(!*show_playback_info);
+                                        open_menu.set(OpenMenu::None);
+                                    }
+                                })}
+                            >
+                                <span>{"Playback Info"}</span>
+                            </button>
+                        </div>
+                    },
+                    OpenMenu::SettingsAspect => {
+                        let opts = [AspectRatio::Auto, AspectRatio::Zoom, AspectRatio::Stretch];
                         html! {
-                            <div class="jf-popover">
-                                <div class="jf-popover-title">{"Quality"}</div>
+                            <div class="jf-popover" style="min-width:190px;">
                                 {
-                                    for modes.iter().map(|&m| {
-                                        let selected = *mode == m;
-                                        let mode_st = mode.clone();
-                                        let base_offset = base_offset.clone();
-                                        let cur = *current_time;
+                                    for opts.iter().map(|&opt| {
+                                        let selected = *aspect == opt;
+                                        let aspect_st = aspect.clone();
                                         let open_menu = open_menu.clone();
                                         html! {
                                             <button
-                                                class={classes!("jf-popover-item", selected.then_some("selected"))}
+                                                class="jf-check-item"
                                                 onclick={Callback::from(move |_| {
-                                                    mode_st.set(m);
-                                                    if m != PlayMode::DirectPlay {
-                                                        base_offset.set(cur);
-                                                    }
+                                                    aspect_st.set(opt);
                                                     open_menu.set(OpenMenu::None);
                                                 })}
                                             >
-                                                <span>{m.label()}</span>
-                                                { if selected { icons::check(16) } else { html! {} } }
+                                                <span>{ if selected { icons::check(17) } else { html! {} } }</span>
+                                                <span>{opt.label()}</span>
                                             </button>
                                         }
                                     })
                                 }
-                                <div class="jf-popover-title" style="margin-top:6px;">{"Playback Speed"}</div>
+                            </div>
+                        }
+                    }
+                    OpenMenu::SettingsSpeed => {
+                        let speeds = [0.5_f64, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0];
+                        html! {
+                            <div class="jf-popover" style="min-width:170px;">
                                 {
                                     for speeds.iter().map(|&sp| {
                                         let selected = (*playback_rate - sp).abs() < 0.01;
@@ -693,7 +985,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                         let open_menu = open_menu.clone();
                                         html! {
                                             <button
-                                                class={classes!("jf-popover-item", selected.then_some("selected"))}
+                                                class="jf-check-item"
                                                 onclick={Callback::from(move |_| {
                                                     playback_rate.set(sp);
                                                     if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
@@ -702,8 +994,72 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                                     open_menu.set(OpenMenu::None);
                                                 })}
                                             >
-                                                <span>{format!("{sp}x")}</span>
-                                                { if selected { icons::check(16) } else { html! {} } }
+                                                <span>{ if selected { icons::check(17) } else { html! {} } }</span>
+                                                <span>{format_speed(sp)}</span>
+                                            </button>
+                                        }
+                                    })
+                                }
+                            </div>
+                        }
+                    }
+                    OpenMenu::SettingsQuality => {
+                        let presets = [
+                            QualityPreset::Auto,
+                            QualityPreset::Mbps8,
+                            QualityPreset::Mbps6,
+                            QualityPreset::Mbps4,
+                            QualityPreset::Mbps3,
+                            QualityPreset::Mbps1_5,
+                            QualityPreset::Kbps720,
+                            QualityPreset::Kbps420,
+                        ];
+                        html! {
+                            <div class="jf-popover" style="min-width:190px;">
+                                {
+                                    for presets.iter().map(|&q| {
+                                        let selected = *quality == q;
+                                        let quality_st = quality.clone();
+                                        let base_offset = base_offset.clone();
+                                        let cur = *current_time;
+                                        let open_menu = open_menu.clone();
+                                        html! {
+                                            <button
+                                                class="jf-check-item"
+                                                onclick={Callback::from(move |_| {
+                                                    quality_st.set(q);
+                                                    base_offset.set(cur);
+                                                    open_menu.set(OpenMenu::None);
+                                                })}
+                                            >
+                                                <span>{ if selected { icons::check(17) } else { html! {} } }</span>
+                                                <span>{q.label()}</span>
+                                            </button>
+                                        }
+                                    })
+                                }
+                            </div>
+                        }
+                    }
+                    OpenMenu::SettingsRepeat => {
+                        let modes = [RepeatMode::RepeatAll, RepeatMode::RepeatOne, RepeatMode::None];
+                        html! {
+                            <div class="jf-popover" style="min-width:190px;">
+                                {
+                                    for modes.iter().map(|&rm| {
+                                        let selected = *repeat_mode == rm;
+                                        let repeat_mode_st = repeat_mode.clone();
+                                        let open_menu = open_menu.clone();
+                                        html! {
+                                            <button
+                                                class="jf-check-item"
+                                                onclick={Callback::from(move |_| {
+                                                    repeat_mode_st.set(rm);
+                                                    open_menu.set(OpenMenu::None);
+                                                })}
+                                            >
+                                                <span>{ if selected { icons::check(17) } else { html! {} } }</span>
+                                                <span>{rm.label()}</span>
                                             </button>
                                         }
                                     })
@@ -811,11 +1167,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             oninput={on_volume_input}
                         />
                         <button
-                            class={classes!("jf-osd-btn", (*open_menu == OpenMenu::Settings).then_some("active"))}
+                            class={classes!("jf-osd-btn", is_settings_open.then_some("active"))}
                             title="Settings"
                             onclick={Callback::from({
                                 let open_menu = open_menu.clone();
-                                move |_| open_menu.set(if *open_menu == OpenMenu::Settings { OpenMenu::None } else { OpenMenu::Settings })
+                                move |_| open_menu.set(if is_settings_open { OpenMenu::None } else { OpenMenu::SettingsMain })
                             })}
                         >{icons::settings(20)}</button>
                         <button class="jf-osd-btn" title="Fullscreen (F)" onclick={Callback::from({

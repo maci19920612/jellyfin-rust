@@ -232,6 +232,8 @@ async fn stop_active_encoding(
 struct SubtitleQuery {
     #[serde(alias = "StartTimeTicks", alias = "startPositionTicks", alias = "StartPositionTicks")]
     start_time_ticks: Option<i64>,
+    #[serde(alias = "OffsetSeconds")]
+    offset_seconds: Option<f64>,
 }
 
 async fn get_subtitle(
@@ -276,9 +278,16 @@ async fn get_subtitle(
         .start_time_ticks
         .map(|t| (t as f64 / 10_000_000.0).max(0.0))
         .unwrap_or(0.0);
-    let vtt = if start_secs > 0.0 {
-        let actual_offset = resolve_actual_start_secs(media_path, start_secs).await;
-        shift_vtt_timestamps(&vtt, actual_offset)
+    let user_offset = q.offset_seconds.unwrap_or(0.0);
+    let base_shift = if start_secs > 0.0 {
+        resolve_actual_start_secs(media_path, start_secs).await
+    } else {
+        0.0
+    };
+    // Positive user_offset delays cues (+user_offset => subtract -user_offset)
+    let total_shift = base_shift - user_offset;
+    let vtt = if total_shift.abs() > 0.001 {
+        shift_vtt_timestamps(&vtt, total_shift)
     } else {
         vtt
     };
