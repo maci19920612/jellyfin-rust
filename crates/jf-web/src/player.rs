@@ -539,13 +539,22 @@ pub fn video_player(props: &PlayerProps) -> Html {
             >
                 {
                     if let Some(sub) = &active_subtitle {
-                        let sub_url = format!(
+                        let start_ticks = if *mode != PlayMode::DirectPlay && *base_offset > 1.0 {
+                            Some((*base_offset * 10_000_000.0) as i64)
+                        } else {
+                            None
+                        };
+                        let mut sub_url = format!(
                             "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={}",
                             props.item.id, props.item.id, sub.index, props.auth.token
                         );
+                        if let Some(ticks) = start_ticks {
+                            sub_url.push_str(&format!("&startTimeTicks={ticks}"));
+                        }
+                        let track_key = format!("{}:{}", sub.index, start_ticks.unwrap_or(0));
                         html! {
                             <track
-                                key={sub.index}
+                                key={track_key}
                                 kind="subtitles"
                                 label={sub.label()}
                                 srclang={sub.language.clone().unwrap_or_else(|| "en".to_string())}

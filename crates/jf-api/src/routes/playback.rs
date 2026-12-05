@@ -9,7 +9,8 @@ use http::{header, HeaderMap, StatusCode};
 use jf_db::new_id;
 use jf_media::{
     build_master_playlist, discover_external_subtitles, extract_embedded_subtitle_vtt,
-    load_external_subtitle_vtt, start_fmp4_stream, HlsParams,
+    load_external_subtitle_vtt, resolve_actual_start_secs, shift_vtt_timestamps,
+    start_fmp4_stream, HlsParams,
 };
 use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
@@ -226,9 +227,17 @@ async fn stop_active_encoding(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubtitleQuery {
+    #[serde(alias = "StartTimeTicks", alias = "startPositionTicks", alias = "StartPositionTicks")]
+    start_time_ticks: Option<i64>,
+}
+
 async fn get_subtitle(
     State(state): State<AppState>,
     Path((item_id, _media_source_id, index, _format)): Path<(String, String, i32, String)>,
+    Query(q): Query<SubtitleQuery>,
 ) -> Result<Response, ApiError> {
     let item = state
         .db
@@ -261,6 +270,17 @@ async fn get_subtitle(
         extract_embedded_subtitle_vtt(media_path, index)
             .await
             .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
+    };
+
+    let start_secs = q
+        .start_time_ticks
+        .map(|t| (t as f64 / 10_000_000.0).max(0.0))
+        .unwrap_or(0.0);
+    let vtt = if start_secs > 0.0 {
+        let actual_offset = resolve_actual_start_secs(media_path, start_secs).await;
+        shift_vtt_timestamps(&vtt, actual_offset)
+    } else {
+        vtt
     };
 
     Ok((

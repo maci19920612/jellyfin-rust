@@ -78,6 +78,118 @@ pub fn convert_srt_to_vtt(srt: &str) -> String {
     out
 }
 
+fn parse_vtt_ts(ts: &str) -> Option<f64> {
+    let clean = ts.split_whitespace().next()?;
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.as_slice() {
+        [h, m, s] => {
+            let h: f64 = h.parse().ok()?;
+            let m: f64 = m.parse().ok()?;
+            let s: f64 = s.replace(',', ".").parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + s)
+        }
+        [m, s] => {
+            let m: f64 = m.parse().ok()?;
+            let s: f64 = s.replace(',', ".").parse().ok()?;
+            Some(m * 60.0 + s)
+        }
+        _ => None,
+    }
+}
+
+/// Shift all WebVTT cue timestamps backward by `offset_secs` so they align with
+/// a seeked/transcoded stream whose `t = 0.0` begins at `offset_secs` of the source.
+pub fn shift_vtt_timestamps(vtt: &str, offset_secs: f64) -> String {
+    if offset_secs <= 0.001 {
+        return vtt.to_string();
+    }
+    let normalized = vtt.replace("\r\n", "\n");
+    let mut out = String::from("WEBVTT\n\n");
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block.lines().collect();
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let ts_line = lines[ts_idx];
+        let Some((lhs, rhs_full)) = ts_line.split_once("-->") else {
+            continue;
+        };
+        let rhs_trimmed = rhs_full.trim();
+        let (rhs_ts, cue_settings) = match rhs_trimmed.split_once(char::is_whitespace) {
+            Some((t, rest)) => (t, Some(rest.trim())),
+            None => (rhs_trimmed, None),
+        };
+        let (Some(start), Some(end)) = (parse_vtt_ts(lhs), parse_vtt_ts(rhs_ts)) else {
+            continue;
+        };
+        let shifted_end = end - offset_secs;
+        if shifted_end <= 0.0 {
+            continue;
+        }
+        let shifted_start = (start - offset_secs).max(0.0);
+        if let Some(settings) = cue_settings
+            && !settings.is_empty()
+        {
+            out.push_str(&format!(
+                "{} --> {} {settings}\n",
+                format_vtt_ts(shifted_start),
+                format_vtt_ts(shifted_end)
+            ));
+        } else {
+            out.push_str(&format!(
+                "{} --> {}\n",
+                format_vtt_ts(shifted_start),
+                format_vtt_ts(shifted_end)
+            ));
+        }
+        for text_line in &lines[ts_idx + 1..] {
+            out.push_str(text_line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Find the exact timestamp (in seconds) of the first video keyframe reached by
+/// `ictx.seek(requested_start_secs)` — matching `transcode.rs` so subtitles stay
+/// frame-accurate even when seeking snaps to an earlier keyframe.
+pub async fn resolve_actual_start_secs(media_path: &Path, requested_start_secs: f64) -> f64 {
+    if requested_start_secs <= 0.0 {
+        return 0.0;
+    }
+    let path_buf = media_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        resolve_actual_start_secs_sync(&path_buf, requested_start_secs)
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(requested_start_secs)
+}
+
+fn resolve_actual_start_secs_sync(media_path: &Path, requested_start_secs: f64) -> Option<f64> {
+    ensure_ffmpeg_init();
+    let mut ictx = ffmpeg::format::input(media_path).ok()?;
+    let ts = (requested_start_secs * ffmpeg::ffi::AV_TIME_BASE as f64) as i64;
+    let _ = ictx.seek(ts, ..ts);
+
+    let vid_stream = ictx.streams().best(ffmpeg::media::Type::Video)?;
+    let vid_idx = vid_stream.index();
+    let tb = vid_stream.time_base();
+    let tb_f = tb.numerator() as f64 / tb.denominator().max(1) as f64;
+
+    for (stream, packet) in ictx.packets() {
+        if stream.index() == vid_idx && packet.is_key() {
+            let raw = packet.dts().or(packet.pts())?;
+            return Some((raw as f64 * tb_f).max(0.0));
+        }
+    }
+    None
+}
+
 fn format_vtt_ts(secs: f64) -> String {
     let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
     let ms = total_ms % 1000;
@@ -150,6 +262,20 @@ fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String,
         tb.numerator() as f64 / tb.denominator().max(1) as f64
     };
 
+    let video_start_secs = ictx
+        .streams()
+        .best(ffmpeg::media::Type::Video)
+        .and_then(|s| {
+            let st = s.start_time();
+            if st != ffmpeg::ffi::AV_NOPTS_VALUE && st > 0 {
+                let tb = s.time_base();
+                Some(st as f64 * (tb.numerator() as f64 / tb.denominator().max(1) as f64))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0.0);
+
     let mut out = String::from("WEBVTT\n\n");
     for (stream, packet) in ictx.packets() {
         if stream.index() as i32 != stream_index {
@@ -162,7 +288,8 @@ fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String,
         if text.is_empty() {
             continue;
         }
-        let start_secs = packet.pts().or(packet.dts()).unwrap_or(0) as f64 * time_base;
+        let raw_start = packet.pts().or(packet.dts()).unwrap_or(0) as f64 * time_base;
+        let start_secs = (raw_start - video_start_secs).max(0.0);
         let dur_secs = if packet.duration() > 0 {
             packet.duration() as f64 * time_base
         } else {
@@ -190,5 +317,17 @@ mod tests {
         assert!(vtt.starts_with("WEBVTT\n\n"));
         assert!(vtt.contains("00:00:01.500 --> 00:00:04.000"));
         assert_eq!(clean_subtitle_text(r"{\an8}Line1\NLine2"), "Line1\nLine2");
+    }
+
+    #[test]
+    fn shifts_vtt_timestamps_accurately() {
+        let vtt = "WEBVTT\n\n\
+                   00:00:05.000 --> 00:00:08.000\nBefore seek\n\n\
+                   00:00:58.500 --> 00:01:02.500\nSpanning seek\n\n\
+                   00:01:10.000 --> 00:01:14.250\nAfter seek\n\n";
+        let shifted = shift_vtt_timestamps(vtt, 60.0);
+        assert!(!shifted.contains("Before seek"));
+        assert!(shifted.contains("00:00:00.000 --> 00:00:02.500\nSpanning seek"));
+        assert!(shifted.contains("00:00:10.000 --> 00:00:14.250\nAfter seek"));
     }
 }

@@ -9,7 +9,8 @@ pub use probe::{ensure_ffmpeg_init, probe_file, ProbeResult};
 pub use stream::{content_type_for_path, parse_range_header, stream_file, ByteRange, StreamError};
 pub use subtitles::{
     convert_srt_to_vtt, discover_external_subtitles, extract_embedded_subtitle_vtt,
-    load_external_subtitle_vtt, ExternalSubtitle, SubtitleError,
+    load_external_subtitle_vtt, resolve_actual_start_secs, shift_vtt_timestamps, ExternalSubtitle,
+    SubtitleError,
 };
 pub use transcode::{
     build_master_playlist, extract_thumbnail_jpeg, start_fmp4_stream, HlsParams, HwAccel,
