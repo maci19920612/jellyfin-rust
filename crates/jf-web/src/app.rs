@@ -71,6 +71,19 @@ pub fn app() -> Html {
         Callback::from(move |msg: String| toast.set(Some(msg)))
     };
 
+    // Load user's saved subtitle preferences from server when signed in
+    {
+        let auth_opt = (*session).clone();
+        use_effect_with(auth_opt.as_ref().map(|a| a.user.id.clone()), move |_| {
+            if let Some(a) = auth_opt {
+                spawn_local(async move {
+                    let _ = api::fetch_subtitle_prefs(&a).await;
+                });
+            }
+            || ()
+        });
+    }
+
     let Some(info) = (*public_info).clone() else {
         return html! {
             <div class="jf-auth-wrap">
@@ -302,6 +315,13 @@ pub fn app() -> Html {
                                             {if auth.user.policy.is_administrator { "Administrator" } else { "User" }}
                                         </div>
                                     </div>
+                                    <button
+                                        class="jf-menu-item"
+                                        onclick={Callback::from({
+                                            let on_navigate = on_navigate.clone();
+                                            move |_| on_navigate.emit(Route::Settings)
+                                        })}
+                                    >{icons::settings(18)}<span>{"Subtitles & Settings"}</span></button>
                                     {
                                         if auth.user.policy.is_administrator {
                                             html! {
@@ -433,6 +453,9 @@ pub fn app() -> Html {
                     },
                     Route::SyncPlay => html! {
                         <SyncPlayView auth={auth.clone()} />
+                    },
+                    Route::Settings => html! {
+                        <UserSettingsView auth={auth.clone()} on_toast={show_toast.clone()} />
                     },
                     Route::Dashboard { tab } => html! {
                         <DashboardView
@@ -1288,7 +1311,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                         .find(|s| s.stream_type == "Audio")
                         .map(|s| s.index);
                     selected_audio.set(first_audio);
-                    selected_sub.set(None);
+                    let prefs = api::load_subtitle_prefs();
+                    selected_sub.set(api::select_default_subtitle(&fetched.media_streams, &prefs));
 
                     match fetched.item_type.as_str() {
                         "Series" => {
@@ -2424,6 +2448,138 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                     }
                 }
             </div>
+        </main>
+    }
+}
+
+#[derive(Properties, PartialEq)]
+struct UserSettingsProps {
+    auth: SessionAuth,
+    on_toast: Callback<String>,
+}
+
+#[function_component(UserSettingsView)]
+fn user_settings_view(props: &UserSettingsProps) -> Html {
+    let prefs = use_state(api::load_subtitle_prefs);
+
+    {
+        let auth = props.auth.clone();
+        let prefs = prefs.clone();
+        use_effect_with(auth.user.id.clone(), move |_| {
+            spawn_local(async move {
+                let loaded = api::fetch_subtitle_prefs(&auth).await;
+                prefs.set(loaded);
+            });
+            || ()
+        });
+    }
+
+    let languages = [
+        ("", "None (Off)"),
+        ("eng", "English"),
+        ("hun", "Hungarian"),
+        ("ger", "German"),
+        ("fre", "French"),
+        ("spa", "Spanish"),
+        ("ita", "Italian"),
+        ("por", "Portuguese"),
+        ("rus", "Russian"),
+        ("jpn", "Japanese"),
+        ("kor", "Korean"),
+        ("chi", "Chinese"),
+        ("pol", "Polish"),
+        ("dut", "Dutch"),
+        ("cze", "Czech"),
+        ("ara", "Arabic"),
+        ("tur", "Turkish"),
+        ("swe", "Swedish"),
+        ("nob", "Norwegian"),
+        ("dan", "Danish"),
+        ("fin", "Finnish"),
+        ("rum", "Romanian"),
+        ("ukr", "Ukrainian"),
+    ];
+
+    let modes = [
+        ("Default", "Default (match preferred language)"),
+        ("Always", "Always play subtitles"),
+        ("OnlyForced", "Only forced subtitles"),
+        ("Smart", "Smart"),
+        ("None", "No subtitles"),
+    ];
+
+    let cur_lang = prefs.language.clone();
+    let cur_mode = prefs.mode.clone();
+
+    let on_save = {
+        let auth = props.auth.clone();
+        let prefs_val = (*prefs).clone();
+        let on_toast = props.on_toast.clone();
+        Callback::from(move |e: SubmitEvent| {
+            e.prevent_default();
+            let auth = auth.clone();
+            let prefs_val = prefs_val.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::save_subtitle_prefs(&auth, &prefs_val).await {
+                    Ok(_) => on_toast.emit("Subtitle preferences saved".to_string()),
+                    Err(err) => on_toast.emit(format!("Save failed: {err}")),
+                }
+            });
+        })
+    };
+
+    html! {
+        <main class="jf-main">
+            <h1 class="jf-grid-title" style="margin-bottom:18px;">{"Subtitle Settings"}</h1>
+            <form class="jf-panel" style="max-width:560px;" onsubmit={on_save}>
+                <h3>{"Default Subtitle Preferences"}</h3>
+                <div class="jf-field">
+                    <label>{"Preferred Subtitle Language"}</label>
+                    <select
+                        class="jf-select"
+                        onchange={Callback::from({
+                            let prefs = prefs.clone();
+                            move |e: Event| {
+                                let s: HtmlSelectElement = e.target_unchecked_into();
+                                let mut next = (*prefs).clone();
+                                next.language = s.value();
+                                prefs.set(next);
+                            }
+                        })}
+                    >
+                        {
+                            for languages.iter().map(|&(code, label)| html! {
+                                <option value={code} selected={cur_lang == code}>{label}</option>
+                            })
+                        }
+                    </select>
+                </div>
+                <div class="jf-field">
+                    <label>{"Subtitle Mode"}</label>
+                    <select
+                        class="jf-select"
+                        onchange={Callback::from({
+                            let prefs = prefs.clone();
+                            move |e: Event| {
+                                let s: HtmlSelectElement = e.target_unchecked_into();
+                                let mut next = (*prefs).clone();
+                                next.mode = s.value();
+                                prefs.set(next);
+                            }
+                        })}
+                    >
+                        {
+                            for modes.iter().map(|&(code, label)| html! {
+                                <option value={code} selected={cur_mode == code}>{label}</option>
+                            })
+                        }
+                    </select>
+                </div>
+                <div style="margin-top:16px;">
+                    <button class="jf-btn-primary" type="submit">{"Save"}</button>
+                </div>
+            </form>
         </main>
     }
 }

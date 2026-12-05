@@ -233,7 +233,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let sub_offset_secs = use_state(|| 0.0_f64);
 
     let audio_idx = use_state(|| props.initial_audio_index);
-    let subtitle_idx = use_state(|| props.initial_subtitle_index);
+    let subtitle_idx = use_state(|| {
+        props.initial_subtitle_index.or_else(|| {
+            let prefs = api::load_subtitle_prefs();
+            api::select_default_subtitle(&props.item.media_streams, &prefs)
+        })
+    });
     let resume_secs = if props.restart {
         0.0
     } else {

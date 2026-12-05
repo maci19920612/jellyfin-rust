@@ -18,6 +18,7 @@ pub enum Route {
     Search,
     LiveTv,
     SyncPlay,
+    Settings,
     Dashboard { tab: String },
 }
 
@@ -58,6 +59,7 @@ impl Route {
             Route::Search => "#/search".to_string(),
             Route::LiveTv => "#/livetv".to_string(),
             Route::SyncPlay => "#/syncplay".to_string(),
+            Route::Settings => "#/settings".to_string(),
             Route::Dashboard { tab } => format!("#/dashboard?tab={}", encode_param(tab)),
         }
     }
@@ -113,6 +115,7 @@ impl Route {
             "search" => Route::Search,
             "livetv" => Route::LiveTv,
             "syncplay" => Route::SyncPlay,
+            "settings" => Route::Settings,
             "dashboard" => Route::Dashboard {
                 tab: get("tab").unwrap_or_else(|| "libraries".to_string()),
             },

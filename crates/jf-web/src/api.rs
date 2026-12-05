@@ -6,6 +6,164 @@ use serde_json::{json, Value};
 use crate::models::*;
 
 const AUTH_STORAGE_KEY: &str = "jf_rust_session_v1";
+const SUB_PREFS_STORAGE_KEY: &str = "jf_rust_sub_prefs_v1";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct SubtitlePrefs {
+    pub language: String,
+    pub mode: String,
+}
+
+impl Default for SubtitlePrefs {
+    fn default() -> Self {
+        Self {
+            language: String::new(),
+            mode: "Default".to_string(),
+        }
+    }
+}
+
+pub fn load_subtitle_prefs() -> SubtitlePrefs {
+    LocalStorage::get(SUB_PREFS_STORAGE_KEY).unwrap_or_default()
+}
+
+pub fn save_subtitle_prefs_local(prefs: &SubtitlePrefs) {
+    let _ = LocalStorage::set(SUB_PREFS_STORAGE_KEY, prefs);
+}
+
+pub async fn fetch_subtitle_prefs(auth: &SessionAuth) -> SubtitlePrefs {
+    let url = format!(
+        "/DisplayPreferences/usersettings?userId={}&client=web",
+        auth.user.id
+    );
+    if let Ok(val) = get_json::<Value>(&url, Some(&auth.token)).await
+        && let Some(cp) = val.get("CustomPrefs").and_then(|v| v.as_object())
+    {
+        let prefs = SubtitlePrefs {
+            language: cp
+                .get("subtitleLanguagePreference")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            mode: cp
+                .get("subtitleMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Default")
+                .to_string(),
+        };
+        save_subtitle_prefs_local(&prefs);
+        return prefs;
+    }
+    load_subtitle_prefs()
+}
+
+pub async fn save_subtitle_prefs(auth: &SessionAuth, prefs: &SubtitlePrefs) -> Result<(), String> {
+    save_subtitle_prefs_local(prefs);
+    let url = format!(
+        "/DisplayPreferences/usersettings?userId={}&client=web",
+        auth.user.id
+    );
+    post_empty(
+        &url,
+        Some(&auth.token),
+        Some(&json!({
+            "CustomPrefs": {
+                "subtitleLanguagePreference": prefs.language,
+                "subtitleMode": prefs.mode
+            }
+        })),
+    )
+    .await
+}
+
+fn lang_matches(stream_lang: &str, pref: &str) -> bool {
+    let a = stream_lang.trim().to_ascii_lowercase();
+    let b = pref.trim().to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    let groups: &[&[&str]] = &[
+        &["eng", "en"],
+        &["hun", "hu"],
+        &["ger", "deu", "de"],
+        &["fre", "fra", "fr"],
+        &["spa", "es"],
+        &["ita", "it"],
+        &["por", "pt"],
+        &["rus", "ru"],
+        &["jpn", "ja"],
+        &["kor", "ko"],
+        &["chi", "zho", "zh"],
+        &["ara", "ar"],
+        &["pol", "pl"],
+        &["dut", "nld", "nl"],
+        &["swe", "sv"],
+        &["nor", "nob", "no"],
+        &["dan", "da"],
+        &["fin", "fi"],
+        &["cze", "ces", "cs"],
+        &["tur", "tr"],
+        &["ukr", "uk"],
+        &["rum", "ron", "ro"],
+    ];
+    groups
+        .iter()
+        .any(|g| g.contains(&a.as_str()) && g.contains(&b.as_str()))
+}
+
+pub fn select_default_subtitle(streams: &[MediaStreamDto], prefs: &SubtitlePrefs) -> Option<i32> {
+    if prefs.mode == "None" {
+        return None;
+    }
+    let subs: Vec<&MediaStreamDto> = streams
+        .iter()
+        .filter(|s| s.stream_type == "Subtitle")
+        .collect();
+    if subs.is_empty() {
+        return None;
+    }
+    if prefs.mode == "OnlyForced" {
+        if !prefs.language.is_empty()
+            && let Some(s) = subs.iter().find(|s| {
+                s.is_forced
+                    && s.language
+                        .as_deref()
+                        .map(|l| lang_matches(l, &prefs.language))
+                        .unwrap_or(false)
+            })
+        {
+            return Some(s.index);
+        }
+        return subs.iter().find(|s| s.is_forced).map(|s| s.index);
+    }
+    if !prefs.language.is_empty() {
+        if let Some(s) = subs.iter().find(|s| {
+            !s.is_forced
+                && s.language
+                    .as_deref()
+                    .map(|l| lang_matches(l, &prefs.language))
+                    .unwrap_or(false)
+        }) {
+            return Some(s.index);
+        }
+        if let Some(s) = subs.iter().find(|s| {
+            s.language
+                .as_deref()
+                .map(|l| lang_matches(l, &prefs.language))
+                .unwrap_or(false)
+        }) {
+            return Some(s.index);
+        }
+    }
+    if prefs.mode == "Always" {
+        return subs
+            .iter()
+            .find(|s| s.is_default)
+            .or_else(|| subs.first())
+            .map(|s| s.index);
+    }
+    None
+}
 
 pub fn load_session() -> Option<SessionAuth> {
     LocalStorage::get(AUTH_STORAGE_KEY).ok()
