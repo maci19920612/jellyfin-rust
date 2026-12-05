@@ -682,19 +682,32 @@ struct HomeProps {
     on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
 }
 
+fn scroll_row(node: &NodeRef, delta_x: f64) {
+    if let Some(el) = node.cast::<web_sys::Element>() {
+        el.scroll_by_with_x_and_y(delta_x, 0.0);
+    }
+}
+
 #[function_component(HomeView)]
 fn home_view(props: &HomeProps) -> Html {
     let views = use_state(Vec::<BaseItemDto>::new);
     let resume = use_state(Vec::<BaseItemDto>::new);
     let next_up = use_state(Vec::<BaseItemDto>::new);
-    let latest = use_state(Vec::<BaseItemDto>::new);
+    let latest_movies = use_state(Vec::<BaseItemDto>::new);
+    let latest_shows = use_state(Vec::<BaseItemDto>::new);
+
+    let resume_row_ref = use_node_ref();
+    let next_up_row_ref = use_node_ref();
+    let movies_row_ref = use_node_ref();
+    let shows_row_ref = use_node_ref();
 
     {
         let auth = props.auth.clone();
         let views = views.clone();
         let resume = resume.clone();
         let next_up = next_up.clone();
-        let latest = latest.clone();
+        let latest_movies = latest_movies.clone();
+        let latest_shows = latest_shows.clone();
         use_effect_with(auth.user.id.clone(), move |_| {
             spawn_local(async move {
                 if let Ok(v) = api::fetch_views(&auth).await {
@@ -706,13 +719,22 @@ fn home_view(props: &HomeProps) -> Html {
                 if let Ok(n) = api::fetch_next_up(&auth).await {
                     next_up.set(n);
                 }
-                if let Ok(l) = api::fetch_latest(&auth).await {
-                    latest.set(l);
+                if let Ok(m) = api::fetch_latest_movies(&auth).await {
+                    latest_movies.set(m);
+                }
+                if let Ok(s) = api::fetch_latest_shows(&auth).await {
+                    latest_shows.set(s);
                 }
             });
             || ()
         });
     }
+
+    let sample_movie_id = latest_movies.first().map(|i| i.id.clone());
+    let sample_show_id = latest_shows
+        .first()
+        .or_else(|| next_up.first())
+        .map(|i| i.id.clone());
 
     html! {
         <main class="jf-main">
@@ -727,6 +749,11 @@ fn home_view(props: &HomeProps) -> Html {
                             let parent_id = v.id.clone();
                             let on_navigate = props.on_navigate.clone();
                             let bg_cls = format!("jf-media-thumb jf-card-bg-{}", idx % 5);
+                            let cover_id = match v.collection_type.as_deref() {
+                                Some("movies") => sample_movie_id.clone(),
+                                Some("tvshows") => sample_show_id.clone(),
+                                _ => sample_show_id.clone().or_else(|| sample_movie_id.clone()),
+                            };
                             html! {
                                 <div
                                     class="jf-media-card"
@@ -736,6 +763,14 @@ fn home_view(props: &HomeProps) -> Html {
                                     }))}
                                 >
                                     <div class={bg_cls}>
+                                        {
+                                            if let Some(cid) = cover_id {
+                                                let img = api::image_url(&cid, "Primary", &props.auth.token);
+                                                html! { <img src={img} alt={v.name.clone()} loading="lazy" /> }
+                                            } else {
+                                                html! {}
+                                            }
+                                        }
                                         <span class="jf-media-overlay">{&v.name}</span>
                                     </div>
                                     <div class="jf-card-caption">{&v.name}</div>
@@ -748,12 +783,18 @@ fn home_view(props: &HomeProps) -> Html {
 
             {
                 if !resume.is_empty() {
+                    let left_ref = resume_row_ref.clone();
+                    let right_ref = resume_row_ref.clone();
                     html! {
                         <section class="jf-section">
                             <div class="jf-section-head">
                                 <h2 class="jf-section-title">{"Continue Watching"}</h2>
+                                <div class="jf-scroll-arrows">
+                                    <button class="jf-scroll-btn" title="Scroll Left" onclick={Callback::from(move |_| scroll_row(&left_ref, -600.0))}>{icons::chevron_left(20)}</button>
+                                    <button class="jf-scroll-btn" title="Scroll Right" onclick={Callback::from(move |_| scroll_row(&right_ref, 600.0))}>{icons::chevron_right(20)}</button>
+                                </div>
                             </div>
-                            <div class="jf-row">
+                            <div ref={resume_row_ref} class="jf-row">
                                 {
                                     for resume.iter().map(|item| render_landscape_card(
                                         item,
@@ -772,15 +813,25 @@ fn home_view(props: &HomeProps) -> Html {
 
             {
                 if !next_up.is_empty() {
+                    let left_ref = next_up_row_ref.clone();
+                    let right_ref = next_up_row_ref.clone();
+                    let on_nav = props.on_navigate.clone();
                     html! {
                         <section class="jf-section">
                             <div class="jf-section-head">
-                                <h2 class="jf-section-title">
+                                <button
+                                    class="jf-section-title-btn"
+                                    onclick={Callback::from(move |_| on_nav.emit(Route::Shows))}
+                                >
                                     <span>{"Next Up"}</span>
                                     {icons::chevron_right(20)}
-                                </h2>
+                                </button>
+                                <div class="jf-scroll-arrows">
+                                    <button class="jf-scroll-btn" title="Scroll Left" onclick={Callback::from(move |_| scroll_row(&left_ref, -600.0))}>{icons::chevron_left(20)}</button>
+                                    <button class="jf-scroll-btn" title="Scroll Right" onclick={Callback::from(move |_| scroll_row(&right_ref, 600.0))}>{icons::chevron_right(20)}</button>
+                                </div>
                             </div>
-                            <div class="jf-row">
+                            <div ref={next_up_row_ref} class="jf-row">
                                 {
                                     for next_up.iter().map(|item| render_landscape_card(
                                         item,
@@ -798,15 +849,65 @@ fn home_view(props: &HomeProps) -> Html {
             }
 
             {
-                if !latest.is_empty() {
+                if !latest_movies.is_empty() {
+                    let left_ref = movies_row_ref.clone();
+                    let right_ref = movies_row_ref.clone();
+                    let on_nav = props.on_navigate.clone();
                     html! {
                         <section class="jf-section">
                             <div class="jf-section-head">
-                                <h2 class="jf-section-title">{"Recently Added"}</h2>
+                                <button
+                                    class="jf-section-title-btn"
+                                    onclick={Callback::from(move |_| on_nav.emit(Route::Movies))}
+                                >
+                                    <span>{"Recently Added in Movies"}</span>
+                                    {icons::chevron_right(20)}
+                                </button>
+                                <div class="jf-scroll-arrows">
+                                    <button class="jf-scroll-btn" title="Scroll Left" onclick={Callback::from(move |_| scroll_row(&left_ref, -600.0))}>{icons::chevron_left(20)}</button>
+                                    <button class="jf-scroll-btn" title="Scroll Right" onclick={Callback::from(move |_| scroll_row(&right_ref, 600.0))}>{icons::chevron_right(20)}</button>
+                                </div>
                             </div>
-                            <div class="jf-row">
+                            <div ref={movies_row_ref} class="jf-row">
                                 {
-                                    for latest.iter().map(|item| render_landscape_card(
+                                    for latest_movies.iter().map(|item| render_shelf_poster_card(
+                                        item,
+                                        &props.auth.token,
+                                        props.on_navigate.clone(),
+                                        props.on_play.clone(),
+                                    ))
+                                }
+                            </div>
+                        </section>
+                    }
+                } else {
+                    html! {}
+                }
+            }
+
+            {
+                if !latest_shows.is_empty() {
+                    let left_ref = shows_row_ref.clone();
+                    let right_ref = shows_row_ref.clone();
+                    let on_nav = props.on_navigate.clone();
+                    html! {
+                        <section class="jf-section">
+                            <div class="jf-section-head">
+                                <button
+                                    class="jf-section-title-btn"
+                                    onclick={Callback::from(move |_| on_nav.emit(Route::Shows))}
+                                >
+                                    <span>{"Recently Added in Shows"}</span>
+                                    {icons::chevron_right(20)}
+                                </button>
+                                <div class="jf-scroll-arrows">
+                                    <button class="jf-scroll-btn" title="Scroll Left" onclick={Callback::from(move |_| scroll_row(&left_ref, -600.0))}>{icons::chevron_left(20)}</button>
+                                    <button class="jf-scroll-btn" title="Scroll Right" onclick={Callback::from(move |_| scroll_row(&right_ref, 600.0))}>{icons::chevron_right(20)}</button>
+                                </div>
+                            </div>
+                            <div ref={shows_row_ref} class="jf-row">
+                                {
+                                    for latest_shows.iter().map(|item| render_shelf_poster_card(
                                         item,
                                         &props.auth.token,
                                         props.on_navigate.clone(),
@@ -821,6 +922,85 @@ fn home_view(props: &HomeProps) -> Html {
                 }
             }
         </main>
+    }
+}
+
+fn render_shelf_poster_card(
+    item: &BaseItemDto,
+    token: &str,
+    on_navigate: Callback<Route>,
+    on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
+) -> Html {
+    let id = item.id.clone();
+    let play_id = item.id.clone();
+    let img = api::image_url(&item.id, "Primary", token);
+    let pct = item.progress_pct();
+    let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
+    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+    let sub_line = item
+        .production_year
+        .map(|y| {
+            if item.item_type == "Series" {
+                format!("{y} - Present")
+            } else {
+                y.to_string()
+            }
+        })
+        .unwrap_or_default();
+
+    html! {
+        <div
+            class="jf-shelf-poster-card"
+            onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
+        >
+            <div class="jf-poster-box">
+                <img src={img} alt={item.name.clone()} loading="lazy" />
+                {
+                    if playable {
+                        html! {
+                            <div class="jf-card-hover-overlay">
+                                <button
+                                    class="jf-overlay-play-btn"
+                                    title="Play"
+                                    onclick={Callback::from(move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        on_play.emit((play_id.clone(), None, None, false));
+                                    })}
+                                >{icons::play_arrow(26)}</button>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
+                {
+                    if played {
+                        html! { <span class="jf-badge">{icons::check(14)}</span> }
+                    } else if let Some(c) = item.child_count {
+                        if c > 0 {
+                            html! { <span class="jf-badge">{c}</span> }
+                        } else {
+                            html! {}
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
+                {
+                    if pct > 0.5 {
+                        html! {
+                            <div class="jf-progress-track">
+                                <div class="jf-progress-fill" style={format!("width:{pct:.1}%")} />
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
+            </div>
+            <div class="jf-card-caption">{&item.name}</div>
+            <div class="jf-card-sub">{sub_line}</div>
+        </div>
     }
 }
 

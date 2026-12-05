@@ -158,6 +158,10 @@ pub fn star(size: u32) -> Html {
     svg_icon("M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z", size)
 }
 
+pub fn chevron_left(size: u32) -> Html {
+    svg_icon("M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z", size)
+}
+
 pub fn chevron_right(size: u32) -> Html {
     svg_icon("M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z", size)
 }

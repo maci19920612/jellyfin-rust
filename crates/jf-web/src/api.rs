@@ -306,12 +306,22 @@ pub async fn fetch_next_up(auth: &SessionAuth) -> Result<Vec<BaseItemDto>, Strin
     Ok(q.items)
 }
 
-pub async fn fetch_latest(auth: &SessionAuth) -> Result<Vec<BaseItemDto>, String> {
-    get_json(
-        &format!("/Users/{}/Items/Latest?Limit=16", auth.user.id),
+pub async fn fetch_latest_movies(auth: &SessionAuth) -> Result<Vec<BaseItemDto>, String> {
+    let q: QueryResult<BaseItemDto> = get_json(
+        "/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=DateCreated&SortOrder=Descending&Limit=16",
         Some(&auth.token),
     )
-    .await
+    .await?;
+    Ok(q.items)
+}
+
+pub async fn fetch_latest_shows(auth: &SessionAuth) -> Result<Vec<BaseItemDto>, String> {
+    let q: QueryResult<BaseItemDto> = get_json(
+        "/Items?Recursive=true&IncludeItemTypes=Series&SortBy=DateCreated&SortOrder=Descending&Limit=16",
+        Some(&auth.token),
+    )
+    .await?;
+    Ok(q.items)
 }
 
 pub async fn fetch_items(auth: &SessionAuth, query: &str) -> Result<QueryResult<BaseItemDto>, String> {
