@@ -1,0 +1,287 @@
+#![allow(dead_code)]
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub struct PublicSystemInfo {
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub startup_wizard_completed: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserPolicy {
+    #[serde(default)]
+    pub is_administrator: bool,
+    #[serde(default)]
+    pub is_disabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub policy: UserPolicy,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AuthResult {
+    pub user: UserDto,
+    pub access_token: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct UserItemDataDto {
+    #[serde(default)]
+    pub playback_position_ticks: i64,
+    #[serde(default)]
+    pub play_count: i64,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub played: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct MediaStreamDto {
+    pub index: i32,
+    #[serde(rename = "Type")]
+    pub stream_type: String,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub display_title: Option<String>,
+    #[serde(default)]
+    pub width: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
+    #[serde(default)]
+    pub channels: Option<i32>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
+    #[serde(default)]
+    pub is_external: bool,
+    #[serde(default)]
+    pub delivery_url: Option<String>,
+}
+
+impl MediaStreamDto {
+    pub fn label(&self) -> String {
+        if let Some(d) = &self.display_title
+            && !d.trim().is_empty()
+        {
+            return d.clone();
+        }
+        let mut parts = Vec::new();
+        if self.is_forced {
+            parts.push("Forced".to_string());
+        }
+        if let Some(l) = &self.language
+            && !l.is_empty()
+        {
+            parts.push(l.to_uppercase());
+        }
+        if let Some(t) = &self.title
+            && !t.is_empty()
+        {
+            parts.push(t.clone());
+        }
+        if let Some(c) = &self.codec {
+            parts.push(c.to_uppercase());
+        }
+        if let Some(ch) = self.channels {
+            let ch_lbl = match ch {
+                6 => "5.1".to_string(),
+                8 => "7.1".to_string(),
+                2 => "Stereo".to_string(),
+                1 => "Mono".to_string(),
+                n => format!("{n}ch"),
+            };
+            parts.push(ch_lbl);
+        }
+        if parts.is_empty() {
+            format!("Track {}", self.index)
+        } else {
+            parts.join(" - ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct MediaSourceDto {
+    pub id: String,
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub run_time_ticks: Option<i64>,
+    #[serde(default)]
+    pub media_streams: Vec<MediaStreamDto>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub struct PlaybackInfoResponse {
+    #[serde(default)]
+    pub media_sources: Vec<MediaSourceDto>,
+    #[serde(default)]
+    pub play_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct BaseItemDto {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "Type", default)]
+    pub item_type: String,
+    #[serde(default)]
+    pub collection_type: Option<String>,
+    #[serde(default)]
+    pub overview: Option<String>,
+    #[serde(default)]
+    pub production_year: Option<i32>,
+    #[serde(default)]
+    pub community_rating: Option<f64>,
+    #[serde(default)]
+    pub official_rating: Option<String>,
+    #[serde(default)]
+    pub run_time_ticks: Option<i64>,
+    #[serde(default)]
+    pub index_number: Option<i32>,
+    #[serde(default)]
+    pub parent_index_number: Option<i32>,
+    #[serde(default)]
+    pub series_id: Option<String>,
+    #[serde(default)]
+    pub series_name: Option<String>,
+    #[serde(default)]
+    pub season_id: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub image_tags: HashMap<String, String>,
+    #[serde(default)]
+    pub media_streams: Vec<MediaStreamDto>,
+    #[serde(default)]
+    pub user_data: Option<UserItemDataDto>,
+    #[serde(default)]
+    pub child_count: Option<i64>,
+}
+
+impl BaseItemDto {
+    pub fn progress_pct(&self) -> f64 {
+        let Some(rt) = self.run_time_ticks else {
+            return 0.0;
+        };
+        if rt <= 0 {
+            return 0.0;
+        }
+        let pos = self
+            .user_data
+            .as_ref()
+            .map(|u| u.playback_position_ticks)
+            .unwrap_or(0);
+        ((pos as f64 / rt as f64) * 100.0).clamp(0.0, 100.0)
+    }
+
+    pub fn runtime_minutes_label(&self) -> Option<String> {
+        let rt = self.run_time_ticks?;
+        let mins = rt / 600_000_000;
+        if mins <= 0 {
+            return None;
+        }
+        if mins >= 60 {
+            Some(format!("{}h {}m", mins / 60, mins % 60))
+        } else {
+            Some(format!("{mins}m"))
+        }
+    }
+
+    pub fn episode_code(&self) -> Option<String> {
+        match (self.parent_index_number, self.index_number) {
+            (Some(s), Some(e)) => Some(format!("S{s}:E{e}")),
+            (None, Some(e)) => Some(format!("E{e}")),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub struct QueryResult<T> {
+    #[serde(default)]
+    pub items: Vec<T>,
+    #[serde(default)]
+    pub total_record_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct VirtualFolderDto {
+    pub name: String,
+    #[serde(default)]
+    pub collection_type: Option<String>,
+    #[serde(default)]
+    pub locations: Vec<String>,
+    #[serde(default)]
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ScheduledTaskDto {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct SyncPlayGroupDto {
+    pub group_id: String,
+    pub group_name: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct LiveTvChannelDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub number: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionAuth {
+    pub token: String,
+    pub user: UserDto,
+}
