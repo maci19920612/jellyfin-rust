@@ -633,6 +633,27 @@ impl Db {
             .await
     }
 
+    pub async fn delete_item_images(
+        &self,
+        item_id: &str,
+        image_type: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let norm = normalize_id(item_id);
+        if let Some(kind) = image_type {
+            sqlx::query("DELETE FROM item_images WHERE item_id = ? AND image_type = ? COLLATE NOCASE")
+                .bind(norm)
+                .bind(kind)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM item_images WHERE item_id = ?")
+                .bind(norm)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn get_images_for_items(
         &self,
         item_ids: &[String],

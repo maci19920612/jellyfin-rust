@@ -13,7 +13,10 @@ use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/Items/{item_id}/Images/{image_type}", get(get_image))
+        .route(
+            "/Items/{item_id}/Images/{image_type}",
+            get(get_image).delete(crate::routes::metadata::delete_item_image),
+        )
         .route(
             "/Items/{item_id}/Images/{image_type}/{image_index}",
             get(get_image_indexed),

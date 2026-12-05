@@ -161,3 +161,31 @@ pub fn star(size: u32) -> Html {
 pub fn chevron_right(size: u32) -> Html {
     svg_icon("M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z", size)
 }
+
+pub fn more_vert(size: u32) -> Html {
+    svg_icon("M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z", size)
+}
+
+pub fn edit(size: u32) -> Html {
+    svg_icon("M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a.9959.9959 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z", size)
+}
+
+pub fn image_icon(size: u32) -> Html {
+    svg_icon("M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z", size)
+}
+
+pub fn info_icon(size: u32) -> Html {
+    svg_icon("M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z", size)
+}
+
+pub fn download_icon(size: u32) -> Html {
+    svg_icon("M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z", size)
+}
+
+pub fn delete_icon(size: u32) -> Html {
+    svg_icon("M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z", size)
+}
+
+pub fn playlist_add(size: u32) -> Html {
+    svg_icon("M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z", size)
+}

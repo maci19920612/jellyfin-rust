@@ -1,8 +1,16 @@
-use axum::extract::{Path, State};
+use std::path::Path as FsPath;
+
+use axum::extract::{Path, Query, State};
 use axum::routing::post;
 use axum::{Json, Router};
+use chrono::Utc;
 use http::StatusCode;
-use jf_metadata::{MusicBrainzProvider, RemoteSearchResult, TmdbProvider};
+use jf_db::ItemQuery;
+use jf_metadata::{
+    discover_dir_images, discover_file_images, parse_nfo_file, MusicBrainzProvider,
+    RemoteSearchResult, TmdbProvider, TvMazeProvider,
+};
+use jf_model::make_sort_name;
 use serde::Deserialize;
 
 use crate::error::ApiError;
@@ -16,6 +24,10 @@ pub fn routes() -> Router<AppState> {
         .route("/Items/RemoteSearch/MusicArtist", post(search_artist))
         .route("/Items/RemoteSearch/MusicAlbum", post(search_album))
         .route("/Items/{item_id}/Refresh", post(refresh_item))
+        .route(
+            "/Items/{item_id}/Images/{image_type}/Url",
+            post(set_item_image_url),
+        )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -32,6 +44,41 @@ struct SearchInfoBody {
     name: String,
     #[serde(alias = "year")]
     year: Option<i32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshQuery {
+    #[serde(alias = "MetadataRefreshMode")]
+    metadata_refresh_mode: Option<String>,
+    #[serde(default, alias = "ReplaceAllMetadata")]
+    replace_all_metadata: bool,
+    #[serde(default, alias = "ReplaceAllImages")]
+    replace_all_images: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UpdateMetadataBody {
+    #[serde(alias = "name")]
+    name: Option<String>,
+    #[serde(alias = "overview")]
+    overview: Option<String>,
+    #[serde(alias = "productionYear")]
+    production_year: Option<i32>,
+    #[serde(alias = "communityRating")]
+    community_rating: Option<f64>,
+    #[serde(alias = "officialRating")]
+    official_rating: Option<String>,
+    #[serde(alias = "genres")]
+    genres: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SetImageUrlBody {
+    #[serde(alias = "url")]
+    url: String,
 }
 
 async fn search_movie(
@@ -90,14 +137,300 @@ async fn search_album(
     Ok(Json(results))
 }
 
-async fn refresh_item(
+pub async fn update_item_metadata(
     auth: AuthUser,
     State(state): State<AppState>,
-    Path(_item_id): Path<String>,
+    Path(item_id): Path<String>,
+    Json(body): Json<UpdateMetadataBody>,
 ) -> Result<StatusCode, ApiError> {
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    state.trigger_library_scan();
+    let mut item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+
+    if let Some(name) = body.name
+        && !name.trim().is_empty()
+    {
+        item.sort_name = make_sort_name(name.trim());
+        item.name = name.trim().to_string();
+    }
+    if let Some(ov) = body.overview {
+        item.overview = if ov.trim().is_empty() { None } else { Some(ov) };
+    }
+    if let Some(y) = body.production_year {
+        item.production_year = if y > 0 { Some(y) } else { None };
+    }
+    if let Some(r) = body.community_rating {
+        item.community_rating = if r > 0.0 { Some(r) } else { None };
+    }
+    if let Some(or) = body.official_rating {
+        item.official_rating = if or.trim().is_empty() { None } else { Some(or) };
+    }
+    if let Some(genres) = body.genres {
+        item.genres_json = serde_json::to_string(&genres).unwrap_or_else(|_| "[]".into());
+    }
+    item.date_modified = Utc::now().to_rfc3339();
+    state.db.upsert_item(&item).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_item_image(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path((item_id, image_type)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let norm = jf_db::normalize_id(&item_id);
+    clear_cached_visuals(&state, &norm, Some(&image_type)).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_item_image_url(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path((item_id, image_type)): Path<(String, String)>,
+    Json(body): Json<SetImageUrlBody>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let norm = jf_db::normalize_id(&item_id);
+    let provider = TvMazeProvider::new();
+    let bytes = provider
+        .download_image(body.url.trim())
+        .await
+        .ok_or_else(|| ApiError::BadRequest("Failed to download image from URL".to_string()))?;
+
+    let poster_dir = state.data_dir.join("posters");
+    let _ = tokio::fs::create_dir_all(&poster_dir).await;
+    let file_path = poster_dir.join(format!("{norm}_{}.jpg", image_type.to_ascii_lowercase()));
+    tokio::fs::write(&file_path, &bytes)
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
+    state
+        .db
+        .upsert_item_image(&norm, &image_type, &file_path.to_string_lossy())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn clear_cached_visuals(state: &AppState, norm_id: &str, image_type: Option<&str>) {
+    let _ = state.db.delete_item_images(norm_id, image_type).await;
+    let _ = tokio::fs::remove_file(state.data_dir.join("posters").join(format!("{norm_id}.jpg"))).await;
+    let _ = tokio::fs::remove_file(state.data_dir.join("thumbs").join(format!("{norm_id}.jpg"))).await;
+    if let Some(kind) = image_type {
+        let _ = tokio::fs::remove_file(
+            state
+                .data_dir
+                .join("posters")
+                .join(format!("{norm_id}_{}.jpg", kind.to_ascii_lowercase())),
+        )
+        .await;
+    }
+}
+
+async fn refresh_item(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(q): Query<RefreshQuery>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+
+    let mut item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+
+    let full_refresh = q.replace_all_metadata
+        || q.metadata_refresh_mode
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("FullRefresh"))
+            .unwrap_or(false);
+    let replace_images = q.replace_all_images || full_refresh;
+
+    if replace_images {
+        clear_cached_visuals(&state, &item.id, None).await;
+    }
+
+    // Re-read local NFO, local artwork, and native FFmpeg probe if item has a file path
+    if let Some(ref path_str) = item.path {
+        let path = FsPath::new(path_str);
+        if path.is_file() {
+            if let Some(nfo) = path
+                .with_extension("nfo")
+                .exists()
+                .then(|| parse_nfo_file(&path.with_extension("nfo")))
+                .flatten()
+            {
+                if full_refresh || item.overview.is_none() {
+                    item.overview = nfo.overview.or(item.overview);
+                }
+                if full_refresh || item.production_year.is_none() {
+                    item.production_year = nfo.year.or(item.production_year);
+                }
+                if full_refresh || item.community_rating.is_none() {
+                    item.community_rating = nfo.community_rating.or(item.community_rating);
+                }
+                if !nfo.genres.is_empty() && (full_refresh || item.genres_json == "[]") {
+                    item.genres_json =
+                        serde_json::to_string(&nfo.genres).unwrap_or_else(|_| "[]".into());
+                }
+            }
+            if let Some(probe) = jf_media::probe_file(path).await {
+                if probe.runtime_ticks.is_some() {
+                    item.runtime_ticks = probe.runtime_ticks;
+                }
+                if !probe.streams.is_empty() {
+                    item.media_streams_json =
+                        serde_json::to_string(&probe.streams).unwrap_or_else(|_| "[]".into());
+                }
+                if !probe.chapters.is_empty() {
+                    item.chapters_json =
+                        serde_json::to_string(&probe.chapters).unwrap_or_else(|_| "[]".into());
+                }
+            }
+            for img in discover_file_images(path) {
+                let _ = state
+                    .db
+                    .upsert_item_image(&item.id, &img.image_type, &img.path.to_string_lossy())
+                    .await;
+            }
+            if let Some(parent) = path.parent()
+                && item.item_type == "Movie"
+            {
+                for img in discover_dir_images(parent) {
+                    let _ = state
+                        .db
+                        .upsert_item_image(&item.id, &img.image_type, &img.path.to_string_lossy())
+                        .await;
+                }
+            }
+            if replace_images {
+                let thumb_path = state.data_dir.join("thumbs").join(format!("{}.jpg", item.id));
+                let _ = jf_media::extract_thumbnail_jpeg(path, &thumb_path).await;
+            }
+        }
+    }
+
+    // Online metadata + official cover refresh for Series & Season (via TVMaze)
+    if item.item_type == "Series" || item.item_type == "Season" {
+        let series_name = if item.item_type == "Series" {
+            item.name.clone()
+        } else {
+            item.series_name.clone().unwrap_or_else(|| item.name.clone())
+        };
+        let provider = TvMazeProvider::new();
+        if let Some(show) = provider.fetch_show(&series_name).await {
+            if item.item_type == "Series" {
+                if full_refresh || item.overview.is_none() {
+                    item.overview = show.overview.clone().or(item.overview);
+                }
+                if full_refresh || item.production_year.is_none() {
+                    item.production_year = show.premiered_year.or(item.production_year);
+                }
+                if full_refresh || item.community_rating.is_none() {
+                    item.community_rating = show.rating.or(item.community_rating);
+                }
+                if !show.genres.is_empty() && (full_refresh || item.genres_json == "[]") {
+                    item.genres_json =
+                        serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
+                }
+            }
+            let poster_url = if item.item_type == "Season" {
+                item.index_number
+                    .and_then(|n| show.season_posters.get(&n))
+                    .or(show.poster_url.as_ref())
+            } else {
+                show.poster_url.as_ref()
+            };
+            if let Some(url) = poster_url
+                && let Some(bytes) = provider.download_image(url).await
+            {
+                let poster_dir = state.data_dir.join("posters");
+                let _ = tokio::fs::create_dir_all(&poster_dir).await;
+                let poster_path = poster_dir.join(format!("{}.jpg", item.id));
+                if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
+                    let _ = state
+                        .db
+                        .upsert_item_image(&item.id, "Primary", &poster_path.to_string_lossy())
+                        .await;
+                }
+            }
+
+            // If refreshing a Series with replace_images, also refresh its child Seasons' posters
+            if item.item_type == "Series" && replace_images {
+                let (seasons, _) = state
+                    .db
+                    .query_items(&ItemQuery {
+                        series_id: Some(item.id.clone()),
+                        include_item_types: vec!["Season".to_string()],
+                        ..Default::default()
+                    })
+                    .await?;
+                for sea in seasons {
+                    clear_cached_visuals(&state, &sea.id, None).await;
+                    if let Some(url) = sea
+                        .index_number
+                        .and_then(|n| show.season_posters.get(&n))
+                        .or(show.poster_url.as_ref())
+                        && let Some(bytes) = provider.download_image(url).await
+                    {
+                        let poster_dir = state.data_dir.join("posters");
+                        let _ = tokio::fs::create_dir_all(&poster_dir).await;
+                        let poster_path = poster_dir.join(format!("{}.jpg", sea.id));
+                        if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
+                            let _ = state
+                                .db
+                                .upsert_item_image(&sea.id, "Primary", &poster_path.to_string_lossy())
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Online metadata + official cover refresh for Movies (via TMDB if configured)
+    if item.item_type == "Movie"
+        && let Some(ref api_key) = state.tmdb_api_key
+    {
+        let provider = TmdbProvider::new(api_key);
+        if let Ok(results) = provider.search_movie(&item.name, item.production_year).await
+            && let Some(first) = results.first()
+        {
+            if full_refresh || item.overview.is_none() {
+                item.overview = first.overview.clone().or(item.overview);
+            }
+            if full_refresh || item.production_year.is_none() {
+                item.production_year = first.production_year.or(item.production_year);
+            }
+            if let Some(ref url) = first.image_url
+                && let Some(bytes) = TvMazeProvider::new().download_image(url).await
+            {
+                let poster_dir = state.data_dir.join("posters");
+                let _ = tokio::fs::create_dir_all(&poster_dir).await;
+                let poster_path = poster_dir.join(format!("{}.jpg", item.id));
+                if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
+                    let _ = state
+                        .db
+                        .upsert_item_image(&item.id, "Primary", &poster_path.to_string_lossy())
+                        .await;
+                }
+            }
+        }
+    }
+
+    item.date_modified = Utc::now().to_rfc3339();
+    state.db.upsert_item(&item).await?;
     Ok(StatusCode::NO_CONTENT)
 }

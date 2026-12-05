@@ -1,7 +1,7 @@
 use gloo_events::EventListener;
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{HtmlInputElement, HtmlSelectElement};
+use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 use crate::api;
@@ -410,6 +410,7 @@ pub fn app() -> Html {
                                 item_id={id}
                                 on_navigate={on_navigate.clone()}
                                 on_play={on_play.clone()}
+                                on_toast={show_toast.clone()}
                             />
                         }
                     }
@@ -1212,12 +1213,22 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailModal {
+    None,
+    RefreshMetadata,
+    EditMetadata,
+    EditImages,
+    MediaInfo,
+}
+
 #[derive(Properties, PartialEq)]
 struct ItemDetailProps {
     auth: SessionAuth,
     item_id: String,
     on_navigate: Callback<Route>,
     on_play: Callback<(String, Option<i32>, Option<i32>)>,
+    on_toast: Callback<String>,
 }
 
 #[function_component(ItemDetailView)]
@@ -1228,6 +1239,25 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let selected_audio = use_state(|| Option::<i32>::None);
     let selected_sub = use_state(|| Option::<i32>::None);
     let reload_tick = use_state(|| 0u32);
+    let img_bust = use_state(|| 0u32);
+    let more_open = use_state(|| false);
+    let modal = use_state(|| DetailModal::None);
+
+    // Refresh metadata dialog state
+    let refresh_mode = use_state(|| "Default".to_string());
+    let replace_images = use_state(|| true);
+    let refreshing = use_state(|| false);
+
+    // Edit metadata form state
+    let edit_name = use_state(String::new);
+    let edit_overview = use_state(String::new);
+    let edit_year = use_state(String::new);
+    let edit_rating = use_state(String::new);
+    let edit_genres = use_state(String::new);
+
+    // Edit images form state
+    let img_url_input = use_state(String::new);
+    let img_type_select = use_state(|| "Primary".to_string());
 
     {
         let auth = props.auth.clone();
@@ -1290,8 +1320,16 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     } else {
         &cur.id
     };
-    let primary_img = api::image_url(poster_owner_id, "Primary", &props.auth.token);
-    let backdrop_img = api::image_url(&cur.id, "Backdrop", &props.auth.token);
+    let primary_img = format!(
+        "{}&v={}",
+        api::image_url(poster_owner_id, "Primary", &props.auth.token),
+        *img_bust
+    );
+    let backdrop_img = format!(
+        "{}&v={}",
+        api::image_url(&cur.id, "Backdrop", &props.auth.token),
+        *img_bust
+    );
     let is_fav = cur.user_data.as_ref().map(|u| u.is_favorite).unwrap_or(false);
     let is_played = cur.user_data.as_ref().map(|u| u.played).unwrap_or(false);
 
@@ -1459,8 +1497,433 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 title="Favorite"
                                 onclick={on_toggle_fav}
                             >{icons::favorite(20)}</button>
+                            <button
+                                class="jf-action-circle"
+                                title="More"
+                                aria-label="More"
+                                onclick={Callback::from({
+                                    let more_open = more_open.clone();
+                                    move |_| more_open.set(!*more_open)
+                                })}
+                            >{icons::more_vert(20)}</button>
+
+                            {
+                                if *more_open {
+                                    let is_playable_file = matches!(cur.item_type.as_str(), "Movie" | "Episode" | "Audio");
+                                    let dl_url = format!("/Videos/{}/stream?static=true&api_key={}", cur.id, props.auth.token);
+                                    let is_admin = props.auth.user.policy.is_administrator;
+                                    let cur_for_edit = cur.clone();
+                                    html! {
+                                        <div class="jf-more-menu">
+                                            {
+                                                if is_playable_file {
+                                                    html! {
+                                                        <a class="jf-menu-item" href={dl_url} download={cur.name.clone()}>
+                                                            {icons::download_icon(18)}<span>{"Download"}</span>
+                                                        </a>
+                                                    }
+                                                } else {
+                                                    html! {}
+                                                }
+                                            }
+                                            {
+                                                if is_admin {
+                                                    let auth = props.auth.clone();
+                                                    let id = cur.id.clone();
+                                                    let on_toast = props.on_toast.clone();
+                                                    let more_open_del = more_open.clone();
+                                                    let more_open_edit = more_open.clone();
+                                                    let modal_edit = modal.clone();
+                                                    let edit_name = edit_name.clone();
+                                                    let edit_overview = edit_overview.clone();
+                                                    let edit_year = edit_year.clone();
+                                                    let edit_rating = edit_rating.clone();
+                                                    let edit_genres = edit_genres.clone();
+                                                    let more_open_img = more_open.clone();
+                                                    let modal_img = modal.clone();
+                                                    let more_open_ref = more_open.clone();
+                                                    let modal_ref = modal.clone();
+                                                    html! {
+                                                        <>
+                                                            <button
+                                                                class="jf-menu-item"
+                                                                onclick={Callback::from(move |_| {
+                                                                    more_open_edit.set(false);
+                                                                    edit_name.set(cur_for_edit.name.clone());
+                                                                    edit_overview.set(cur_for_edit.overview.clone().unwrap_or_default());
+                                                                    edit_year.set(cur_for_edit.production_year.map(|y| y.to_string()).unwrap_or_default());
+                                                                    edit_rating.set(cur_for_edit.community_rating.map(|r| format!("{r:.1}")).unwrap_or_default());
+                                                                    edit_genres.set(cur_for_edit.genres.join(", "));
+                                                                    modal_edit.set(DetailModal::EditMetadata);
+                                                                })}
+                                                            >{icons::edit(18)}<span>{"Edit metadata"}</span></button>
+                                                            <button
+                                                                class="jf-menu-item"
+                                                                onclick={Callback::from(move |_| {
+                                                                    more_open_img.set(false);
+                                                                    modal_img.set(DetailModal::EditImages);
+                                                                })}
+                                                            >{icons::image_icon(18)}<span>{"Edit images"}</span></button>
+                                                            <button
+                                                                class="jf-menu-item"
+                                                                onclick={Callback::from(move |_| {
+                                                                    more_open_ref.set(false);
+                                                                    modal_ref.set(DetailModal::RefreshMetadata);
+                                                                })}
+                                                            >{icons::refresh(18)}<span>{"Refresh metadata"}</span></button>
+                                                            <button
+                                                                class="jf-menu-item"
+                                                                style="color:#f87171;"
+                                                                onclick={Callback::from(move |_| {
+                                                                    more_open_del.set(false);
+                                                                    let auth = auth.clone();
+                                                                    let id = id.clone();
+                                                                    let on_toast = on_toast.clone();
+                                                                    spawn_local(async move {
+                                                                        match api::delete_empty(&format!("/Items/{id}"), Some(&auth.token)).await {
+                                                                            Ok(_) => {
+                                                                                on_toast.emit("Item deleted".to_string());
+                                                                                router::navigate_back();
+                                                                            }
+                                                                            Err(e) => on_toast.emit(format!("Delete failed: {e}")),
+                                                                        }
+                                                                    });
+                                                                })}
+                                                            >{icons::delete_icon(18)}<span>{"Delete"}</span></button>
+                                                        </>
+                                                    }
+                                                } else {
+                                                    html! {}
+                                                }
+                                            }
+                                            <button
+                                                class="jf-menu-item"
+                                                onclick={Callback::from({
+                                                    let more_open = more_open.clone();
+                                                    let modal = modal.clone();
+                                                    move |_| {
+                                                        more_open.set(false);
+                                                        modal.set(DetailModal::MediaInfo);
+                                                    }
+                                                })}
+                                            >{icons::info_icon(18)}<span>{"Media Info"}</span></button>
+                                        </div>
+                                    }
+                                } else {
+                                    html! {}
+                                }
+                            }
                         </div>
                     </div>
+
+                    {
+                        match *modal {
+                            DetailModal::RefreshMetadata => {
+                                let auth = props.auth.clone();
+                                let id = cur.id.clone();
+                                let refresh_mode_cb = refresh_mode.clone();
+                                let replace_images_cb = replace_images.clone();
+                                let refreshing_cb = refreshing.clone();
+                                let reload_tick_cb = reload_tick.clone();
+                                let img_bust_cb = img_bust.clone();
+                                let modal_cb = modal.clone();
+                                let modal_close = modal.clone();
+                                let on_toast = props.on_toast.clone();
+                                let cur_mode = (*refresh_mode).clone();
+                                let cur_rep = *replace_images;
+                                let is_busy = *refreshing;
+                                html! {
+                                    <div class="jf-modal-backdrop">
+                                        <div class="jf-modal">
+                                            <div class="jf-modal-head">
+                                                <span>{"Refresh Metadata"}</span>
+                                                <button onclick={Callback::from(move |_| modal_close.set(DetailModal::None))}>{"✕"}</button>
+                                            </div>
+                                            <div class="jf-field">
+                                                <label>{"Refresh mode"}</label>
+                                                <select
+                                                    class="jf-select"
+                                                    onchange={Callback::from(move |e: Event| {
+                                                        let s: HtmlSelectElement = e.target_unchecked_into();
+                                                        refresh_mode_cb.set(s.value());
+                                                    })}
+                                                >
+                                                    <option value="ValidationOnly" selected={cur_mode == "ValidationOnly"}>{"Scan for new and updated files"}</option>
+                                                    <option value="Default" selected={cur_mode == "Default"}>{"Search for missing metadata"}</option>
+                                                    <option value="FullRefresh" selected={cur_mode == "FullRefresh"}>{"Replace all metadata"}</option>
+                                                </select>
+                                            </div>
+                                            <label class="jf-checkbox-row">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={cur_rep}
+                                                    onchange={Callback::from(move |e: Event| {
+                                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                                        replace_images_cb.set(i.checked());
+                                                    })}
+                                                />
+                                                <span>{"Replace existing images"}</span>
+                                            </label>
+                                            <div class="jf-modal-actions">
+                                                <button
+                                                    class="jf-btn-secondary"
+                                                    onclick={Callback::from({
+                                                        let modal = modal.clone();
+                                                        move |_| modal.set(DetailModal::None)
+                                                    })}
+                                                >{"Cancel"}</button>
+                                                <button
+                                                    class="jf-btn-primary"
+                                                    disabled={is_busy}
+                                                    onclick={Callback::from(move |_| {
+                                                        refreshing_cb.set(true);
+                                                        let auth = auth.clone();
+                                                        let id = id.clone();
+                                                        let mode = cur_mode.clone();
+                                                        let rep_meta = mode == "FullRefresh";
+                                                        let rep_img = cur_rep;
+                                                        let refreshing_cb = refreshing_cb.clone();
+                                                        let reload_tick_cb = reload_tick_cb.clone();
+                                                        let img_bust_cb = img_bust_cb.clone();
+                                                        let modal_cb = modal_cb.clone();
+                                                        let on_toast = on_toast.clone();
+                                                        spawn_local(async move {
+                                                            let url = format!(
+                                                                "/Items/{id}/Refresh?MetadataRefreshMode={mode}&ReplaceAllMetadata={rep_meta}&ReplaceAllImages={rep_img}"
+                                                            );
+                                                            match api::post_empty(&url, Some(&auth.token), None).await {
+                                                                Ok(_) => {
+                                                                    img_bust_cb.set(*img_bust_cb + 1);
+                                                                    reload_tick_cb.set(*reload_tick_cb + 1);
+                                                                    modal_cb.set(DetailModal::None);
+                                                                    on_toast.emit("Metadata and visuals refreshed".to_string());
+                                                                }
+                                                                Err(e) => on_toast.emit(format!("Refresh failed: {e}")),
+                                                            }
+                                                            refreshing_cb.set(false);
+                                                        });
+                                                    })}
+                                                >{if is_busy { "Refreshing..." } else { "Refresh" }}</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                            DetailModal::EditMetadata => {
+                                let auth = props.auth.clone();
+                                let id = cur.id.clone();
+                                let modal_close = modal.clone();
+                                let modal_save = modal.clone();
+                                let reload_tick_cb = reload_tick.clone();
+                                let on_toast = props.on_toast.clone();
+                                let edit_name_v = (*edit_name).clone();
+                                let edit_overview_v = (*edit_overview).clone();
+                                let edit_year_v = (*edit_year).clone();
+                                let edit_rating_v = (*edit_rating).clone();
+                                let edit_genres_v = (*edit_genres).clone();
+                                let edit_name_cb = edit_name.clone();
+                                let edit_overview_cb = edit_overview.clone();
+                                let edit_year_cb = edit_year.clone();
+                                let edit_rating_cb = edit_rating.clone();
+                                let edit_genres_cb = edit_genres.clone();
+                                html! {
+                                    <div class="jf-modal-backdrop">
+                                        <div class="jf-modal">
+                                            <div class="jf-modal-head">
+                                                <span>{"Edit Metadata"}</span>
+                                                <button onclick={Callback::from(move |_| modal_close.set(DetailModal::None))}>{"✕"}</button>
+                                            </div>
+                                            <div class="jf-field">
+                                                <label>{"Title"}</label>
+                                                <input class="jf-input" value={edit_name_v.clone()} oninput={Callback::from(move |e: InputEvent| {
+                                                    let i: HtmlInputElement = e.target_unchecked_into();
+                                                    edit_name_cb.set(i.value());
+                                                })} />
+                                            </div>
+                                            <div class="jf-field">
+                                                <label>{"Overview"}</label>
+                                                <textarea class="jf-textarea" value={edit_overview_v.clone()} oninput={Callback::from(move |e: InputEvent| {
+                                                    let i: HtmlTextAreaElement = e.target_unchecked_into();
+                                                    edit_overview_cb.set(i.value());
+                                                })} />
+                                            </div>
+                                            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                                                <div class="jf-field">
+                                                    <label>{"Year"}</label>
+                                                    <input class="jf-input" value={edit_year_v.clone()} oninput={Callback::from(move |e: InputEvent| {
+                                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                                        edit_year_cb.set(i.value());
+                                                    })} />
+                                                </div>
+                                                <div class="jf-field">
+                                                    <label>{"Community Rating"}</label>
+                                                    <input class="jf-input" value={edit_rating_v.clone()} oninput={Callback::from(move |e: InputEvent| {
+                                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                                        edit_rating_cb.set(i.value());
+                                                    })} />
+                                                </div>
+                                            </div>
+                                            <div class="jf-field">
+                                                <label>{"Genres (comma-separated)"}</label>
+                                                <input class="jf-input" value={edit_genres_v.clone()} oninput={Callback::from(move |e: InputEvent| {
+                                                    let i: HtmlInputElement = e.target_unchecked_into();
+                                                    edit_genres_cb.set(i.value());
+                                                })} />
+                                            </div>
+                                            <div class="jf-modal-actions">
+                                                <button class="jf-btn-secondary" onclick={Callback::from({
+                                                    let modal = modal.clone();
+                                                    move |_| modal.set(DetailModal::None)
+                                                })}>{"Cancel"}</button>
+                                                <button class="jf-btn-primary" onclick={Callback::from(move |_| {
+                                                    let auth = auth.clone();
+                                                    let id = id.clone();
+                                                    let genres: Vec<String> = edit_genres_v
+                                                        .split(',')
+                                                        .map(|g| g.trim().to_string())
+                                                        .filter(|g| !g.is_empty())
+                                                        .collect();
+                                                    let body = json!({
+                                                        "Name": edit_name_v,
+                                                        "Overview": edit_overview_v,
+                                                        "ProductionYear": edit_year_v.parse::<i32>().ok(),
+                                                        "CommunityRating": edit_rating_v.parse::<f64>().ok(),
+                                                        "Genres": genres
+                                                    });
+                                                    let modal_save = modal_save.clone();
+                                                    let reload_tick_cb = reload_tick_cb.clone();
+                                                    let on_toast = on_toast.clone();
+                                                    spawn_local(async move {
+                                                        match api::post_empty(&format!("/Items/{id}"), Some(&auth.token), Some(&body)).await {
+                                                            Ok(_) => {
+                                                                reload_tick_cb.set(*reload_tick_cb + 1);
+                                                                modal_save.set(DetailModal::None);
+                                                                on_toast.emit("Metadata saved".to_string());
+                                                            }
+                                                            Err(e) => on_toast.emit(format!("Save failed: {e}")),
+                                                        }
+                                                    });
+                                                })}>{"Save"}</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                            DetailModal::EditImages => {
+                                let auth = props.auth.clone();
+                                let auth_del = props.auth.clone();
+                                let id = cur.id.clone();
+                                let id_del = cur.id.clone();
+                                let modal_close = modal.clone();
+                                let img_url_v = (*img_url_input).clone();
+                                let img_type_v = (*img_type_select).clone();
+                                let img_type_del = (*img_type_select).clone();
+                                let img_url_cb = img_url_input.clone();
+                                let img_type_cb = img_type_select.clone();
+                                let img_bust_save = img_bust.clone();
+                                let img_bust_del = img_bust.clone();
+                                let on_toast_save = props.on_toast.clone();
+                                let on_toast_del = props.on_toast.clone();
+                                html! {
+                                    <div class="jf-modal-backdrop">
+                                        <div class="jf-modal">
+                                            <div class="jf-modal-head">
+                                                <span>{"Edit Images"}</span>
+                                                <button onclick={Callback::from(move |_| modal_close.set(DetailModal::None))}>{"✕"}</button>
+                                            </div>
+                                            <div class="jf-field">
+                                                <label>{"Image Type"}</label>
+                                                <select class="jf-select" onchange={Callback::from(move |e: Event| {
+                                                    let s: HtmlSelectElement = e.target_unchecked_into();
+                                                    img_type_cb.set(s.value());
+                                                })}>
+                                                    <option value="Primary" selected={img_type_v == "Primary"}>{"Primary"}</option>
+                                                    <option value="Backdrop" selected={img_type_v == "Backdrop"}>{"Backdrop"}</option>
+                                                </select>
+                                            </div>
+                                            <div class="jf-field">
+                                                <label>{"Set Image from URL"}</label>
+                                                <input
+                                                    class="jf-input"
+                                                    placeholder="https://example.com/poster.jpg"
+                                                    value={img_url_v.clone()}
+                                                    oninput={Callback::from(move |e: InputEvent| {
+                                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                                        img_url_cb.set(i.value());
+                                                    })}
+                                                />
+                                            </div>
+                                            <div class="jf-modal-actions">
+                                                <button class="jf-btn-secondary" onclick={Callback::from(move |_| {
+                                                    let auth = auth_del.clone();
+                                                    let id = id_del.clone();
+                                                    let kind = img_type_del.clone();
+                                                    let img_bust_del = img_bust_del.clone();
+                                                    let on_toast = on_toast_del.clone();
+                                                    spawn_local(async move {
+                                                        match api::delete_empty(&format!("/Items/{id}/Images/{kind}"), Some(&auth.token)).await {
+                                                            Ok(_) => {
+                                                                img_bust_del.set(*img_bust_del + 1);
+                                                                on_toast.emit(format!("Reset {kind} image"));
+                                                            }
+                                                            Err(e) => on_toast.emit(format!("Reset failed: {e}")),
+                                                        }
+                                                    });
+                                                })}>{"Reset / Regenerate"}</button>
+                                                <button class="jf-btn-primary" onclick={Callback::from(move |_| {
+                                                    let auth = auth.clone();
+                                                    let id = id.clone();
+                                                    let kind = img_type_v.clone();
+                                                    let url_val = img_url_v.clone();
+                                                    let img_bust_save = img_bust_save.clone();
+                                                    let on_toast = on_toast_save.clone();
+                                                    spawn_local(async move {
+                                                        match api::post_empty(
+                                                            &format!("/Items/{id}/Images/{kind}/Url"),
+                                                            Some(&auth.token),
+                                                            Some(&json!({ "Url": url_val })),
+                                                        ).await {
+                                                            Ok(_) => {
+                                                                img_bust_save.set(*img_bust_save + 1);
+                                                                on_toast.emit(format!("Updated {kind} image"));
+                                                            }
+                                                            Err(e) => on_toast.emit(format!("Image update failed: {e}")),
+                                                        }
+                                                    });
+                                                })}>{"Apply Image"}</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                            DetailModal::MediaInfo => {
+                                let modal_close = modal.clone();
+                                html! {
+                                    <div class="jf-modal-backdrop">
+                                        <div class="jf-modal">
+                                            <div class="jf-modal-head">
+                                                <span>{"Media Info"}</span>
+                                                <button onclick={Callback::from(move |_| modal_close.set(DetailModal::None))}>{"✕"}</button>
+                                            </div>
+                                            <div style="font-size:13px;display:flex;flex-direction:column;gap:8px;">
+                                                <div><strong>{"Container: "}</strong>{cur.container.clone().unwrap_or_else(|| "N/A".into())}</div>
+                                                <div><strong>{"Type: "}</strong>{&cur.item_type}</div>
+                                                <div><strong>{"Streams: "}</strong>{cur.media_streams.len()}</div>
+                                                {
+                                                    for cur.media_streams.iter().take(12).map(|s| html! {
+                                                        <div style="color:#c8c8c8;padding-left:8px;">
+                                                            {format!("#{} [{}] {}", s.index, s.stream_type, s.label())}
+                                                        </div>
+                                                    })
+                                                }
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                            DetailModal::None => html! {},
+                        }
+                    }
 
                     {
                         if video_stream.is_some() || !audio_streams.is_empty() || !sub_streams.is_empty() {

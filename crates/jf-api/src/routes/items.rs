@@ -39,7 +39,12 @@ pub fn routes() -> Router<AppState> {
         .route("/Playlists/{playlist_id}/Items", get(get_playlist_items).post(add_playlist_items))
         .route("/Collections", post(create_collection))
         .route("/Collections/{collection_id}/Items", post(add_collection_items))
-        .route("/Items/{item_id}", get(get_item).delete(delete_item))
+        .route(
+            "/Items/{item_id}",
+            get(get_item)
+                .post(crate::routes::metadata::update_item_metadata)
+                .delete(delete_item),
+        )
         .route("/Users/{user_id}/Items/{item_id}", get(get_item_for_user))
 }
 
