@@ -1,10 +1,11 @@
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{HtmlInputElement, HtmlVideoElement};
+use web_sys::{HtmlInputElement, HtmlVideoElement, KeyboardEvent};
 use yew::prelude::*;
 
 use crate::api;
+use crate::icons;
 use crate::models::{BaseItemDto, MediaStreamDto, SessionAuth};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,11 +20,19 @@ impl PlayMode {
     fn label(self) -> &'static str {
         match self {
             PlayMode::AutoRemux => "Auto (Remux / AAC)",
-            PlayMode::Transcode720p => "Transcode 720p",
-            PlayMode::Transcode480p => "Transcode 480p",
+            PlayMode::Transcode720p => "720p - 4 Mbps",
+            PlayMode::Transcode480p => "480p - 1.8 Mbps",
             PlayMode::DirectPlay => "Direct Play",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMenu {
+    None,
+    Subtitles,
+    Audio,
+    Settings,
 }
 
 #[derive(Properties, PartialEq)]
@@ -45,6 +54,23 @@ fn format_hms(secs: f64) -> String {
     } else {
         format!("{m}:{s:02}")
     }
+}
+
+fn format_ends_at(remaining_secs: f64) -> Option<String> {
+    if !remaining_secs.is_finite() || remaining_secs <= 0.0 {
+        return None;
+    }
+    let now_ms = js_sys::Date::now();
+    let end_ms = now_ms + remaining_secs * 1000.0;
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(end_ms));
+    let h24 = d.get_hours();
+    let m = d.get_minutes();
+    let suffix = if h24 >= 12 { "PM" } else { "AM" };
+    let h12 = match h24 % 12 {
+        0 => 12,
+        n => n,
+    };
+    Some(format!("Ends at {h12}:{m:02} {suffix}"))
 }
 
 fn needs_remux(item: &BaseItemDto, streams: &[MediaStreamDto]) -> bool {
@@ -138,11 +164,40 @@ pub fn video_player(props: &PlayerProps) -> Html {
             .map(|u| u.is_favorite)
             .unwrap_or(false)
     });
-    let show_cc_menu = use_state(|| false);
-    let show_gear_menu = use_state(|| false);
+    let open_menu = use_state(|| OpenMenu::None);
     let osd_visible = use_state(|| true);
+    let activity_tick = use_state(|| 0u32);
 
-    // Fetch full PlaybackInfo on mount to get complete stream list
+    // Focus root on mount for keyboard shortcuts
+    {
+        let root_ref = root_ref.clone();
+        use_effect_with((), move |_| {
+            if let Some(el) = root_ref.cast::<web_sys::HtmlElement>() {
+                let _ = el.focus();
+            }
+            || ()
+        });
+    }
+
+    // Auto-hide OSD after 3.5s of inactivity while playing & no menu open
+    {
+        let osd_visible = osd_visible.clone();
+        let paused = *is_paused;
+        let menu = *open_menu;
+        use_effect_with((*activity_tick, paused, menu), move |_| {
+            let timer = if !paused && menu == OpenMenu::None {
+                Some(Timeout::new(3_500, move || {
+                    osd_visible.set(false);
+                }))
+            } else {
+                osd_visible.set(true);
+                None
+            };
+            move || drop(timer)
+        });
+    }
+
+    // Fetch PlaybackInfo + report playback start
     {
         let auth = props.auth.clone();
         let item_id = props.item.id.clone();
@@ -384,21 +439,74 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    let on_keydown = {
+        let toggle_play = toggle_play.clone();
+        let on_skip_back = on_skip_back.clone();
+        let on_skip_fwd = on_skip_fwd.clone();
+        let on_toggle_mute = on_toggle_mute.clone();
+        let on_fullscreen = on_fullscreen.clone();
+        let on_back = on_back.clone();
+        let open_menu = open_menu.clone();
+        let osd_visible = osd_visible.clone();
+        let activity_tick = activity_tick.clone();
+        Callback::from(move |e: KeyboardEvent| {
+            osd_visible.set(true);
+            activity_tick.set(*activity_tick + 1);
+            match e.key().as_str() {
+                " " | "k" | "K" => {
+                    e.prevent_default();
+                    toggle_play.emit(());
+                }
+                "ArrowLeft" | "j" | "J" => {
+                    e.prevent_default();
+                    on_skip_back.emit(());
+                }
+                "ArrowRight" | "l" | "L" => {
+                    e.prevent_default();
+                    on_skip_fwd.emit(());
+                }
+                "m" | "M" => {
+                    e.prevent_default();
+                    on_toggle_mute.emit(());
+                }
+                "f" | "F" => {
+                    e.prevent_default();
+                    on_fullscreen.emit(());
+                }
+                "Escape" => {
+                    if *open_menu != OpenMenu::None {
+                        open_menu.set(OpenMenu::None);
+                    } else {
+                        on_back.emit(());
+                    }
+                }
+                _ => {}
+            }
+        })
+    };
+
     let header_title = match (&props.item.series_name, props.item.episode_code()) {
         (Some(series), Some(code)) => format!("{series} - {code} - {}", props.item.name),
         _ => props.item.name.clone(),
     };
 
     let remaining = (*duration_secs - *current_time).max(0.0);
+    let ends_at = format_ends_at(remaining);
     let osd_cls = if *osd_visible { "" } else { "jf-osd-hidden" };
 
     html! {
         <div
             ref={root_ref}
             class="jf-player-root"
+            tabindex="0"
+            onkeydown={on_keydown}
             onmousemove={Callback::from({
                 let osd_visible = osd_visible.clone();
-                move |_| osd_visible.set(true)
+                let activity_tick = activity_tick.clone();
+                move |_| {
+                    osd_visible.set(true);
+                    activity_tick.set(*activity_tick + 1);
+                }
             })}
         >
             <video
@@ -417,7 +525,17 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let is_paused = is_paused.clone();
                     move |_| is_paused.set(true)
                 })}
-                onclick={toggle_play.clone()}
+                onclick={Callback::from({
+                    let toggle_play = toggle_play.clone();
+                    let open_menu = open_menu.clone();
+                    move |_| {
+                        if *open_menu != OpenMenu::None {
+                            open_menu.set(OpenMenu::None);
+                        } else {
+                            toggle_play.emit(());
+                        }
+                    }
+                })}
             >
                 {
                     if let Some(sub) = &active_subtitle {
@@ -442,157 +560,149 @@ pub fn video_player(props: &PlayerProps) -> Html {
             </video>
 
             <div class={classes!("jf-osd-top", osd_cls)}>
-                <button class="jf-osd-title-btn" onclick={on_back}>
-                    <span>{"←"}</span>
+                <button class="jf-osd-title-btn" onclick={Callback::from({
+                    let on_back = on_back.clone();
+                    move |_| on_back.emit(())
+                })}>
+                    {icons::arrow_back(22)}
                     <span>{header_title}</span>
                 </button>
-                <div style="font-size:12px;color:#b8b8b8;">{mode.label()}</div>
+                <div style="font-size:12px;color:rgba(255,255,255,0.72);">{mode.label()}</div>
             </div>
 
             {
-                if *show_cc_menu {
-                    html! {
+                match *open_menu {
+                    OpenMenu::Subtitles => html! {
                         <div class="jf-popover">
                             <div class="jf-popover-title">{"Subtitles"}</div>
                             <button
                                 class={classes!("jf-popover-item", subtitle_idx.is_none().then_some("selected"))}
                                 onclick={Callback::from({
                                     let subtitle_idx = subtitle_idx.clone();
-                                    let show_cc_menu = show_cc_menu.clone();
+                                    let open_menu = open_menu.clone();
                                     move |_| {
                                         subtitle_idx.set(None);
-                                        show_cc_menu.set(false);
+                                        open_menu.set(OpenMenu::None);
                                     }
                                 })}
                             >
                                 <span>{"Off"}</span>
-                                { if subtitle_idx.is_none() { html! { <span>{"✓"}</span> } } else { html! {} } }
+                                { if subtitle_idx.is_none() { icons::check(16) } else { html! {} } }
                             </button>
                             {
                                 for subtitle_streams.iter().map(|s| {
                                     let idx = s.index;
                                     let selected = *subtitle_idx == Some(idx);
                                     let subtitle_idx = subtitle_idx.clone();
-                                    let show_cc_menu = show_cc_menu.clone();
+                                    let open_menu = open_menu.clone();
                                     html! {
                                         <button
                                             class={classes!("jf-popover-item", selected.then_some("selected"))}
                                             onclick={Callback::from(move |_| {
                                                 subtitle_idx.set(Some(idx));
-                                                show_cc_menu.set(false);
+                                                open_menu.set(OpenMenu::None);
                                             })}
                                         >
                                             <span>{s.label()}</span>
-                                            { if selected { html! { <span>{"✓"}</span> } } else { html! {} } }
+                                            { if selected { icons::check(16) } else { html! {} } }
                                         </button>
                                     }
                                 })
                             }
                         </div>
-                    }
-                } else {
-                    html! {}
-                }
-            }
-
-            {
-                if *show_gear_menu {
-                    let modes = [
-                        PlayMode::AutoRemux,
-                        PlayMode::Transcode720p,
-                        PlayMode::Transcode480p,
-                        PlayMode::DirectPlay,
-                    ];
-                    let speeds = [0.75_f64, 1.0, 1.25, 1.5, 2.0];
-                    html! {
+                    },
+                    OpenMenu::Audio => html! {
                         <div class="jf-popover">
-                            <div class="jf-popover-title">{"Quality / Playback Mode"}</div>
+                            <div class="jf-popover-title">{"Audio"}</div>
                             {
-                                for modes.iter().map(|&m| {
-                                    let selected = *mode == m;
-                                    let mode_st = mode.clone();
+                                for audio_streams.iter().map(|a| {
+                                    let idx = a.index;
+                                    let selected = *audio_idx == Some(idx)
+                                        || (audio_idx.is_none() && audio_streams.first().map(|f| f.index) == Some(idx));
+                                    let audio_idx = audio_idx.clone();
                                     let base_offset = base_offset.clone();
                                     let cur = *current_time;
-                                    let show_gear_menu = show_gear_menu.clone();
+                                    let open_menu = open_menu.clone();
                                     html! {
                                         <button
                                             class={classes!("jf-popover-item", selected.then_some("selected"))}
                                             onclick={Callback::from(move |_| {
-                                                mode_st.set(m);
-                                                if m != PlayMode::DirectPlay {
-                                                    base_offset.set(cur);
-                                                }
-                                                show_gear_menu.set(false);
+                                                audio_idx.set(Some(idx));
+                                                base_offset.set(cur);
+                                                open_menu.set(OpenMenu::None);
                                             })}
                                         >
-                                            <span>{m.label()}</span>
-                                            { if selected { html! { <span>{"✓"}</span> } } else { html! {} } }
-                                        </button>
-                                    }
-                                })
-                            }
-                            {
-                                if !audio_streams.is_empty() {
-                                    html! {
-                                        <>
-                                            <div class="jf-popover-title" style="margin-top:6px;">{"Audio Track"}</div>
-                                            {
-                                                for audio_streams.iter().map(|a| {
-                                                    let idx = a.index;
-                                                    let selected = *audio_idx == Some(idx);
-                                                    let audio_idx = audio_idx.clone();
-                                                    let base_offset = base_offset.clone();
-                                                    let cur = *current_time;
-                                                    let show_gear_menu = show_gear_menu.clone();
-                                                    html! {
-                                                        <button
-                                                            class={classes!("jf-popover-item", selected.then_some("selected"))}
-                                                            onclick={Callback::from(move |_| {
-                                                                audio_idx.set(Some(idx));
-                                                                base_offset.set(cur);
-                                                                show_gear_menu.set(false);
-                                                            })}
-                                                        >
-                                                            <span>{a.label()}</span>
-                                                            { if selected { html! { <span>{"✓"}</span> } } else { html! {} } }
-                                                        </button>
-                                                    }
-                                                })
-                                            }
-                                        </>
-                                    }
-                                } else {
-                                    html! {}
-                                }
-                            }
-                            <div class="jf-popover-title" style="margin-top:6px;">{"Playback Speed"}</div>
-                            {
-                                for speeds.iter().map(|&sp| {
-                                    let selected = (*playback_rate - sp).abs() < 0.01;
-                                    let playback_rate = playback_rate.clone();
-                                    let video_ref = video_ref.clone();
-                                    let show_gear_menu = show_gear_menu.clone();
-                                    html! {
-                                        <button
-                                            class={classes!("jf-popover-item", selected.then_some("selected"))}
-                                            onclick={Callback::from(move |_| {
-                                                playback_rate.set(sp);
-                                                if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
-                                                    v.set_playback_rate(sp);
-                                                }
-                                                show_gear_menu.set(false);
-                                            })}
-                                        >
-                                            <span>{format!("{sp}x")}</span>
-                                            { if selected { html! { <span>{"✓"}</span> } } else { html! {} } }
+                                            <span>{a.label()}</span>
+                                            { if selected { icons::check(16) } else { html! {} } }
                                         </button>
                                     }
                                 })
                             }
                         </div>
+                    },
+                    OpenMenu::Settings => {
+                        let modes = [
+                            PlayMode::AutoRemux,
+                            PlayMode::Transcode720p,
+                            PlayMode::Transcode480p,
+                            PlayMode::DirectPlay,
+                        ];
+                        let speeds = [0.75_f64, 1.0, 1.25, 1.5, 2.0];
+                        html! {
+                            <div class="jf-popover">
+                                <div class="jf-popover-title">{"Quality"}</div>
+                                {
+                                    for modes.iter().map(|&m| {
+                                        let selected = *mode == m;
+                                        let mode_st = mode.clone();
+                                        let base_offset = base_offset.clone();
+                                        let cur = *current_time;
+                                        let open_menu = open_menu.clone();
+                                        html! {
+                                            <button
+                                                class={classes!("jf-popover-item", selected.then_some("selected"))}
+                                                onclick={Callback::from(move |_| {
+                                                    mode_st.set(m);
+                                                    if m != PlayMode::DirectPlay {
+                                                        base_offset.set(cur);
+                                                    }
+                                                    open_menu.set(OpenMenu::None);
+                                                })}
+                                            >
+                                                <span>{m.label()}</span>
+                                                { if selected { icons::check(16) } else { html! {} } }
+                                            </button>
+                                        }
+                                    })
+                                }
+                                <div class="jf-popover-title" style="margin-top:6px;">{"Playback Speed"}</div>
+                                {
+                                    for speeds.iter().map(|&sp| {
+                                        let selected = (*playback_rate - sp).abs() < 0.01;
+                                        let playback_rate = playback_rate.clone();
+                                        let video_ref = video_ref.clone();
+                                        let open_menu = open_menu.clone();
+                                        html! {
+                                            <button
+                                                class={classes!("jf-popover-item", selected.then_some("selected"))}
+                                                onclick={Callback::from(move |_| {
+                                                    playback_rate.set(sp);
+                                                    if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                                                        v.set_playback_rate(sp);
+                                                    }
+                                                    open_menu.set(OpenMenu::None);
+                                                })}
+                                            >
+                                                <span>{format!("{sp}x")}</span>
+                                                { if selected { icons::check(16) } else { html! {} } }
+                                            </button>
+                                        }
+                                    })
+                                }
+                            </div>
+                        }
                     }
-                } else {
-                    html! {}
+                    OpenMenu::None => html! {},
                 }
             }
 
@@ -612,32 +722,75 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 </div>
                 <div class="jf-controls-row">
                     <div class="jf-controls-group">
-                        <button class="jf-osd-btn" title="Rewind 10s" onclick={on_skip_back}>{"↺"}</button>
-                        <button class="jf-osd-btn" title="Play / Pause" onclick={toggle_play}>
-                            { if *is_paused { "▶" } else { "⏸" } }
+                        <button class="jf-osd-btn" title="Restart" onclick={Callback::from({
+                            let seek_to = seek_to.clone();
+                            move |_| seek_to.emit(0.0)
+                        })}>{icons::skip_previous(22)}</button>
+                        <button class="jf-osd-btn" title="Rewind 10s (J)" onclick={Callback::from({
+                            let on_skip_back = on_skip_back.clone();
+                            move |_| on_skip_back.emit(())
+                        })}>{icons::fast_rewind(22)}</button>
+                        <button class="jf-osd-btn" title="Play / Pause (Space)" onclick={Callback::from({
+                            let toggle_play = toggle_play.clone();
+                            move |_| toggle_play.emit(())
+                        })}>
+                            { if *is_paused { icons::play_arrow(26) } else { icons::pause(26) } }
                         </button>
-                        <button class="jf-osd-btn" title="Forward 30s" onclick={on_skip_fwd}>{"↻"}</button>
+                        <button class="jf-osd-btn" title="Fast Forward 30s (L)" onclick={Callback::from({
+                            let on_skip_fwd = on_skip_fwd.clone();
+                            move |_| on_skip_fwd.emit(())
+                        })}>{icons::fast_forward(22)}</button>
+                        {
+                            if let Some(txt) = ends_at {
+                                html! { <span class="jf-ends-at">{txt}</span> }
+                            } else {
+                                html! {}
+                            }
+                        }
                     </div>
                     <div class="jf-controls-group">
                         <button
-                            class={classes!("jf-osd-btn", (*is_fav).then_some("active"))}
+                            class={classes!("jf-osd-btn", (*is_fav).then_some("fav"))}
                             title="Favorite"
                             onclick={on_toggle_fav}
-                        >{"♥"}</button>
-                        <button
-                            class={classes!("jf-osd-btn", subtitle_idx.is_some().then_some("active"))}
-                            title="Subtitles"
-                            onclick={Callback::from({
-                                let show_cc_menu = show_cc_menu.clone();
-                                let show_gear_menu = show_gear_menu.clone();
-                                move |_| {
-                                    show_gear_menu.set(false);
-                                    show_cc_menu.set(!*show_cc_menu);
+                        >{icons::favorite(20)}</button>
+                        {
+                            if !subtitle_streams.is_empty() {
+                                html! {
+                                    <button
+                                        class={classes!("jf-osd-btn", (subtitle_idx.is_some() || *open_menu == OpenMenu::Subtitles).then_some("active"))}
+                                        title="Subtitles"
+                                        onclick={Callback::from({
+                                            let open_menu = open_menu.clone();
+                                            move |_| open_menu.set(if *open_menu == OpenMenu::Subtitles { OpenMenu::None } else { OpenMenu::Subtitles })
+                                        })}
+                                    >{icons::closed_caption(22)}</button>
                                 }
-                            })}
-                        >{"CC"}</button>
-                        <button class="jf-osd-btn" title="Mute" onclick={on_toggle_mute}>
-                            { if *muted || *volume <= 0.0 { "🔇" } else { "🔊" } }
+                            } else {
+                                html! {}
+                            }
+                        }
+                        {
+                            if !audio_streams.is_empty() {
+                                html! {
+                                    <button
+                                        class={classes!("jf-osd-btn", (*open_menu == OpenMenu::Audio).then_some("active"))}
+                                        title="Audio Track"
+                                        onclick={Callback::from({
+                                            let open_menu = open_menu.clone();
+                                            move |_| open_menu.set(if *open_menu == OpenMenu::Audio { OpenMenu::None } else { OpenMenu::Audio })
+                                        })}
+                                    >{icons::audiotrack(22)}</button>
+                                }
+                            } else {
+                                html! {}
+                            }
+                        }
+                        <button class="jf-osd-btn" title="Mute (M)" onclick={Callback::from({
+                            let on_toggle_mute = on_toggle_mute.clone();
+                            move |_| on_toggle_mute.emit(())
+                        })}>
+                            { if *muted || *volume <= 0.0 { icons::volume_off(22) } else { icons::volume_up(22) } }
                         </button>
                         <input
                             type="range"
@@ -649,18 +802,17 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             oninput={on_volume_input}
                         />
                         <button
-                            class={classes!("jf-osd-btn", (*show_gear_menu).then_some("active"))}
+                            class={classes!("jf-osd-btn", (*open_menu == OpenMenu::Settings).then_some("active"))}
                             title="Settings"
                             onclick={Callback::from({
-                                let show_gear_menu = show_gear_menu.clone();
-                                let show_cc_menu = show_cc_menu.clone();
-                                move |_| {
-                                    show_cc_menu.set(false);
-                                    show_gear_menu.set(!*show_gear_menu);
-                                }
+                                let open_menu = open_menu.clone();
+                                move |_| open_menu.set(if *open_menu == OpenMenu::Settings { OpenMenu::None } else { OpenMenu::Settings })
                             })}
-                        >{"⚙"}</button>
-                        <button class="jf-osd-btn" title="Fullscreen" onclick={on_fullscreen}>{"⛶"}</button>
+                        >{icons::settings(20)}</button>
+                        <button class="jf-osd-btn" title="Fullscreen (F)" onclick={Callback::from({
+                            let on_fullscreen = on_fullscreen.clone();
+                            move |_| on_fullscreen.emit(())
+                        })}>{icons::fullscreen(22)}</button>
                     </div>
                 </div>
             </div>

@@ -4,6 +4,7 @@ use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
 use crate::api;
+use crate::icons;
 use crate::models::*;
 use crate::player::VideoPlayer;
 
@@ -25,18 +26,22 @@ struct ActivePlayback {
     subtitle_idx: Option<i32>,
 }
 
-fn jellyfin_logo_svg() -> Html {
-    html! {
-        <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-                <linearGradient id="jfGrad" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#aa5cc3"/>
-                    <stop offset="100%" stop-color="#00a4dc"/>
-                </linearGradient>
-            </defs>
-            <path d="M32 6C21 6 6 44 11 53C16 62 48 62 53 53C58 44 43 6 32 6ZM32 45C27 45 22 41 25 35C28 29 31 20 32 20C33 20 36 29 39 35C42 41 37 45 32 45Z" fill="url(#jfGrad)"/>
-        </svg>
+fn format_item_ends_at(runtime_ticks: Option<i64>) -> Option<String> {
+    let rt = runtime_ticks?;
+    if rt <= 0 {
+        return None;
     }
+    let rem_ms = (rt as f64 / 10_000.0).max(0.0);
+    let end_ms = js_sys::Date::now() + rem_ms;
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(end_ms));
+    let h24 = d.get_hours();
+    let m = d.get_minutes();
+    let suffix = if h24 >= 12 { "PM" } else { "AM" };
+    let h12 = match h24 % 12 {
+        0 => 12,
+        n => n,
+    };
+    Some(format!("Ends at {h12}:{m:02} {suffix}"))
 }
 
 #[function_component(App)]
@@ -46,8 +51,8 @@ pub fn app() -> Html {
     let route = use_state(|| Route::Home);
     let playback = use_state(|| Option::<ActivePlayback>::None);
     let toast = use_state(|| Option::<String>::None);
+    let user_menu_open = use_state(|| false);
 
-    // Load /System/Info/Public on startup
     {
         let public_info = public_info.clone();
         use_effect_with((), move |_| {
@@ -62,15 +67,13 @@ pub fn app() -> Html {
 
     let show_toast = {
         let toast = toast.clone();
-        Callback::from(move |msg: String| {
-            toast.set(Some(msg));
-        })
+        Callback::from(move |msg: String| toast.set(Some(msg)))
     };
 
     let Some(info) = (*public_info).clone() else {
         return html! {
             <div class="jf-auth-wrap">
-                <div style="color:#a8a8a8;">{"Connecting to Jellyfin Rust..."}</div>
+                <div style="color:#a8a8a8;">{"Connecting to Jellyfin..."}</div>
             </div>
         };
     };
@@ -106,7 +109,11 @@ pub fn app() -> Html {
 
     let on_navigate = {
         let route = route.clone();
-        Callback::from(move |r: Route| route.set(r))
+        let user_menu_open = user_menu_open.clone();
+        Callback::from(move |r: Route| {
+            user_menu_open.set(false);
+            route.set(r);
+        })
     };
 
     let on_play = {
@@ -117,8 +124,10 @@ pub fn app() -> Html {
     let on_logout = {
         let session = session.clone();
         let route = route.clone();
+        let user_menu_open = user_menu_open.clone();
         Callback::from(move |_| {
             api::clear_session();
+            user_menu_open.set(false);
             session.set(None);
             route.set(Route::Home);
         })
@@ -127,12 +136,14 @@ pub fn app() -> Html {
     let on_scan = {
         let auth = auth.clone();
         let show_toast = show_toast.clone();
+        let user_menu_open = user_menu_open.clone();
         Callback::from(move |_| {
+            user_menu_open.set(false);
             let auth = auth.clone();
             let show_toast = show_toast.clone();
             spawn_local(async move {
                 match api::post_empty("/Library/Refresh", Some(&auth.token), None).await {
-                    Ok(_) => show_toast.emit("Library scan triggered".to_string()),
+                    Ok(_) => show_toast.emit("Library scan started".to_string()),
                     Err(e) => show_toast.emit(format!("Scan failed: {e}")),
                 }
             });
@@ -161,7 +172,7 @@ pub fn app() -> Html {
                             move |_| on_navigate.emit(Route::Home)
                         })}
                     >
-                        {jellyfin_logo_svg()}
+                        {icons::jellyfin_logo(22)}
                         <span>{server_label}</span>
                     </button>
                     <nav class="jf-nav">
@@ -174,7 +185,7 @@ pub fn app() -> Html {
                                     query: "Recursive=true&Filters=IsFavorite".to_string(),
                                 })
                             })}
-                        >{"♥ Favorites"}</button>
+                        >{icons::favorite(17)}<span>{"Favorites"}</span></button>
                         <button
                             class={classes!("jf-nav-link", is_movies_nav.then_some("active"))}
                             onclick={Callback::from({
@@ -184,7 +195,7 @@ pub fn app() -> Html {
                                     query: "Recursive=true&IncludeItemTypes=Movie".to_string(),
                                 })
                             })}
-                        >{"🎬 Movies"}</button>
+                        >{icons::movie(17)}<span>{"Movies"}</span></button>
                         <button
                             class={classes!("jf-nav-link", is_shows_nav.then_some("active"))}
                             onclick={Callback::from({
@@ -194,7 +205,7 @@ pub fn app() -> Html {
                                     query: "Recursive=true&IncludeItemTypes=Series".to_string(),
                                 })
                             })}
-                        >{"📺 Shows"}</button>
+                        >{icons::tv(17)}<span>{"Shows"}</span></button>
                         <button
                             class={classes!("jf-nav-link", is_music_nav.then_some("active"))}
                             onclick={Callback::from({
@@ -204,7 +215,7 @@ pub fn app() -> Html {
                                     query: "Recursive=true&IncludeItemTypes=MusicAlbum,Audio".to_string(),
                                 })
                             })}
-                        >{"♫ Music"}</button>
+                        >{icons::music_note(17)}<span>{"Music"}</span></button>
                     </nav>
                 </div>
 
@@ -216,7 +227,7 @@ pub fn app() -> Html {
                             let on_navigate = on_navigate.clone();
                             move |_| on_navigate.emit(Route::SyncPlay)
                         })}
-                    >{"👥"}</button>
+                    >{icons::groups(20)}</button>
                     <button
                         class={classes!("jf-icon-btn", (*route == Route::LiveTv).then_some("active"))}
                         title="Live TV"
@@ -224,24 +235,7 @@ pub fn app() -> Html {
                             let on_navigate = on_navigate.clone();
                             move |_| on_navigate.emit(Route::LiveTv)
                         })}
-                    >{"📡"}</button>
-                    <button class="jf-icon-btn" title="Scan Libraries" onclick={on_scan}>{"↻"}</button>
-                    {
-                        if auth.user.policy.is_administrator {
-                            html! {
-                                <button
-                                    class={classes!("jf-icon-btn", (*route == Route::Dashboard).then_some("active"))}
-                                    title="Admin Dashboard"
-                                    onclick={Callback::from({
-                                        let on_navigate = on_navigate.clone();
-                                        move |_| on_navigate.emit(Route::Dashboard)
-                                    })}
-                                >{"⚙"}</button>
-                            }
-                        } else {
-                            html! {}
-                        }
-                    }
+                    >{icons::live_tv(20)}</button>
                     <button
                         class={classes!("jf-icon-btn", (*route == Route::Search).then_some("active"))}
                         title="Search"
@@ -249,21 +243,64 @@ pub fn app() -> Html {
                             let on_navigate = on_navigate.clone();
                             move |_| on_navigate.emit(Route::Search)
                         })}
-                    >{"🔍"}</button>
+                    >{icons::search(20)}</button>
                     <button
                         class="jf-avatar"
-                        title={format!("{} (Click to sign out)", auth.user.name)}
-                        onclick={on_logout}
+                        title={auth.user.name.clone()}
+                        onclick={Callback::from({
+                            let user_menu_open = user_menu_open.clone();
+                            move |_| user_menu_open.set(!*user_menu_open)
+                        })}
                     >
                         {auth.user.name.chars().next().unwrap_or('U').to_string()}
                     </button>
+
+                    {
+                        if *user_menu_open {
+                            html! {
+                                <div class="jf-user-menu">
+                                    <div class="jf-user-menu-head">
+                                        <div class="jf-user-menu-name">{&auth.user.name}</div>
+                                        <div class="jf-user-menu-role">
+                                            {if auth.user.policy.is_administrator { "Administrator" } else { "User" }}
+                                        </div>
+                                    </div>
+                                    {
+                                        if auth.user.policy.is_administrator {
+                                            html! {
+                                                <>
+                                                    <button
+                                                        class="jf-menu-item"
+                                                        onclick={Callback::from({
+                                                            let on_navigate = on_navigate.clone();
+                                                            move |_| on_navigate.emit(Route::Dashboard)
+                                                        })}
+                                                    >{icons::dashboard(18)}<span>{"Dashboard"}</span></button>
+                                                    <button class="jf-menu-item" onclick={on_scan}>
+                                                        {icons::refresh(18)}<span>{"Scan All Libraries"}</span>
+                                                    </button>
+                                                </>
+                                            }
+                                        } else {
+                                            html! {}
+                                        }
+                                    }
+                                    <button class="jf-menu-item" onclick={on_logout}>
+                                        {icons::logout(18)}<span>{"Sign Out"}</span>
+                                    </button>
+                                </div>
+                            }
+                        } else {
+                            html! {}
+                        }
+                    }
                 </div>
             </header>
 
             {
                 if let Some(msg) = (*toast).clone() {
                     html! {
-                        <div style="position:fixed;bottom:18px;right:22px;z-index:200;background:#1e293b;border:1px solid #00a4dc;color:#fff;padding:10px 16px;border-radius:6px;display:flex;gap:12px;align-items:center;">
+                        <div style="position:fixed;bottom:18px;right:22px;z-index:200;background:#303030;border:1px solid rgba(255,255,255,0.14);color:#fff;padding:10px 16px;border-radius:4px;display:flex;gap:12px;align-items:center;box-shadow:0 6px 20px rgba(0,0,0,0.6);">
                             <span>{msg}</span>
                             <button onclick={Callback::from({
                                 let toast = toast.clone();
@@ -379,10 +416,10 @@ fn login_view(props: &AuthViewProps) -> Html {
         <div class="jf-auth-wrap">
             <form class="jf-auth-card" onsubmit={on_submit}>
                 <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
-                    <div style="width:28px;height:28px;">{jellyfin_logo_svg()}</div>
-                    <div class="jf-auth-title">{if props.server_name.is_empty() { "Jellyfin Rust" } else { &props.server_name }}</div>
+                    {icons::jellyfin_logo(28)}
+                    <div class="jf-auth-title">{if props.server_name.is_empty() { "Jellyfin" } else { &props.server_name }}</div>
                 </div>
-                <div class="jf-auth-sub">{"Sign in to your Jellyfin server."}</div>
+                <div class="jf-auth-sub">{"Please Sign In"}</div>
                 {
                     if let Some(err) = &*error {
                         html! { <div class="jf-error-banner">{err}</div> }
@@ -459,7 +496,10 @@ fn setup_wizard(props: &SetupProps) -> Html {
     html! {
         <div class="jf-auth-wrap">
             <form class="jf-auth-card" onsubmit={on_submit}>
-                <div class="jf-auth-title">{"Welcome to "}{&props.server_name}</div>
+                <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+                    {icons::jellyfin_logo(28)}
+                    <div class="jf-auth-title">{"Welcome to "}{&props.server_name}</div>
+                </div>
                 <div class="jf-auth-sub">{"Create your administrator account to complete setup."}</div>
                 {
                     if let Some(err) = &*error {
@@ -545,10 +585,11 @@ fn home_view(props: &HomeProps) -> Html {
                 </div>
                 <div class="jf-row">
                     {
-                        for views.iter().map(|v| {
+                        for views.iter().enumerate().map(|(idx, v)| {
                             let title = v.name.clone();
                             let query = format!("ParentId={}&Recursive=false", v.id);
                             let on_navigate = props.on_navigate.clone();
+                            let bg_cls = format!("jf-media-thumb jf-card-bg-{}", idx % 5);
                             html! {
                                 <div
                                     class="jf-media-card"
@@ -557,7 +598,7 @@ fn home_view(props: &HomeProps) -> Html {
                                         query: query.clone(),
                                     }))}
                                 >
-                                    <div class="jf-media-thumb">
+                                    <div class={bg_cls}>
                                         <span class="jf-media-overlay">{&v.name}</span>
                                     </div>
                                     <div class="jf-card-caption">{&v.name}</div>
@@ -597,7 +638,10 @@ fn home_view(props: &HomeProps) -> Html {
                     html! {
                         <section class="jf-section">
                             <div class="jf-section-head">
-                                <h2 class="jf-section-title">{"Next Up ›"}</h2>
+                                <h2 class="jf-section-title">
+                                    <span>{"Next Up"}</span>
+                                    {icons::chevron_right(20)}
+                                </h2>
                             </div>
                             <div class="jf-row">
                                 {
@@ -647,12 +691,14 @@ fn render_landscape_card(
     item: &BaseItemDto,
     token: &str,
     on_navigate: Callback<Route>,
-    _on_play: Callback<ActivePlayback>,
+    on_play: Callback<ActivePlayback>,
 ) -> Html {
     let id = item.id.clone();
     let img = api::image_url(&item.id, "Primary", token);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
+    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+    let item_clone = item.clone();
     let top_line = item
         .series_name
         .clone()
@@ -675,7 +721,29 @@ fn render_landscape_card(
         >
             <div class="jf-thumb-box">
                 <img src={img} alt={item.name.clone()} loading="lazy" />
-                { if played { html! { <span class="jf-badge">{"✓"}</span> } } else { html! {} } }
+                {
+                    if playable {
+                        html! {
+                            <div class="jf-card-hover-overlay">
+                                <button
+                                    class="jf-overlay-play-btn"
+                                    title="Play"
+                                    onclick={Callback::from(move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        on_play.emit(ActivePlayback {
+                                            item: item_clone.clone(),
+                                            audio_idx: None,
+                                            subtitle_idx: None,
+                                        });
+                                    })}
+                                >{icons::play_arrow(26)}</button>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
+                { if played { html! { <span class="jf-badge">{icons::check(14)}</span> } } else { html! {} } }
                 {
                     if pct > 0.5 {
                         html! {
@@ -694,6 +762,22 @@ fn render_landscape_card(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibFilter {
+    All,
+    Unplayed,
+    Played,
+    Favorites,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibSort {
+    NameAsc,
+    NameDesc,
+    YearDesc,
+    RatingDesc,
+}
+
 #[derive(Properties, PartialEq)]
 struct LibraryGridProps {
     auth: SessionAuth,
@@ -706,17 +790,19 @@ struct LibraryGridProps {
 #[function_component(LibraryGridView)]
 fn library_grid_view(props: &LibraryGridProps) -> Html {
     let items = use_state(Vec::<BaseItemDto>::new);
-    let total = use_state(|| 0i64);
+    let filter = use_state(|| LibFilter::All);
+    let sort = use_state(|| LibSort::NameAsc);
+    let alpha = use_state(|| Option::<char>::None);
+    let list_view = use_state(|| false);
+    let open_dropdown = use_state(|| Option::<&'static str>::None);
 
     {
         let auth = props.auth.clone();
         let query = props.query.clone();
         let items = items.clone();
-        let total = total.clone();
         use_effect_with(query.clone(), move |_| {
             spawn_local(async move {
                 if let Ok(res) = api::fetch_items(&auth, &query).await {
-                    total.set(res.total_record_count);
                     items.set(res.items);
                 }
             });
@@ -724,82 +810,319 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
         });
     }
 
-    let first_playable = items
+    let mut filtered: Vec<BaseItemDto> = items
+        .iter()
+        .filter(|i| match *filter {
+            LibFilter::All => true,
+            LibFilter::Unplayed => !i.user_data.as_ref().map(|u| u.played).unwrap_or(false),
+            LibFilter::Played => i.user_data.as_ref().map(|u| u.played).unwrap_or(false),
+            LibFilter::Favorites => i.user_data.as_ref().map(|u| u.is_favorite).unwrap_or(false),
+        })
+        .filter(|i| match *alpha {
+            None => true,
+            Some('#') => i
+                .name
+                .chars()
+                .next()
+                .map(|c| !c.is_ascii_alphabetic())
+                .unwrap_or(true),
+            Some(ch) => i
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase() == ch)
+                .unwrap_or(false),
+        })
+        .cloned()
+        .collect();
+
+    match *sort {
+        LibSort::NameAsc => filtered.sort_by_key(|a| a.name.to_lowercase()),
+        LibSort::NameDesc => filtered.sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
+        LibSort::YearDesc => filtered.sort_by_key(|a| std::cmp::Reverse(a.production_year)),
+        LibSort::RatingDesc => filtered.sort_by(|a, b| {
+            b.community_rating
+                .unwrap_or(0.0)
+                .total_cmp(&a.community_rating.unwrap_or(0.0))
+        }),
+    }
+
+    let first_playable = filtered
         .iter()
         .find(|i| matches!(i.item_type.as_str(), "Movie" | "Episode" | "Audio"))
         .cloned();
+    let has_active_filter = *filter != LibFilter::All || alpha.is_some();
+
+    let alphabet: Vec<char> = std::iter::once('#').chain('A'..='Z').collect();
 
     html! {
         <main class="jf-main">
-            <div class="jf-grid-toolbar">
+            <div class="jf-lib-toolbar">
                 <div class="jf-grid-title-group">
                     <h1 class="jf-grid-title">{&props.title}</h1>
-                    <span class="jf-count-pill">{*total}</span>
-                </div>
-                {
-                    if let Some(first) = first_playable {
-                        let on_play = props.on_play.clone();
-                        html! {
-                            <button
-                                class="jf-btn-primary"
-                                onclick={Callback::from(move |_| on_play.emit(ActivePlayback {
-                                    item: first.clone(),
-                                    audio_idx: None,
-                                    subtitle_idx: None,
-                                }))}
-                            >{"▶ Play All"}</button>
+                    <span class="jf-count-pill">{filtered.len()}</span>
+                    {
+                        if has_active_filter {
+                            let filter = filter.clone();
+                            let alpha = alpha.clone();
+                            html! {
+                                <button
+                                    class="jf-nav-link active"
+                                    onclick={Callback::from(move |_| {
+                                        filter.set(LibFilter::All);
+                                        alpha.set(None);
+                                    })}
+                                >{"Reset Filters"}</button>
+                            }
+                        } else {
+                            html! {}
                         }
-                    } else {
-                        html! {}
                     }
-                }
+                </div>
+
+                <div class="jf-lib-controls">
+                    {
+                        if let Some(first) = first_playable {
+                            let on_play = props.on_play.clone();
+                            let first2 = first.clone();
+                            let on_play2 = props.on_play.clone();
+                            html! {
+                                <div class="jf-btn-group">
+                                    <button
+                                        class="jf-btn-primary"
+                                        onclick={Callback::from(move |_| on_play.emit(ActivePlayback {
+                                            item: first.clone(),
+                                            audio_idx: None,
+                                            subtitle_idx: None,
+                                        }))}
+                                    >{icons::play_arrow(18)}<span>{"Play All"}</span></button>
+                                    <button
+                                        class="jf-btn-primary"
+                                        title="Shuffle"
+                                        onclick={Callback::from(move |_| on_play2.emit(ActivePlayback {
+                                            item: first2.clone(),
+                                            audio_idx: None,
+                                            subtitle_idx: None,
+                                        }))}
+                                    >{icons::shuffle(18)}</button>
+                                </div>
+                            }
+                        } else {
+                            html! {}
+                        }
+                    }
+
+                    <button
+                        class={classes!("jf-icon-btn", (*filter != LibFilter::All).then_some("active"))}
+                        title="Filter"
+                        onclick={Callback::from({
+                            let open_dropdown = open_dropdown.clone();
+                            move |_| open_dropdown.set(if *open_dropdown == Some("filter") { None } else { Some("filter") })
+                        })}
+                    >{icons::filter_list(20)}</button>
+                    <button
+                        class={classes!("jf-icon-btn", (*open_dropdown == Some("sort")).then_some("active"))}
+                        title="Sort"
+                        onclick={Callback::from({
+                            let open_dropdown = open_dropdown.clone();
+                            move |_| open_dropdown.set(if *open_dropdown == Some("sort") { None } else { Some("sort") })
+                        })}
+                    >{icons::sort(20)}</button>
+                    <button
+                        class="jf-icon-btn"
+                        title={if *list_view { "Grid View" } else { "List View" }}
+                        onclick={Callback::from({
+                            let list_view = list_view.clone();
+                            move |_| list_view.set(!*list_view)
+                        })}
+                    >{if *list_view { icons::view_module(20) } else { icons::view_list(20) }}</button>
+
+                    {
+                        if *open_dropdown == Some("filter") {
+                            let opts = [
+                                (LibFilter::All, "All Items"),
+                                (LibFilter::Unplayed, "Unplayed"),
+                                (LibFilter::Played, "Played"),
+                                (LibFilter::Favorites, "Favorites"),
+                            ];
+                            html! {
+                                <div class="jf-dropdown">
+                                    {
+                                        for opts.iter().map(|&(f, lbl)| {
+                                            let filter_st = filter.clone();
+                                            let open_dropdown = open_dropdown.clone();
+                                            let active = *filter == f;
+                                            html! {
+                                                <button
+                                                    class={classes!("jf-menu-item", active.then_some("active"))}
+                                                    onclick={Callback::from(move |_| {
+                                                        filter_st.set(f);
+                                                        open_dropdown.set(None);
+                                                    })}
+                                                ><span>{lbl}</span></button>
+                                            }
+                                        })
+                                    }
+                                </div>
+                            }
+                        } else if *open_dropdown == Some("sort") {
+                            let opts = [
+                                (LibSort::NameAsc, "Name (A–Z)"),
+                                (LibSort::NameDesc, "Name (Z–A)"),
+                                (LibSort::YearDesc, "Release Year"),
+                                (LibSort::RatingDesc, "Community Rating"),
+                            ];
+                            html! {
+                                <div class="jf-dropdown">
+                                    {
+                                        for opts.iter().map(|&(s, lbl)| {
+                                            let sort_st = sort.clone();
+                                            let open_dropdown = open_dropdown.clone();
+                                            let active = *sort == s;
+                                            html! {
+                                                <button
+                                                    class={classes!("jf-menu-item", active.then_some("active"))}
+                                                    onclick={Callback::from(move |_| {
+                                                        sort_st.set(s);
+                                                        open_dropdown.set(None);
+                                                    })}
+                                                ><span>{lbl}</span></button>
+                                            }
+                                        })
+                                    }
+                                </div>
+                            }
+                        } else {
+                            html! {}
+                        }
+                    }
+                </div>
             </div>
 
-            {
-                if items.is_empty() {
-                    html! { <div style="color:#a8a8a8;padding:32px 0;">{"No items found in this view."}</div> }
-                } else {
-                    html! {
-                        <div class="jf-poster-grid">
-                            {
-                                for items.iter().map(|item| {
-                                    let id = item.id.clone();
-                                    let img = api::image_url(&item.id, "Primary", &props.auth.token);
-                                    let on_navigate = props.on_navigate.clone();
-                                    let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
-                                    html! {
-                                        <div
-                                            class="jf-poster-card"
-                                            onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
-                                        >
-                                            <div class="jf-poster-box">
-                                                <img src={img} alt={item.name.clone()} loading="lazy" />
-                                                {
-                                                    if played {
-                                                        html! { <span class="jf-badge">{"✓"}</span> }
-                                                    } else if let Some(c) = item.child_count {
-                                                        if c > 0 {
-                                                            html! { <span class="jf-badge">{c}</span> }
-                                                        } else {
-                                                            html! {}
-                                                        }
-                                                    } else {
-                                                        html! {}
-                                                    }
-                                                }
-                                            </div>
-                                            <div class="jf-card-caption">{&item.name}</div>
-                                            <div class="jf-card-sub">
-                                                {item.production_year.map(|y| y.to_string()).unwrap_or_default()}
-                                            </div>
-                                        </div>
+            <div class="jf-lib-body">
+                <div class="jf-lib-content">
+                    {
+                        if filtered.is_empty() {
+                            html! { <div style="color:#a8a8a8;padding:32px 0;">{"No items found in this view."}</div> }
+                        } else if *list_view {
+                            html! {
+                                <div class="jf-episode-list">
+                                    {
+                                        for filtered.iter().map(|item| {
+                                            let id = item.id.clone();
+                                            let img = api::image_url(&item.id, "Primary", &props.auth.token);
+                                            let on_navigate = props.on_navigate.clone();
+                                            html! {
+                                                <div
+                                                    class="jf-episode-row"
+                                                    onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
+                                                >
+                                                    <div class="jf-episode-thumb">
+                                                        <img src={img} alt={item.name.clone()} loading="lazy" />
+                                                    </div>
+                                                    <div class="jf-episode-info">
+                                                        <div class="jf-episode-name">{&item.name}</div>
+                                                        <div class="jf-episode-meta">
+                                                            <span>{&item.item_type}</span>
+                                                            { if let Some(y) = item.production_year { html! { <span>{y}</span> } } else { html! {} } }
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            }
+                                        })
                                     }
-                                })
+                                </div>
                             }
-                        </div>
+                        } else {
+                            html! {
+                                <div class="jf-poster-grid">
+                                    {
+                                        for filtered.iter().map(|item| {
+                                            let id = item.id.clone();
+                                            let img = api::image_url(&item.id, "Primary", &props.auth.token);
+                                            let on_navigate = props.on_navigate.clone();
+                                            let on_play = props.on_play.clone();
+                                            let item_clone = item.clone();
+                                            let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+                                            let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
+                                            html! {
+                                                <div
+                                                    class="jf-poster-card"
+                                                    onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
+                                                >
+                                                    <div class="jf-poster-box">
+                                                        <img src={img} alt={item.name.clone()} loading="lazy" />
+                                                        {
+                                                            if playable {
+                                                                html! {
+                                                                    <div class="jf-card-hover-overlay">
+                                                                        <button
+                                                                            class="jf-overlay-play-btn"
+                                                                            title="Play"
+                                                                            onclick={Callback::from(move |e: MouseEvent| {
+                                                                                e.stop_propagation();
+                                                                                on_play.emit(ActivePlayback {
+                                                                                    item: item_clone.clone(),
+                                                                                    audio_idx: None,
+                                                                                    subtitle_idx: None,
+                                                                                });
+                                                                            })}
+                                                                        >{icons::play_arrow(26)}</button>
+                                                                    </div>
+                                                                }
+                                                            } else {
+                                                                html! {}
+                                                            }
+                                                        }
+                                                        {
+                                                            if played {
+                                                                html! { <span class="jf-badge">{icons::check(14)}</span> }
+                                                            } else if let Some(c) = item.child_count {
+                                                                if c > 0 {
+                                                                    html! { <span class="jf-badge">{c}</span> }
+                                                                } else {
+                                                                    html! {}
+                                                                }
+                                                            } else {
+                                                                html! {}
+                                                            }
+                                                        }
+                                                    </div>
+                                                    <div class="jf-card-caption">{&item.name}</div>
+                                                    <div class="jf-card-sub">
+                                                        {item.production_year.map(|y| y.to_string()).unwrap_or_default()}
+                                                    </div>
+                                                </div>
+                                            }
+                                        })
+                                    }
+                                </div>
+                            }
+                        }
                     }
-                }
-            }
+                </div>
+
+                <div class="jf-alpha-picker" aria-label="Alphabet filter">
+                    {
+                        for alphabet.iter().map(|&ch| {
+                            let active = *alpha == Some(ch);
+                            let alpha = alpha.clone();
+                            html! {
+                                <button
+                                    class={classes!("jf-alpha-btn", active.then_some("active"))}
+                                    onclick={Callback::from(move |_| {
+                                        if active {
+                                            alpha.set(None);
+                                        } else {
+                                            alpha.set(Some(ch));
+                                        }
+                                    })}
+                                >{ch}</button>
+                            }
+                        })
+                    }
+                </div>
+            </div>
         </main>
     }
 }
@@ -935,6 +1258,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
         None
     };
 
+    let ends_at = format_item_ends_at(cur.run_time_ticks);
+
     html! {
         <div class="jf-main-flush">
             <div class="jf-detail-hero">
@@ -965,7 +1290,19 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 { if let Some(y) = cur.production_year { html! { <span>{y}</span> } } else { html! {} } }
                                 { if let Some(rt) = cur.runtime_minutes_label() { html! { <span>{rt}</span> } } else { html! {} } }
                                 { if let Some(r) = &cur.official_rating { html! { <span class="jf-rating-tag">{r}</span> } } else { html! {} } }
-                                { if let Some(cr) = cur.community_rating { html! { <span>{format!("★ {cr:.1}")}</span> } } else { html! {} } }
+                                {
+                                    if let Some(cr) = cur.community_rating {
+                                        html! {
+                                            <span class="jf-star-rating">
+                                                {icons::star(14)}
+                                                <span>{format!("{cr:.1}")}</span>
+                                            </span>
+                                        }
+                                    } else {
+                                        html! {}
+                                    }
+                                }
+                                { if let Some(ea) = ends_at { html! { <span>{ea}</span> } } else { html! {} } }
                             </div>
                         </div>
 
@@ -984,7 +1321,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 audio_idx: a,
                                                 subtitle_idx: s,
                                             }))}
-                                        >{"▶"}</button>
+                                        >{icons::play_arrow(22)}</button>
                                     }
                                 } else {
                                     html! {}
@@ -994,12 +1331,12 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 class={classes!("jf-action-circle", is_played.then_some("played"))}
                                 title="Mark Played"
                                 onclick={on_toggle_played}
-                            >{"✓"}</button>
+                            >{icons::check(20)}</button>
                             <button
                                 class={classes!("jf-action-circle", is_fav.then_some("fav"))}
                                 title="Favorite"
                                 onclick={on_toggle_fav}
-                            >{"♥"}</button>
+                            >{icons::favorite(20)}</button>
                         </div>
                     </div>
 
@@ -1169,6 +1506,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     Some(n) => format!("{n}. {}", ep.name),
                                                     None => ep.name.clone(),
                                                 };
+                                                let ep_ends = format_item_ends_at(ep.run_time_ticks);
                                                 html! {
                                                     <div
                                                         class="jf-episode-row"
@@ -1180,7 +1518,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                         <div class="jf-episode-info">
                                                             <div class="jf-episode-name">{label}</div>
                                                             <div class="jf-episode-meta">
-                                                                {ep.runtime_minutes_label().unwrap_or_default()}
+                                                                { if let Some(rt) = ep.runtime_minutes_label() { html! { <span>{rt}</span> } } else { html! {} } }
+                                                                { if let Some(ea) = ep_ends { html! { <span>{ea}</span> } } else { html! {} } }
                                                             </div>
                                                             {
                                                                 if let Some(ov) = &ep.overview {
@@ -1202,7 +1541,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                         subtitle_idx: None,
                                                                     });
                                                                 })}
-                                                            >{"▶"}</button>
+                                                            >{icons::play_arrow(20)}</button>
                                                         </div>
                                                     </div>
                                                 }

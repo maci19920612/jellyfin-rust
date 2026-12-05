@@ -85,27 +85,31 @@ pub struct MediaStreamDto {
 
 impl MediaStreamDto {
     pub fn label(&self) -> String {
-        if let Some(d) = &self.display_title
-            && !d.trim().is_empty()
-        {
-            return d.clone();
-        }
         let mut parts = Vec::new();
         if self.is_forced {
             parts.push("Forced".to_string());
         }
         if let Some(l) = &self.language
-            && !l.is_empty()
+            && !l.trim().is_empty()
         {
-            parts.push(l.to_uppercase());
+            parts.push(lang_display(l));
         }
         if let Some(t) = &self.title
-            && !t.is_empty()
+            && !t.trim().is_empty()
+            && !parts.iter().any(|p| p.eq_ignore_ascii_case(t))
         {
-            parts.push(t.clone());
+            parts.push(t.trim().to_string());
         }
-        if let Some(c) = &self.codec {
-            parts.push(c.to_uppercase());
+        if let Some(c) = &self.codec
+            && !c.trim().is_empty()
+        {
+            let codec_lbl = match c.to_ascii_lowercase().as_str() {
+                "eac3" => "Dolby Digital+".to_string(),
+                "ac3" => "Dolby Digital".to_string(),
+                "subrip" | "srt" => "SUBRIP".to_string(),
+                other => other.to_uppercase(),
+            };
+            parts.push(codec_lbl);
         }
         if let Some(ch) = self.channels {
             let ch_lbl = match ch {
@@ -117,11 +121,58 @@ impl MediaStreamDto {
             };
             parts.push(ch_lbl);
         }
-        if parts.is_empty() {
-            format!("Track {}", self.index)
-        } else {
-            parts.join(" - ")
+        if self.is_default {
+            parts.push("Default".to_string());
         }
+        if !parts.is_empty() {
+            parts.join(" - ")
+        } else if let Some(d) = &self.display_title
+            && !d.trim().is_empty()
+        {
+            d.clone()
+        } else {
+            format!("Track {}", self.index)
+        }
+    }
+}
+
+fn lang_display(code: &str) -> String {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "eng" | "en" => "English".to_string(),
+        "hun" | "hu" => "Hungarian".to_string(),
+        "ger" | "deu" | "de" => "German".to_string(),
+        "fre" | "fra" | "fr" => "French".to_string(),
+        "spa" | "es" => "Spanish".to_string(),
+        "ita" | "it" => "Italian".to_string(),
+        "por" | "pt" => "Portuguese".to_string(),
+        "rus" | "ru" => "Russian".to_string(),
+        "jpn" | "ja" => "Japanese".to_string(),
+        "kor" | "ko" => "Korean".to_string(),
+        "chi" | "zho" | "zh" => "Chinese".to_string(),
+        "ara" | "ar" => "Arabic".to_string(),
+        "pol" | "pl" => "Polish".to_string(),
+        "dut" | "nld" | "nl" => "Dutch".to_string(),
+        "swe" | "sv" => "Swedish".to_string(),
+        "nor" | "nob" | "no" => "Norwegian".to_string(),
+        "dan" | "da" => "Danish".to_string(),
+        "fin" | "fi" => "Finnish".to_string(),
+        "cze" | "ces" | "cs" => "Czech".to_string(),
+        "tur" | "tr" => "Turkish".to_string(),
+        "ukr" | "uk" => "Ukrainian".to_string(),
+        "gre" | "ell" | "el" => "Greek".to_string(),
+        "heb" | "he" => "Hebrew".to_string(),
+        "hin" | "hi" => "Hindi".to_string(),
+        "rum" | "ron" | "ro" => "Romanian".to_string(),
+        "tha" | "th" => "Thai".to_string(),
+        "vie" | "vi" => "Vietnamese".to_string(),
+        "ind" | "id" => "Indonesian".to_string(),
+        "may" | "msa" | "ms" => "Malay".to_string(),
+        "fil" | "tl" => "Filipino".to_string(),
+        "tam" | "ta" => "Tamil".to_string(),
+        "tel" | "te" => "Telugu".to_string(),
+        "kan" | "kn" => "Kannada".to_string(),
+        "mal" | "ml" => "Malayalam".to_string(),
+        other => other.to_uppercase(),
     }
 }
 
