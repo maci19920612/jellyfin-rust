@@ -26,15 +26,18 @@ fn argon2_semaphore() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
 }
 
+/// Maximum entries retained in the in-memory login rate limiter.
+const LOGIN_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
+
 fn login_rate_limiter() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
     static LIMITER: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
     LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn check_login_rate_limit(key: &str) -> Result<(), AuthError> {
+fn check_login_rate_limit(key_hash: &str) -> Result<(), AuthError> {
     let map = login_rate_limiter().lock().unwrap();
     let now = Instant::now();
-    if let Some((count, start)) = map.get(key) {
+    if let Some((count, start)) = map.get(key_hash) {
         if now.duration_since(*start) <= LOGIN_WINDOW && *count >= LOGIN_MAX_FAILURES {
             return Err(AuthError::InvalidCredentials);
         }
@@ -42,10 +45,23 @@ fn check_login_rate_limit(key: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
-fn record_login_failure(key: &str) {
+fn record_login_failure(key_hash: &str) {
     let mut map = login_rate_limiter().lock().unwrap();
     let now = Instant::now();
-    let entry = map.entry(key.to_string()).or_insert((0, now));
+    if map.len() >= 1024 {
+        map.retain(|_, (_, start)| now.duration_since(*start) <= LOGIN_WINDOW);
+    }
+    if map.len() >= LOGIN_RATE_LIMIT_MAX_ENTRIES && !map.contains_key(key_hash) {
+        // Evict oldest entry to keep memory strictly bounded
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (_, start))| *start)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    let entry = map.entry(key_hash.to_string()).or_insert((0, now));
     if now.duration_since(entry.1) > LOGIN_WINDOW {
         *entry = (1, now);
     } else {
@@ -53,9 +69,9 @@ fn record_login_failure(key: &str) {
     }
 }
 
-fn clear_login_failures(key: &str) {
+fn clear_login_failures(key_hash: &str) {
     let mut map = login_rate_limiter().lock().unwrap();
-    map.remove(key);
+    map.remove(key_hash);
 }
 
 /// Computes a SHA-256 hex digest of a bearer token for safe storage in SQLite.
@@ -124,7 +140,7 @@ pub async fn authenticate_by_name(
     password: &str,
     client_info: &ClientAuthInfo,
 ) -> Result<(UserRow, SessionRow), AuthError> {
-    let rl_key = username.trim().to_ascii_lowercase();
+    let rl_key = hash_token(&username.trim().to_ascii_lowercase());
     check_login_rate_limit(&rl_key)?;
 
     let Some(user) = db.get_user_by_name(username).await? else {
@@ -190,11 +206,7 @@ pub async fn authenticate_token(
     token: &str,
 ) -> Result<(UserRow, SessionRow), AuthError> {
     let hashed = hash_token(token);
-    let session_opt = match db.get_session_by_token(&hashed).await? {
-        Some(s) => Some(s),
-        None => db.get_session_by_token(token).await?,
-    };
-    if let Some(session) = session_opt {
+    if let Some(session) = db.get_session_by_token(&hashed).await? {
         if let Ok(last) = DateTime::parse_from_rfc3339(&session.last_activity_date) {
             let age_secs = Utc::now()
                 .signed_duration_since(last.with_timezone(&Utc))
