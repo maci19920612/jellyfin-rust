@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: jellyfin-rust:latest
+    image: jellyfin-rust:12.4
     container_name: jellyfin-rust
     restart: unless-stopped
     ports:

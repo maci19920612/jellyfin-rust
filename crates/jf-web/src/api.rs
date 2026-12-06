@@ -153,10 +153,10 @@ fn handle_http_status(status: u16, had_token: bool) {
 fn auth_header(token: Option<&str>) -> String {
     match token {
         Some(t) => format!(
-            r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="10.10.0", Token="{t}""#
+            r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="12.4.0", Token="{t}""#
         ),
         None => {
-            r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="10.10.0""#
+            r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="12.4.0""#
                 .to_string()
         }
     }

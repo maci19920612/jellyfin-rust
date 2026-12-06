@@ -43,7 +43,7 @@ impl AppState {
             db,
             data_dir,
             media_dir: PathBuf::from("/"),
-            server_version: "10.10.0".to_string(),
+            server_version: "12.4.0".to_string(),
             transcode: TranscodeManager::new(transcode_dir, hwaccel),
             ws_hub: WsHub::new(),
             tasks: TaskManager::new(),
