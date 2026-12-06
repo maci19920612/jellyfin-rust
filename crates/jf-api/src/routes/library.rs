@@ -22,6 +22,10 @@ pub fn routes() -> Router<AppState> {
             post(add_media_path).delete(remove_media_path),
         )
         .route("/Library/VirtualFolders/Name", post(rename_virtual_folder))
+        .route(
+            "/Library/VirtualFolders/RefreshMetadata",
+            post(refresh_library_metadata),
+        )
         .route("/Library/MediaFolders", get(user_views))
         .route("/Library/Refresh", post(refresh_library))
         .route("/UserViews", get(user_views))
@@ -96,6 +100,45 @@ struct RenameQuery {
     name: String,
     #[serde(alias = "NewName")]
     new_name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshLibraryMetadataQuery {
+    #[serde(alias = "Name")]
+    name: Option<String>,
+    #[serde(default, alias = "ReplaceAllMetadata")]
+    replace_all_metadata: bool,
+    #[serde(default, alias = "ReplaceAllImages")]
+    replace_all_images: bool,
+}
+
+async fn refresh_library_metadata(
+    maybe_auth: MaybeAuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<RefreshLibraryMetadataQuery>,
+) -> Result<StatusCode, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth).await?;
+    let library_id = if let Some(ref name) = q.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let libs = state.db.list_libraries().await?;
+            let found = libs
+                .into_iter()
+                .find(|l| l.name.eq_ignore_ascii_case(trimmed))
+                .ok_or_else(|| ApiError::NotFound(format!("Library '{trimmed}' not found")))?;
+            Some(found.id)
+        }
+    } else {
+        None
+    };
+
+    let full_refresh = q.replace_all_metadata;
+    let replace_images = q.replace_all_images || full_refresh;
+    state.trigger_metadata_refresh(library_id, full_refresh, replace_images);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn require_admin_or_wizard(

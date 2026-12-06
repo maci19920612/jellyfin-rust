@@ -25,6 +25,7 @@ pub struct AppState {
     pub tmdb_api_key: Option<String>,
     pub dlna_enabled: bool,
     scan_in_progress: Arc<AtomicBool>,
+    metadata_refresh_in_progress: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -51,6 +52,7 @@ impl AppState {
             tmdb_api_key,
             dlna_enabled: false,
             scan_in_progress: Arc::new(AtomicBool::new(false)),
+            metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -113,20 +115,22 @@ impl AppState {
         {
             return false;
         }
-        let db = self.db.clone();
-        let ws = self.ws_hub.clone();
+        let state = self.clone();
         let flag = self.scan_in_progress.clone();
         tokio::spawn(async move {
             info!("starting background library scan");
-            match jf_library::scan_all_libraries(&db).await {
+            match jf_library::scan_all_libraries(&state.db).await {
                 Ok(summary) => {
+                    let thumbs =
+                        crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
                     info!(
                         libraries = summary.libraries_scanned,
                         upserted = summary.items_upserted,
                         removed = summary.items_removed,
+                        thumbnails_generated = thumbs,
                         "background library scan complete"
                     );
-                    ws.broadcast(
+                    state.ws_hub.broadcast(
                         "LibraryChanged",
                         Some(json!({
                             "ItemsUpdated": summary.items_upserted,
@@ -141,6 +145,65 @@ impl AppState {
         true
     }
 
+    pub fn trigger_metadata_refresh(
+        &self,
+        library_id: Option<String>,
+        full_refresh: bool,
+        replace_images: bool,
+    ) -> bool {
+        if self
+            .metadata_refresh_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let state = self.clone();
+        let flag = self.metadata_refresh_in_progress.clone();
+        tokio::spawn(async move {
+            info!(
+                library_id = ?library_id,
+                full_refresh,
+                replace_images,
+                "starting background library metadata refresh"
+            );
+            // Scan first so new/renamed files are picked up before refreshing metadata & thumbs
+            if let Some(ref lid) = library_id {
+                if let Ok(libs) = state.db.list_libraries().await
+                    && let Some(lib) = libs.into_iter().find(|l| l.id == *lid)
+                    && let Err(e) = jf_library::scan_library(&state.db, &lib).await
+                {
+                    error!(error = %e, library = %lib.name, "library scan before metadata refresh failed");
+                }
+            } else if let Err(e) = jf_library::scan_all_libraries(&state.db).await {
+                error!(error = %e, "library scan before metadata refresh failed");
+            }
+
+            let (refreshed, failed) = crate::routes::metadata::refresh_library_metadata(
+                &state,
+                library_id.as_deref(),
+                full_refresh,
+                replace_images,
+            )
+            .await;
+            info!(
+                library_id = ?library_id,
+                refreshed,
+                failed,
+                "background library metadata refresh complete"
+            );
+            state.ws_hub.broadcast(
+                "LibraryChanged",
+                Some(json!({
+                    "ItemsUpdated": refreshed,
+                    "ItemsRemoved": 0
+                })),
+            );
+            flag.store(false, Ordering::SeqCst);
+        });
+        true
+    }
+
     pub fn run_scheduled_task(&self, task_id: &str) {
         let id = task_id.to_string();
         let state = self.clone();
@@ -150,10 +213,13 @@ impl AppState {
             }
             let started = Utc::now().to_rfc3339();
             let err = match id.as_str() {
-                "RefreshLibrary" => jf_library::scan_all_libraries(&state.db)
-                    .await
-                    .err()
-                    .map(|e| e.to_string()),
+                "RefreshLibrary" => match jf_library::scan_all_libraries(&state.db).await {
+                    Ok(_) => {
+                        crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
+                        None
+                    }
+                    Err(e) => Some(e.to_string()),
+                },
                 "CleanTranscodeDirectory" => {
                     state.transcode.cleanup_all().await;
                     None

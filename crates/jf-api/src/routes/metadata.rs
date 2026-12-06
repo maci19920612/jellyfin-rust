@@ -336,12 +336,6 @@ async fn refresh_item(
         return Err(ApiError::Forbidden);
     }
 
-    let mut item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
-
     let full_refresh = q.replace_all_metadata
         || q.metadata_refresh_mode
             .as_deref()
@@ -349,8 +343,24 @@ async fn refresh_item(
             .unwrap_or(false);
     let replace_images = q.replace_all_images || full_refresh;
 
+    refresh_item_by_id(&state, &item_id, full_refresh, replace_images).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn refresh_item_by_id(
+    state: &AppState,
+    item_id: &str,
+    full_refresh: bool,
+    replace_images: bool,
+) -> Result<(), ApiError> {
+    let mut item = state
+        .db
+        .get_item_by_id(item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+
     if replace_images {
-        clear_cached_visuals(&state, &item.id, None).await;
+        clear_cached_visuals(state, &item.id, None).await;
     }
 
     // Re-read local NFO, local artwork, and native FFmpeg probe if item has a file path
@@ -406,8 +416,10 @@ async fn refresh_item(
                         .await;
                 }
             }
-            if replace_images {
-                let thumb_path = state.data_dir.join("thumbs").join(format!("{}.jpg", item.id));
+            let thumb_path = state.data_dir.join("thumbs").join(format!("{}.jpg", item.id));
+            if (replace_images || !thumb_path.is_file())
+                && matches!(item.item_type.as_str(), "Movie" | "Episode")
+            {
                 let _ = jf_media::extract_thumbnail_jpeg(path, &thumb_path).await;
             }
         }
@@ -512,7 +524,7 @@ async fn refresh_item(
                     })
                     .await?;
                 for sea in seasons {
-                    clear_cached_visuals(&state, &sea.id, None).await;
+                    clear_cached_visuals(state, &sea.id, None).await;
                     if let Some(url) = sea
                         .index_number
                         .and_then(|n| meta.season_posters.get(&n))
@@ -642,7 +654,103 @@ async fn refresh_item(
         }
     }
 
+    // Pre-cache Cast & Crew portraits on disk so detail pages serve them from 'self'
+    if item.people_json != "[]" {
+        let people: Vec<jf_metadata::TvMazeCastMember> =
+            serde_json::from_str(&item.people_json).unwrap_or_default();
+        for p in people.iter().take(12) {
+            if let Some(ref url) = p.image_url {
+                let _ = crate::routes::images::ensure_cached_person_image(state, url).await;
+            }
+        }
+    }
+
     item.date_modified = Utc::now().to_rfc3339();
     state.db.upsert_item(&item).await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
+}
+
+/// Pre-generates missing first-frame JPEG thumbnails for all Movie and Episode items
+/// (either for a single library or across all libraries) so pages load instantly without
+/// on-demand extraction latency.
+pub async fn pregenerate_missing_thumbnails(state: &AppState, library_id: Option<&str>) -> usize {
+    let (items, _) = match state
+        .db
+        .query_items(&ItemQuery {
+            library_id: library_id.map(str::to_string),
+            include_item_types: vec!["Movie".to_string(), "Episode".to_string()],
+            limit: Some(100_000),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(_) => return 0,
+    };
+
+    let thumb_dir = state.data_dir.join("thumbs");
+    let _ = tokio::fs::create_dir_all(&thumb_dir).await;
+    let mut generated = 0usize;
+
+    for item in items {
+        let Some(ref path_str) = item.path else {
+            continue;
+        };
+        let norm_id = jf_db::normalize_id(&item.id);
+        let thumb_path = thumb_dir.join(format!("{norm_id}.jpg"));
+        if thumb_path.is_file() {
+            continue;
+        }
+        let video_path = FsPath::new(path_str);
+        if video_path.is_file() && jf_media::extract_thumbnail_jpeg(video_path, &thumb_path).await {
+            generated += 1;
+        }
+    }
+
+    if generated > 0 {
+        tracing::info!(
+            generated,
+            library_id = ?library_id,
+            "pre-generated first-frame video thumbnails"
+        );
+    }
+    generated
+}
+
+/// Refreshes metadata, TMDB/TVMaze artwork, cast portraits, and first-frame thumbnails
+/// for every item in a library (or across all libraries when `library_id` is `None`).
+pub async fn refresh_library_metadata(
+    state: &AppState,
+    library_id: Option<&str>,
+    full_refresh: bool,
+    replace_images: bool,
+) -> (usize, usize) {
+    let (items, _) = match state
+        .db
+        .query_items(&ItemQuery {
+            library_id: library_id.map(str::to_string),
+            include_item_types: vec![
+                "Series".to_string(),
+                "Season".to_string(),
+                "Movie".to_string(),
+                "Episode".to_string(),
+            ],
+            limit: Some(100_000),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(_) => return (0, 0),
+    };
+
+    let mut refreshed = 0usize;
+    let mut failed = 0usize;
+    for item in items {
+        match refresh_item_by_id(state, &item.id, full_refresh, replace_images).await {
+            Ok(()) => refreshed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    (refreshed, failed)
 }

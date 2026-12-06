@@ -2251,6 +2251,34 @@ fn render_libraries(
                 <button class="jf-btn jf-btn-outline" onclick={on_scan_all.clone()}>
                     {icons::refresh(16)}<span>{"Scan All Libraries"}</span>
                 </button>
+                <button
+                    class="jf-btn jf-btn-outline"
+                    onclick={Callback::from({
+                        let auth = auth.clone();
+                        let on_toast = on_toast.clone();
+                        move |_| {
+                            let auth = auth.clone();
+                            let on_toast = on_toast.clone();
+                            spawn_local(async move {
+                                match api::post_empty(
+                                    "/Library/VirtualFolders/RefreshMetadata?replaceAllMetadata=true&replaceAllImages=true",
+                                    Some(&auth.token),
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(_) => on_toast.emit(
+                                        "Metadata refresh & thumbnail generation started for all libraries"
+                                            .to_string(),
+                                    ),
+                                    Err(err) => on_toast.emit(format!("Refresh failed: {err}")),
+                                }
+                            });
+                        }
+                    })}
+                >
+                    {icons::refresh(16)}<span>{"Refresh All Metadata"}</span>
+                </button>
             </div>
 
             {
@@ -2379,6 +2407,31 @@ fn render_libraries(
                                 editing_lib.set(Some(lib_clone.clone()));
                             })
                         };
+                        let on_refresh_meta_lib = {
+                            let auth = auth.clone();
+                            let name_key = name_key.clone();
+                            let lib_menu_open = lib_menu_open.clone();
+                            let on_toast = on_toast.clone();
+                            Callback::from(move |e: MouseEvent| {
+                                e.stop_propagation();
+                                lib_menu_open.set(None);
+                                let auth = auth.clone();
+                                let name_key = name_key.clone();
+                                let on_toast = on_toast.clone();
+                                spawn_local(async move {
+                                    let url = format!(
+                                        "/Library/VirtualFolders/RefreshMetadata?name={}&replaceAllMetadata=true&replaceAllImages=true",
+                                        js_sys::encode_uri_component(&name_key)
+                                    );
+                                    match api::post_empty(&url, Some(&auth.token), None).await {
+                                        Ok(_) => on_toast.emit(format!(
+                                            "Metadata refresh & thumbnail generation started for {name_key}"
+                                        )),
+                                        Err(err) => on_toast.emit(format!("Refresh failed: {err}")),
+                                    }
+                                });
+                            })
+                        };
                         let on_remove_lib = {
                             let auth = auth.clone();
                             let name_key = name_key.clone();
@@ -2457,12 +2510,15 @@ fn render_libraries(
                                         {
                                             if is_menu {
                                                 html! {
-                                                    <div class="jf-user-menu" style="top:34px;right:0;min-width:160px;">
+                                                    <div class="jf-user-menu" style="top:34px;right:0;min-width:190px;">
                                                         <button class="jf-menu-item" onclick={open_modal}>
                                                             {icons::settings(16)}<span>{"Manage library"}</span>
                                                         </button>
                                                         <button class="jf-menu-item" onclick={on_scan_all.clone()}>
                                                             {icons::refresh(16)}<span>{"Scan library"}</span>
+                                                        </button>
+                                                        <button class="jf-menu-item" onclick={on_refresh_meta_lib}>
+                                                            {icons::refresh(16)}<span>{"Refresh all metadata"}</span>
                                                         </button>
                                                         <button class="jf-menu-item" onclick={on_remove_lib}>
                                                             {icons::delete_icon(16)}<span>{"Remove"}</span>

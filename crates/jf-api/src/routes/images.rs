@@ -52,6 +52,84 @@ pub fn routes() -> Router<AppState> {
             "/Items/{item_id}/Images/{image_type}/{image_index}",
             get(get_image_indexed),
         )
+        .route(
+            "/Items/{item_id}/Cast/{person_index}/Image",
+            get(get_cast_image),
+        )
+}
+
+/// Validates that a remote person portrait URL belongs strictly to TMDB or TVMaze image CDNs.
+pub fn is_allowed_cast_image_url(url: &str) -> bool {
+    url.starts_with("https://image.tmdb.org/") || url.starts_with("https://static.tvmaze.com/")
+}
+
+/// Downloads (once) and caches a Cast & Crew portrait under `{data_dir}/people/{hash}.jpg`,
+/// returning the local path on disk so it can be resized and served from `'self'`.
+pub async fn ensure_cached_person_image(
+    state: &AppState,
+    url: &str,
+) -> Option<(String, std::path::PathBuf)> {
+    if !is_allowed_cast_image_url(url) {
+        return None;
+    }
+    let hash = jf_model::stable_tag_hash(url);
+    let people_dir = state.data_dir.join("people");
+    let person_path = people_dir.join(format!("{hash}.jpg"));
+    if person_path.is_file() {
+        return Some((hash, person_path));
+    }
+    let neg_key = format!("person:{hash}");
+    if is_negatively_cached(&neg_key) {
+        return None;
+    }
+    let provider = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
+    let Some(bytes) = provider.download_image(url).await else {
+        mark_negatively_cached(neg_key);
+        return None;
+    };
+    let _ = tokio::fs::create_dir_all(&people_dir).await;
+    if tokio::fs::write(&person_path, &bytes).await.is_ok() {
+        return Some((hash, person_path));
+    }
+    None
+}
+
+async fn get_cast_image(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path((item_id, person_index)): Path<(String, usize)>,
+    headers: HeaderMap,
+    Query(q): Query<ImageQuery>,
+) -> Result<Response, ApiError> {
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let people: Vec<jf_metadata::TvMazeCastMember> =
+        serde_json::from_str(&item.people_json).unwrap_or_default();
+    let person = people
+        .get(person_index)
+        .ok_or_else(|| ApiError::NotFound("Cast member not found".to_string()))?;
+    let url = person
+        .image_url
+        .as_deref()
+        .ok_or_else(|| ApiError::NotFound("Cast member has no image".to_string()))?;
+
+    let (hash, person_path) = ensure_cached_person_image(&state, url)
+        .await
+        .ok_or_else(|| ApiError::NotFound("Cast image unavailable".to_string()))?;
+
+    serve_file_with_resize_cache(
+        &state,
+        &format!("person_{hash}"),
+        "Primary",
+        &person_path,
+        &headers,
+        &q,
+    )
+    .await
+    .ok_or_else(|| ApiError::NotFound("Cast image unavailable".to_string()))
 }
 
 /// Computes a lightweight metadata fingerprint (`len` + `mtime` nanos) so cache

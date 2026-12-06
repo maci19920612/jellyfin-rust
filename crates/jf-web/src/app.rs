@@ -1806,10 +1806,13 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     };
 
     let ends_at = format_item_ends_at(cur.run_time_ticks);
-    let people_to_show: &[PersonDto] = if !cur.people.is_empty() {
-        &cur.people
+    let (people_to_show, people_owner_id): (&[PersonDto], &str) = if !cur.people.is_empty() {
+        (&cur.people, cur.id.as_str())
     } else {
-        &inherited_people
+        (
+            &inherited_people,
+            cur.series_id.as_deref().unwrap_or(cur.id.as_str()),
+        )
     };
     let genres_to_show: &[String] = if !cur.genres.is_empty() {
         &cur.genres
@@ -2804,8 +2807,12 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             <div class="jf-cast-card">
                                                                 <div class={bg_cls}>
                                                                     {
-                                                                        if let Some(url) = &p.image_url {
-                                                                            html! { <img src={url.clone()} alt={p.name.clone()} loading="lazy" /> }
+                                                                        if p.image_url.is_some() {
+                                                                            let cast_src = format!(
+                                                                                "/Items/{}/Cast/{}/Image?maxWidth=240&quality=90&api_key={}",
+                                                                                people_owner_id, idx, props.auth.token
+                                                                            );
+                                                                            html! { <img src={cast_src} alt={p.name.clone()} loading="lazy" /> }
                                                                         } else {
                                                                             icons::person(52)
                                                                         }
