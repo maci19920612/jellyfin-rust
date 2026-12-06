@@ -96,7 +96,7 @@ fi
   --media-dir "$MEDIA_DIR" \
   --web-dir "$ROOT_DIR/crates/jf-web/dist" \
   --hwaccel "$HWACCEL" \
-  "${DLNA_ARGS[@]}" &
+  ${DLNA_ARGS[@]+"${DLNA_ARGS[@]}"} &
 SERVER_PID=$!
 
 cleanup() {
