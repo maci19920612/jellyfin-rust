@@ -125,7 +125,7 @@ pub fn app() -> Html {
     let Some(info) = (*public_info).clone() else {
         return html! {
             <div class="jf-auth-wrap">
-                <div style="color:#a8a8a8;">{"Connecting to Jellyfin..."}</div>
+                {icons::page_spinner("Connecting to Jellyfin")}
             </div>
         };
     };
@@ -772,6 +772,7 @@ fn scroll_row(node: &NodeRef, delta_x: f64) {
 
 #[function_component(HomeView)]
 fn home_view(props: &HomeProps) -> Html {
+    let loading = use_state(|| true);
     let views = use_state(Vec::<BaseItemDto>::new);
     let resume = use_state(Vec::<BaseItemDto>::new);
     let next_up = use_state(Vec::<BaseItemDto>::new);
@@ -785,12 +786,14 @@ fn home_view(props: &HomeProps) -> Html {
 
     {
         let auth = props.auth.clone();
+        let loading = loading.clone();
         let views = views.clone();
         let resume = resume.clone();
         let next_up = next_up.clone();
         let latest_movies = latest_movies.clone();
         let latest_shows = latest_shows.clone();
         use_effect_with(auth.user.id.clone(), move |_| {
+            loading.set(true);
             spawn_local(async move {
                 if let Ok(v) = api::fetch_views(&auth).await {
                     views.set(v);
@@ -807,9 +810,18 @@ fn home_view(props: &HomeProps) -> Html {
                 if let Ok(s) = api::fetch_latest_shows(&auth).await {
                     latest_shows.set(s);
                 }
+                loading.set(false);
             });
             || ()
         });
+    }
+
+    if *loading {
+        return html! {
+            <main class="jf-main">
+                {icons::page_spinner("Loading home")}
+            </main>
+        };
     }
 
     let sample_movie_id = latest_movies.first().map(|i| i.id.clone());
@@ -1193,6 +1205,7 @@ struct LibraryGridProps {
 
 #[function_component(LibraryGridView)]
 fn library_grid_view(props: &LibraryGridProps) -> Html {
+    let loading = use_state(|| true);
     let items = use_state(Vec::<BaseItemDto>::new);
     let filter = use_state(|| LibFilter::All);
     let sort = use_state(|| LibSort::NameAsc);
@@ -1203,15 +1216,27 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
     {
         let auth = props.auth.clone();
         let query = props.query.clone();
+        let loading = loading.clone();
         let items = items.clone();
         use_effect_with(query.clone(), move |_| {
+            loading.set(true);
+            items.set(Vec::new());
             spawn_local(async move {
                 if let Ok(res) = api::fetch_items(&auth, &query).await {
                     items.set(res.items);
                 }
+                loading.set(false);
             });
             || ()
         });
+    }
+
+    if *loading {
+        return html! {
+            <main class="jf-main">
+                {icons::page_spinner("Loading library")}
+            </main>
+        };
     }
 
     let mut filtered: Vec<BaseItemDto> = items
@@ -1680,7 +1705,11 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     }
 
     let Some(cur) = (*item).clone() else {
-        return html! { <main class="jf-main"><div style="color:#a8a8a8;">{"Loading..."}</div></main> };
+        return html! {
+            <main class="jf-main">
+                {icons::page_spinner("Loading item details")}
+            </main>
+        };
     };
 
     // Match official Jellyfin: on Episode Detail pages, the tall 2:3 left poster shows the
@@ -2834,28 +2863,34 @@ struct SearchProps {
 fn search_view(props: &SearchProps) -> Html {
     let term = use_state(String::new);
     let results = use_state(Vec::<BaseItemDto>::new);
+    let loading = use_state(|| false);
 
     let on_input = {
         let term = term.clone();
         let results = results.clone();
+        let loading = loading.clone();
         let auth = props.auth.clone();
         Callback::from(move |e: InputEvent| {
             let input: HtmlInputElement = e.target_unchecked_into();
             let val = input.value();
             term.set(val.clone());
             let results = results.clone();
+            let loading = loading.clone();
             let auth = auth.clone();
             spawn_local(async move {
                 if val.trim().is_empty() {
                     results.set(Vec::new());
+                    loading.set(false);
                     return;
                 }
+                loading.set(true);
                 if let Ok(res) =
                     api::fetch_items(&auth, &format!("Recursive=true&SearchTerm={val}&Limit=30"))
                         .await
                 {
                     results.set(res.items);
                 }
+                loading.set(false);
             });
         })
     };
@@ -2871,6 +2906,13 @@ fn search_view(props: &SearchProps) -> Html {
                     oninput={on_input}
                 />
             </div>
+            {
+                if *loading {
+                    icons::page_spinner("Searching")
+                } else {
+                    html! {}
+                }
+            }
             <div class="jf-poster-grid">
                 {
                     for results.iter().map(|item| {
@@ -2906,11 +2948,14 @@ fn live_tv_view(props: &AuthOnlyProps) -> Html {
     let channels = use_state(Vec::<LiveTvChannelDto>::new);
     let m3u_url = use_state(String::new);
     let reload = use_state(|| 0u32);
+    let loading = use_state(|| true);
 
     {
         let auth = props.auth.clone();
         let channels = channels.clone();
+        let loading = loading.clone();
         use_effect_with(*reload, move |_| {
+            loading.set(true);
             spawn_local(async move {
                 if let Ok(res) = api::get_json::<QueryResult<LiveTvChannelDto>>(
                     "/LiveTv/Channels",
@@ -2920,6 +2965,7 @@ fn live_tv_view(props: &AuthOnlyProps) -> Html {
                 {
                     channels.set(res.items);
                 }
+                loading.set(false);
             });
             || ()
         });
@@ -2951,6 +2997,14 @@ fn live_tv_view(props: &AuthOnlyProps) -> Html {
             });
         })
     };
+
+    if *loading {
+        return html! {
+            <main class="jf-main">
+                {icons::page_spinner("Loading Live TV")}
+            </main>
+        };
+    }
 
     html! {
         <main class="jf-main">
@@ -3004,11 +3058,14 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
     let groups = use_state(Vec::<SyncPlayGroupDto>::new);
     let name = use_state(|| "Watch Party".to_string());
     let reload = use_state(|| 0u32);
+    let loading = use_state(|| true);
 
     {
         let auth = props.auth.clone();
         let groups = groups.clone();
+        let loading = loading.clone();
         use_effect_with(*reload, move |_| {
+            loading.set(true);
             spawn_local(async move {
                 if let Ok(list) =
                     api::get_json::<Vec<SyncPlayGroupDto>>("/SyncPlay/List", Some(&auth.token))
@@ -3016,6 +3073,7 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                 {
                     groups.set(list);
                 }
+                loading.set(false);
             });
             || ()
         });
@@ -3041,6 +3099,14 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
             });
         })
     };
+
+    if *loading {
+        return html! {
+            <main class="jf-main">
+                {icons::page_spinner("Loading SyncPlay")}
+            </main>
+        };
+    }
 
     html! {
         <main class="jf-main">

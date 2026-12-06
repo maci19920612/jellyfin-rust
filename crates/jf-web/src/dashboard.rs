@@ -646,10 +646,12 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     let user_confirm_pw = use_state(String::new);
 
     let key_app = use_state(String::new);
+    let loading = use_state(|| true);
 
     // Load dashboard data
     {
         let auth = props.auth.clone();
+        let loading = loading.clone();
         let libraries = libraries.clone();
         let views = views.clone();
         let users = users.clone();
@@ -664,6 +666,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
         let admin_cfg = admin_cfg.clone();
         let tick = *reload_tick;
         use_effect_with(tick, move |_| {
+            loading.set(true);
             spawn_local(async move {
                 if let Ok(v) = api::get_json::<Vec<VirtualFolderDto>>(
                     "/Library/VirtualFolders",
@@ -795,6 +798,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                             .to_string(),
                     });
                 }
+                loading.set(false);
             });
             || ()
         });
@@ -1044,7 +1048,10 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
 
             <section class="jf-admin-content">
                 {
-                    match tab.as_str() {
+                    if *loading {
+                        icons::page_spinner("Loading dashboard")
+                    } else {
+                        match tab.as_str() {
                         "dashboard" => render_overview(
                             &server_display_name,
                             &props.server_info.version,
@@ -1129,6 +1136,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                             &on_shutdown_server,
                             &switch_tab,
                         ),
+                        }
                     }
                 }
             </section>

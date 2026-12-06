@@ -403,18 +403,22 @@ pub fn settings_view(props: &SettingsProps) -> Html {
 
     // Subtitle preview toggle
     let show_sub_preview = use_state(|| false);
+    let loading = use_state(|| true);
 
     {
         let auth = props.auth.clone();
         let prefs = prefs.clone();
         let libraries = libraries.clone();
+        let loading = loading.clone();
         use_effect_with(auth.user.id.clone(), move |_| {
+            loading.set(true);
             spawn_local(async move {
                 let loaded = fetch_user_prefs(&auth).await;
                 prefs.set(loaded);
                 if let Ok(views) = api::fetch_views(&auth).await {
                     libraries.set(views);
                 }
+                loading.set(false);
             });
             || ()
         });
@@ -443,6 +447,14 @@ pub fn settings_view(props: &SettingsProps) -> Html {
     };
 
     let section = props.section.as_deref();
+
+    if *loading && section.is_some() {
+        return html! {
+            <main class="jf-main">
+                {icons::page_spinner("Loading settings")}
+            </main>
+        };
+    }
 
     match section {
         None => render_hub(&props.auth, &props.on_navigate),
