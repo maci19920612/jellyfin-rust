@@ -6,7 +6,7 @@ use yew::prelude::*;
 
 use crate::api;
 use crate::icons;
-use crate::models::{BaseItemDto, MediaStreamDto, SessionAuth};
+use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectRatio {
@@ -370,6 +370,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let show_playback_info = use_state(|| false);
     let sub_offset_secs = use_state(|| 0.0_f64);
     let sub_cues = use_state(Vec::<VttCue>::new);
+    let media_segments = use_state(Vec::<MediaSegmentDto>::new);
+    let skipped_segment_ids = use_state(Vec::<String>::new);
+    let dismissed_segment_ids = use_state(Vec::<String>::new);
 
     let audio_idx = use_state(|| props.initial_audio_index);
     let subtitle_idx = use_state(|| {
@@ -502,6 +505,27 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     Some(&json!({ "ItemId": item_id, "PositionTicks": 0 })),
                 )
                 .await;
+            });
+            || ()
+        });
+    }
+
+    // Fetch Media Segments (Intro / Outro / Recap / Preview / Commercial) for Skip button & Auto Skip
+    {
+        let auth = props.auth.clone();
+        let item_id = props.item.id.clone();
+        let media_segments = media_segments.clone();
+        let skipped_segment_ids = skipped_segment_ids.clone();
+        let dismissed_segment_ids = dismissed_segment_ids.clone();
+        use_effect_with(item_id.clone(), move |_| {
+            skipped_segment_ids.set(Vec::new());
+            dismissed_segment_ids.set(Vec::new());
+            spawn_local(async move {
+                if let Ok(segs) = api::fetch_media_segments(&auth, &item_id).await {
+                    media_segments.set(segs);
+                } else {
+                    media_segments.set(Vec::new());
+                }
             });
             || ()
         });
@@ -962,6 +986,78 @@ pub fn video_player(props: &PlayerProps) -> Html {
         _ => props.item.name.clone(),
     };
 
+    let active_segment: Option<(MediaSegmentDto, &str)> = media_segments
+        .iter()
+        .find(|seg| {
+            let s = seg.start_secs();
+            let e = seg.end_secs();
+            e - s >= 2.0 && *current_time >= s && *current_time < e - 0.5
+        })
+        .and_then(|seg| {
+            let action = match seg.segment_type.as_str() {
+                "Intro" => user_prefs.segment_intro.as_str(),
+                "Outro" => user_prefs.segment_outro.as_str(),
+                "Recap" => user_prefs.segment_recap.as_str(),
+                "Preview" => user_prefs.segment_preview.as_str(),
+                "Commercial" => user_prefs.segment_commercial.as_str(),
+                _ => "None",
+            };
+            if action == "None" {
+                None
+            } else {
+                Some((seg.clone(), action))
+            }
+        });
+
+    let skip_segment_action = {
+        let seek_to = seek_to.clone();
+        let jump_to_episode = jump_to_episode.clone();
+        let skipped_segment_ids = skipped_segment_ids.clone();
+        let next_ep_id = next_episode.as_ref().map(|(id, _)| id.clone());
+        let dur = *duration_secs;
+        Callback::from(move |seg: MediaSegmentDto| {
+            let mut next_skipped = (*skipped_segment_ids).clone();
+            if !next_skipped.contains(&seg.id) {
+                next_skipped.push(seg.id.clone());
+                skipped_segment_ids.set(next_skipped);
+            }
+            let end_s = seg.end_secs();
+            if seg.segment_type == "Outro"
+                && dur > 0.0
+                && end_s >= dur - 5.0
+                && let Some(nid) = next_ep_id.clone()
+            {
+                jump_to_episode.emit(nid);
+            } else {
+                seek_to.emit(end_s);
+            }
+        })
+    };
+
+    // Auto-skip segments configured as "Auto Skip" (once per segment ID)
+    {
+        let active_auto = active_segment
+            .as_ref()
+            .filter(|(seg, act)| *act == "Auto Skip" && !skipped_segment_ids.contains(&seg.id))
+            .map(|(seg, _)| seg.clone());
+        let skip_segment_action = skip_segment_action.clone();
+        use_effect_with(active_auto, move |maybe_seg| {
+            if let Some(seg) = maybe_seg.clone() {
+                skip_segment_action.emit(seg);
+            }
+            || ()
+        });
+    }
+
+    let ask_skip_segment: Option<MediaSegmentDto> = active_segment
+        .as_ref()
+        .filter(|(seg, act)| {
+            *act == "Ask To Skip"
+                && !dismissed_segment_ids.contains(&seg.id)
+                && !skipped_segment_ids.contains(&seg.id)
+        })
+        .map(|(seg, _)| seg.clone());
+
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let ends_at = format_ends_at(remaining);
@@ -1151,8 +1247,54 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 }
                             </div>
                         }
+                                    } else {
+                                        html! {}
+                                    }
+                                } else {
+                                    html! {}
+                                }
+                            }
+
+            {
+                if let Some(seg) = ask_skip_segment {
+                    let seg_for_skip = seg.clone();
+                    let seg_id_dismiss = seg.id.clone();
+                    let skip_cb = skip_segment_action.clone();
+                    let dismissed = dismissed_segment_ids.clone();
+                    let is_next_ep = seg.segment_type == "Outro"
+                        && *duration_secs > 0.0
+                        && seg.end_secs() >= *duration_secs - 5.0
+                        && next_episode.is_some();
+                    let label = if is_next_ep {
+                        "Next Episode".to_string()
                     } else {
-                        html! {}
+                        format!("Skip {}", seg.segment_type)
+                    };
+                    html! {
+                        <div class={classes!("jf-skip-segment-wrap", (*osd_visible).then_some("jf-skip-osd-visible"))}>
+                            <button
+                                class="jf-skip-segment-btn"
+                                onclick={Callback::from(move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    skip_cb.emit(seg_for_skip.clone());
+                                })}
+                            >
+                                <span>{label}</span>
+                                {icons::skip_next(18)}
+                            </button>
+                            <button
+                                class="jf-skip-segment-dismiss"
+                                title="Dismiss"
+                                onclick={Callback::from(move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    let mut next = (*dismissed).clone();
+                                    if !next.contains(&seg_id_dismiss) {
+                                        next.push(seg_id_dismiss.clone());
+                                        dismissed.set(next);
+                                    }
+                                })}
+                            >{"×"}</button>
+                        </div>
                     }
                 } else {
                     html! {}

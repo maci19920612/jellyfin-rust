@@ -309,6 +309,31 @@ pub struct QueryResult<T> {
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
+pub struct MediaSegmentDto {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub item_id: String,
+    #[serde(rename = "Type", default)]
+    pub segment_type: String,
+    #[serde(default)]
+    pub start_ticks: i64,
+    #[serde(default)]
+    pub end_ticks: i64,
+}
+
+impl MediaSegmentDto {
+    pub fn start_secs(&self) -> f64 {
+        (self.start_ticks as f64 / 10_000_000.0).max(0.0)
+    }
+
+    pub fn end_secs(&self) -> f64 {
+        (self.end_ticks as f64 / 10_000_000.0).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
 pub struct VirtualFolderDto {
     pub name: String,
     #[serde(default)]

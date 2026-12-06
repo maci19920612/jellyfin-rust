@@ -33,7 +33,10 @@ pub fn routes() -> Router<AppState> {
         .route("/Persons", get(list_persons))
         .route("/Artists", get(list_artists))
         .route("/Artists/AlbumArtists", get(list_artists))
-        .route("/MediaSegments/{item_id}", get(media_segments))
+        .route(
+            "/MediaSegments/{item_id}",
+            get(media_segments).post(set_media_segments),
+        )
         .route("/Audio/{item_id}/Lyrics", get(item_lyrics))
         .route("/Playlists", post(create_playlist))
         .route("/Playlists/{playlist_id}/Items", get(get_playlist_items).post(add_playlist_items))
@@ -532,18 +535,162 @@ async fn list_artists(
     }))
 }
 
+fn classify_chapter_segment_type(name: &str, start_ticks: i64, runtime_ticks: Option<i64>) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    if lower.contains("previously on") || words.contains(&"recap") {
+        return Some("Recap");
+    }
+    if lower.contains("next time")
+        || lower.contains("sneak peek")
+        || lower.contains("coming up")
+        || words.contains(&"preview")
+    {
+        return Some("Preview");
+    }
+    if words.contains(&"commercial") || lower.contains("ad break") || words.contains(&"sponsor") {
+        return Some("Commercial");
+    }
+    let is_intro_name = words.contains(&"intro")
+        || words.contains(&"opening")
+        || words.contains(&"op")
+        || lower.contains("opening credits")
+        || lower.contains("title sequence")
+        || words.contains(&"theme");
+    if is_intro_name {
+        let in_first_half = runtime_ticks
+            .filter(|&rt| rt > 0)
+            .map(|rt| start_ticks <= rt / 2)
+            .unwrap_or(true);
+        if in_first_half {
+            return Some("Intro");
+        }
+    }
+    let is_outro_name = words.contains(&"outro")
+        || words.contains(&"ending")
+        || words.contains(&"ed")
+        || words.contains(&"credits")
+        || lower.contains("end credits")
+        || words.contains(&"closing");
+    if is_outro_name {
+        let in_second_half = runtime_ticks
+            .filter(|&rt| rt > 0)
+            .map(|rt| start_ticks >= rt / 2)
+            .unwrap_or(true);
+        if in_second_half {
+            return Some("Outro");
+        }
+    }
+    None
+}
+
+/// Derives Jellyfin `MediaSegmentDto` entries (Intro, Outro, Recap, Preview, Commercial)
+/// from embedded MKV/MP4 chapter markers when no explicit DB segments are stored.
+pub fn derive_segments_from_chapters(item: &jf_db::ItemRow) -> Vec<MediaSegmentDto> {
+    let chapters = item.chapters();
+    if chapters.is_empty() {
+        return Vec::new();
+    }
+    let runtime = item.runtime_ticks;
+    let mut segments = Vec::new();
+    for (idx, ch) in chapters.iter().enumerate() {
+        let Some(seg_type) = classify_chapter_segment_type(&ch.name, ch.start_position_ticks, runtime) else {
+            continue;
+        };
+        let end_ticks = chapters
+            .get(idx + 1)
+            .map(|next| next.start_position_ticks)
+            .or(runtime)
+            .unwrap_or(ch.start_position_ticks + 90 * 10_000_000);
+        if end_ticks > ch.start_position_ticks + 10_000_000 {
+            segments.push(MediaSegmentDto {
+                id: format!("{}-ch-{idx}", item.id),
+                item_id: item.id.clone(),
+                segment_type: seg_type.to_string(),
+                start_ticks: ch.start_position_ticks,
+                end_ticks,
+            });
+        }
+    }
+    segments
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SetMediaSegmentInput {
+    #[serde(rename = "Type", alias = "type", alias = "segmentType")]
+    segment_type: String,
+    #[serde(alias = "startTicks")]
+    start_ticks: i64,
+    #[serde(alias = "endTicks")]
+    end_ticks: i64,
+}
+
 async fn media_segments(
     _auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueryResult<MediaSegmentDto>>, ApiError> {
-    let items = state.db.list_media_segments(&item_id).await?;
+    let mut items = state.db.list_media_segments(&item_id).await?;
+    if items.is_empty()
+        && let Some(item) = state.db.get_item_by_id(&item_id).await?
+    {
+        items = derive_segments_from_chapters(&item);
+    }
     let total = items.len() as i64;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,
         start_index: 0,
     }))
+}
+
+async fn set_media_segments(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Json(body): Json<Vec<SetMediaSegmentInput>>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let _ = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let mut normalized = Vec::with_capacity(body.len());
+    for s in body {
+        let seg_type = match s.segment_type.trim().to_ascii_lowercase().as_str() {
+            "intro" => "Intro",
+            "outro" => "Outro",
+            "recap" => "Recap",
+            "preview" => "Preview",
+            "commercial" => "Commercial",
+            _ => continue,
+        };
+        if s.end_ticks > s.start_ticks && s.start_ticks >= 0 {
+            normalized.push(MediaSegmentDto {
+                id: jf_db::new_id(),
+                item_id: jf_db::normalize_id(&item_id),
+                segment_type: seg_type.to_string(),
+                start_ticks: s.start_ticks,
+                end_ticks: s.end_ticks,
+            });
+        }
+    }
+    state
+        .db
+        .replace_media_segments(&item_id, &normalized)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn item_lyrics(
@@ -676,4 +823,67 @@ async fn add_collection_items(
     }
     state.db.update_collection_items(&col.id, &ids).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jf_db::{ChapterInfo, ItemRow};
+
+    #[test]
+    fn derives_intro_outro_recap_and_preview_from_chapters() {
+        let chapters = vec![
+            ChapterInfo { start_position_ticks: 0, name: "Previously On".into() },
+            ChapterInfo { start_position_ticks: 30 * 10_000_000, name: "Opening Credits".into() },
+            ChapterInfo { start_position_ticks: 120 * 10_000_000, name: "Part 1".into() },
+            ChapterInfo { start_position_ticks: 1300 * 10_000_000, name: "End Credits".into() },
+            ChapterInfo { start_position_ticks: 1400 * 10_000_000, name: "Next Time".into() },
+        ];
+        let item = ItemRow {
+            id: "ep1".into(),
+            parent_id: None,
+            library_id: "lib1".into(),
+            item_type: "Episode".into(),
+            name: "Ep 1".into(),
+            sort_name: "ep 1".into(),
+            original_title: None,
+            overview: None,
+            path: None,
+            container: None,
+            production_year: None,
+            premiere_date: None,
+            index_number: Some(1),
+            parent_index_number: Some(1),
+            series_id: None,
+            series_name: None,
+            season_id: None,
+            album_id: None,
+            album_name: None,
+            artist_names_json: "[]".into(),
+            genres_json: "[]".into(),
+            studios_json: "[]".into(),
+            people_json: "[]".into(),
+            chapters_json: serde_json::to_string(&chapters).unwrap(),
+            community_rating: None,
+            official_rating: None,
+            runtime_ticks: Some(1440 * 10_000_000),
+            media_streams_json: "[]".into(),
+            size_bytes: None,
+            date_created: String::new(),
+            date_modified: String::new(),
+        };
+
+        let segs = derive_segments_from_chapters(&item);
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0].segment_type, "Recap");
+        assert_eq!(segs[0].end_ticks, 30 * 10_000_000);
+        assert_eq!(segs[1].segment_type, "Intro");
+        assert_eq!(segs[1].start_ticks, 30 * 10_000_000);
+        assert_eq!(segs[1].end_ticks, 120 * 10_000_000);
+        assert_eq!(segs[2].segment_type, "Outro");
+        assert_eq!(segs[2].start_ticks, 1300 * 10_000_000);
+        assert_eq!(segs[2].end_ticks, 1400 * 10_000_000);
+        assert_eq!(segs[3].segment_type, "Preview");
+        assert_eq!(segs[3].end_ticks, 1440 * 10_000_000);
+    }
 }

@@ -350,6 +350,15 @@ pub async fn fetch_playback_info(
     .await
 }
 
+pub async fn fetch_media_segments(
+    auth: &SessionAuth,
+    item_id: &str,
+) -> Result<Vec<MediaSegmentDto>, String> {
+    let q: QueryResult<MediaSegmentDto> =
+        get_json(&format!("/MediaSegments/{item_id}"), Some(&auth.token)).await?;
+    Ok(q.items)
+}
+
 pub async fn toggle_favorite(auth: &SessionAuth, item_id: &str, current: bool) -> Result<(), String> {
     let url = format!("/Users/{}/FavoriteItems/{item_id}", auth.user.id);
     if current {
