@@ -2,19 +2,20 @@
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build the pure-Rust WebAssembly frontend (crates/jf-web)
+# Runs natively on BUILDPLATFORM since WASM output is architecture-independent.
 # ---------------------------------------------------------------------------
-FROM rust:1-trixie AS web-builder
+FROM --platform=$BUILDPLATFORM rust:1-trixie AS web-builder
 
-ARG TARGETARCH
+ARG BUILDARCH
 ARG TRUNK_VERSION=0.21.14
 
 WORKDIR /app/crates/jf-web
 
 RUN rustup target add wasm32-unknown-unknown \
-    && case "${TARGETARCH}" in \
+    && case "${BUILDARCH}" in \
         arm64) TRUNK_TARGET="aarch64-unknown-linux-gnu" ;; \
         amd64) TRUNK_TARGET="x86_64-unknown-linux-gnu" ;; \
-        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+        *) echo "Unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
     esac \
     && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${TRUNK_TARGET}.tar.gz" \
         | tar -xz -C /usr/local/bin trunk \
