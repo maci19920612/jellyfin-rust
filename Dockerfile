@@ -5,10 +5,20 @@
 # ---------------------------------------------------------------------------
 FROM rust:1-trixie AS web-builder
 
+ARG TARGETARCH
+ARG TRUNK_VERSION=0.21.14
+
 WORKDIR /app/crates/jf-web
 
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install --locked trunk
+    && case "${TARGETARCH}" in \
+        arm64) TRUNK_TARGET="aarch64-unknown-linux-gnu" ;; \
+        amd64) TRUNK_TARGET="x86_64-unknown-linux-gnu" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${TRUNK_TARGET}.tar.gz" \
+        | tar -xz -C /usr/local/bin trunk \
+    && trunk --version
 
 COPY crates/jf-web/ ./
 RUN trunk build --release
@@ -28,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libswscale-dev \
         libswresample-dev \
         libavfilter-dev \
+        libavdevice-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -52,6 +63,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libswscale8 \
         libswresample5 \
         libavfilter10 \
+        libavdevice61 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 jellyfin \
