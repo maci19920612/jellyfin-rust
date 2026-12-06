@@ -1,0 +1,13 @@
+.git
+.gitignore
+.cargo
+.DS_Store
+target
+crates/jf-web/target
+crates/jf-web/dist
+app_data
+data
+media
+*.db
+*.db-shm
+*.db-wal

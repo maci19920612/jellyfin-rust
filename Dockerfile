@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1.7
+
+# ---------------------------------------------------------------------------
+# Stage 1: Build the pure-Rust WebAssembly frontend (crates/jf-web)
+# ---------------------------------------------------------------------------
+FROM rust:1-trixie AS web-builder
+
+WORKDIR /app/crates/jf-web
+
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install --locked trunk
+
+COPY crates/jf-web/ ./
+RUN trunk build --release
+
+# ---------------------------------------------------------------------------
+# Stage 2: Build the native jf-server binary linked against libav* (FFmpeg 7)
+# ---------------------------------------------------------------------------
+FROM rust:1-trixie AS server-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config \
+        clang \
+        libclang-dev \
+        libavformat-dev \
+        libavcodec-dev \
+        libavutil-dev \
+        libswscale-dev \
+        libswresample-dev \
+        libavfilter-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY crates ./crates
+
+RUN cargo build --release --bin jf-server
+
+# ---------------------------------------------------------------------------
+# Stage 3: Minimal Debian Trixie runtime with native libav* shared libraries
+# ---------------------------------------------------------------------------
+FROM debian:trixie-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libavformat61 \
+        libavcodec61 \
+        libavutil59 \
+        libswscale8 \
+        libswresample5 \
+        libavfilter10 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 jellyfin \
+    && useradd --uid 1000 --gid 1000 --home-dir /config --shell /usr/sbin/nologin jellyfin \
+    && mkdir -p /config /media /usr/share/jellyfin-web \
+    && chown -R jellyfin:jellyfin /config /usr/share/jellyfin-web
+
+COPY --from=server-builder /app/target/release/jf-server /usr/local/bin/jf-server
+COPY --from=web-builder /app/crates/jf-web/dist /usr/share/jellyfin-web
+
+ENV JF_HOST=0.0.0.0 \
+    JF_PORT=8096 \
+    JF_DATA_DIR=/config \
+    JF_MEDIA_DIR=/media \
+    JF_WEB_DIR=/usr/share/jellyfin-web \
+    JF_HWACCEL=none \
+    RUST_LOG=info,tower_http=info,sqlx=warn
+
+EXPOSE 8096/tcp
+EXPOSE 1900/udp
+
+VOLUME ["/config", "/media"]
+
+USER jellyfin
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -sf http://127.0.0.1:8096/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/jf-server"]

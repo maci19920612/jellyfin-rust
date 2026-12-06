@@ -1,0 +1,27 @@
+services:
+  jellyfin-rust:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: jellyfin-rust:latest
+    container_name: jellyfin-rust
+    restart: unless-stopped
+    ports:
+      - "${JF_PORT:-8096}:8096"
+    environment:
+      JF_HOST: "0.0.0.0"
+      JF_PORT: "8096"
+      JF_DATA_DIR: "/config"
+      JF_MEDIA_DIR: "/media"
+      JF_WEB_DIR: "/usr/share/jellyfin-web"
+      JF_HWACCEL: "${JF_HWACCEL:-none}"
+      JF_TMDB_API_KEY: "${JF_TMDB_API_KEY:-}"
+      RUST_LOG: "${RUST_LOG:-info,tower_http=info,sqlx=warn}"
+    volumes:
+      # Writable appData volume (SQLite DB, resized image cache, transcodes, plugins, metadata)
+      - "${JF_APP_DATA_DIR:-./app_data}:/config"
+      # Read-only media volume exposed to the library directory chooser
+      - "${JF_MEDIA_DIR:-~/Downloads}:/media:ro"
+    # Uncomment for Linux Intel/AMD VAAPI hardware transcoding (set JF_HWACCEL=vaapi):
+    # devices:
+    #   - /dev/dri:/dev/dri
