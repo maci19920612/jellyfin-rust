@@ -254,21 +254,472 @@ fn clean_subtitle_text(raw: &str) -> String {
         .to_string()
 }
 
+/// Decodes raw subtitle bytes supporting UTF-8 (with or without BOM),
+/// UTF-16 LE/BE with BOM, and Windows-1252 / ISO-8859-1 fallback.
+pub fn decode_subtitle_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    // ISO-8859-1 / Latin-1 fallback (never fails on legacy non-UTF-8 subtitle files)
+    bytes.iter().map(|&b| b as char).collect()
+}
+
+/// Applies a user-selected vertical subtitle position (`"top"` or `"bottom"`)
+/// to every WebVTT cue by injecting/replacing the `line:` cue setting.
+pub fn apply_vtt_position(vtt: &str, position: &str) -> String {
+    let line_setting = match position.trim().to_ascii_lowercase().as_str() {
+        "top" => "line:6%",
+        "bottom" => "line:90%",
+        _ => return vtt.to_string(),
+    };
+    let normalized = vtt.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len() + 64);
+    for line in normalized.lines() {
+        if line.contains("-->")
+            && let Some((lhs, rhs_full)) = line.split_once("-->")
+        {
+            let rhs_trimmed = rhs_full.trim();
+            let mut parts = rhs_trimmed.split_whitespace();
+            if let Some(end_ts) = parts.next() {
+                let other_settings: Vec<&str> = parts
+                    .filter(|tok| !tok.to_ascii_lowercase().starts_with("line:"))
+                    .collect();
+                out.push_str(lhs.trim());
+                out.push_str(" --> ");
+                out.push_str(end_ts);
+                out.push(' ');
+                out.push_str(line_setting);
+                for s in other_settings {
+                    out.push(' ');
+                    out.push_str(s);
+                }
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+/// Converts ASS / SSA subtitle files (`[Events]` `Dialogue:` lines) to WebVTT.
+pub fn convert_ass_to_vtt(raw: &str) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    let mut start_idx = 1usize;
+    let mut end_idx = 2usize;
+    let mut text_idx = 9usize;
+
+    for line in raw.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Format:") {
+            let cols: Vec<String> = rest
+                .split(',')
+                .map(|c| c.trim().to_ascii_lowercase())
+                .collect();
+            if let Some(i) = cols.iter().position(|c| c == "start") {
+                start_idx = i;
+            }
+            if let Some(i) = cols.iter().position(|c| c == "end") {
+                end_idx = i;
+            }
+            if let Some(i) = cols.iter().position(|c| c == "text") {
+                text_idx = i;
+            }
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("Dialogue:") else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.splitn(text_idx + 1, ',').collect();
+        if fields.len() <= text_idx {
+            continue;
+        }
+        let Some(start) = parse_vtt_ts(fields[start_idx].trim()) else {
+            continue;
+        };
+        let Some(end) = parse_vtt_ts(fields[end_idx].trim()) else {
+            continue;
+        };
+        let text = clean_subtitle_text(fields[text_idx]);
+        if text.is_empty() || end <= start {
+            continue;
+        }
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_ts(start),
+            format_vtt_ts(end),
+            text
+        ));
+    }
+    out
+}
+
+/// Converts YouTube `.sbv` (`H:MM:SS.mmm,H:MM:SS.mmm`) subtitles to WebVTT.
+pub fn convert_sbv_to_vtt(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut out = String::from("WEBVTT\n\n");
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block.lines().collect();
+        let Some(first) = lines.first() else {
+            continue;
+        };
+        let Some((lhs, rhs)) = first.split_once(',') else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (parse_vtt_ts(lhs.trim()), parse_vtt_ts(rhs.trim())) else {
+            continue;
+        };
+        let text = lines[1..].join("\n").trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_ts(start),
+            format_vtt_ts(end),
+            text
+        ));
+    }
+    out
+}
+
+/// Converts MicroDVD (`{start}{end}text`) or SubViewer (`HH:MM:SS.cc,HH:MM:SS.cc`) `.sub` files to WebVTT.
+pub fn convert_sub_to_vtt(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut out = String::from("WEBVTT\n\n");
+
+    let is_microdvd = normalized
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .is_some_and(|l| l.starts_with('{') && l.contains("}{"));
+
+    if is_microdvd {
+        let mut fps = 23.976_f64;
+        for line in normalized.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed.strip_prefix('{') else {
+                continue;
+            };
+            let Some((s_str, rest2)) = rest.split_once("}{") else {
+                continue;
+            };
+            let Some((e_str, text_raw)) = rest2.split_once('}') else {
+                continue;
+            };
+            let (Ok(sf), Ok(ef)) = (s_str.parse::<u64>(), e_str.parse::<u64>()) else {
+                continue;
+            };
+            if sf <= 1 && ef <= 1 {
+                if let Ok(parsed_fps) = text_raw.trim().parse::<f64>()
+                    && (10.0..=120.0).contains(&parsed_fps)
+                {
+                    fps = parsed_fps;
+                    continue;
+                }
+            }
+            let text = clean_subtitle_text(&text_raw.replace('|', "\n"));
+            if text.is_empty() || ef <= sf {
+                continue;
+            }
+            out.push_str(&format!(
+                "{} --> {}\n{}\n\n",
+                format_vtt_ts(sf as f64 / fps),
+                format_vtt_ts(ef as f64 / fps),
+                text
+            ));
+        }
+        return out;
+    }
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.len() < 2 {
+            continue;
+        }
+        let Some((lhs, rhs)) = lines[0].split_once(',') else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (parse_vtt_ts(lhs.trim()), parse_vtt_ts(rhs.trim())) else {
+            continue;
+        };
+        let text = lines[1..]
+            .join("\n")
+            .replace("[br]", "\n")
+            .replace("[BR]", "\n");
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_ts(start),
+            format_vtt_ts(end),
+            text
+        ));
+    }
+    out
+}
+
+/// Converts SAMI (`.smi` / `.sami`) subtitles to WebVTT.
+pub fn convert_sami_to_vtt(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let lower = normalized.to_ascii_lowercase();
+    let mut cues: Vec<(f64, String)> = Vec::new();
+
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<sync") {
+        let tag_start = pos + rel;
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + tag_end_rel;
+        let tag = &lower[tag_start..tag_end];
+        let start_ms = tag.split("start=").nth(1).and_then(|rest| {
+            let digits: String = rest
+                .trim_start_matches(['"', '\'', ' '])
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<u64>().ok()
+        });
+
+        let body_start = tag_end + 1;
+        let next_sync = lower[body_start..]
+            .find("<sync")
+            .map(|r| body_start + r)
+            .unwrap_or(normalized.len());
+
+        if let Some(ms) = start_ms {
+            let body_raw = &normalized[body_start..next_sync];
+            let with_breaks = body_raw
+                .replace("<br>", "\n")
+                .replace("<BR>", "\n")
+                .replace("<br/>", "\n")
+                .replace("<br />", "\n");
+            let text = strip_html_tags(&with_breaks)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            cues.push((ms as f64 / 1000.0, text));
+        }
+        pos = next_sync;
+    }
+
+    let mut out = String::from("WEBVTT\n\n");
+    for i in 0..cues.len() {
+        let (start, ref text) = cues[i];
+        if text.is_empty() {
+            continue;
+        }
+        let end = cues
+            .get(i + 1)
+            .map(|(next_start, _)| *next_start)
+            .unwrap_or(start + 4.0)
+            .max(start + 0.5);
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_ts(start),
+            format_vtt_ts(end),
+            text
+        ));
+    }
+    out
+}
+
+fn parse_ttml_ts(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix("ms") {
+        return v.trim().parse::<f64>().ok().map(|ms| ms / 1000.0);
+    }
+    if let Some(v) = s.strip_suffix('s') {
+        return v.trim().parse::<f64>().ok();
+    }
+    if let Some(v) = s.strip_suffix('t') {
+        return v.trim().parse::<f64>().ok().map(|t| t / 10_000_000.0);
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() == 4 {
+        let h: f64 = parts[0].parse().ok()?;
+        let m: f64 = parts[1].parse().ok()?;
+        let sec: f64 = parts[2].parse().ok()?;
+        let frames: f64 = parts[3].parse().ok()?;
+        return Some(h * 3600.0 + m * 60.0 + sec + frames / 24.0);
+    }
+    parse_vtt_ts(s)
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    if let Some(idx) = tag.find(&needle) {
+        let rest = &tag[idx + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    let needle_sq = format!("{attr}='");
+    if let Some(idx) = tag.find(&needle_sq) {
+        let rest = &tag[idx + needle_sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+/// Converts TTML / DFXP (`.ttml` / `.dfxp`) XML subtitles to WebVTT.
+pub fn convert_ttml_to_vtt(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let lower = normalized.to_ascii_lowercase();
+    let mut out = String::from("WEBVTT\n\n");
+
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<p ") {
+        let p_start = pos + rel;
+        let Some(tag_end_rel) = lower[p_start..].find('>') else {
+            break;
+        };
+        let tag_end = p_start + tag_end_rel;
+        let tag_str = &normalized[p_start..tag_end];
+        let body_start = tag_end + 1;
+        let Some(p_close_rel) = lower[body_start..].find("</p>") else {
+            break;
+        };
+        let body_end = body_start + p_close_rel;
+
+        if let Some(begin_s) = extract_xml_attr(tag_str, "begin")
+            && let Some(start) = parse_ttml_ts(&begin_s)
+        {
+            let end = extract_xml_attr(tag_str, "end")
+                .and_then(|e| parse_ttml_ts(&e))
+                .or_else(|| {
+                    extract_xml_attr(tag_str, "dur")
+                        .and_then(|d| parse_ttml_ts(&d))
+                        .map(|d| start + d)
+                })
+                .unwrap_or(start + 3.0);
+            let body = normalized[body_start..body_end]
+                .replace("<br/>", "\n")
+                .replace("<br />", "\n")
+                .replace("<br>", "\n");
+            let text = strip_html_tags(&body)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() && end > start {
+                out.push_str(&format!(
+                    "{} --> {}\n{}\n\n",
+                    format_vtt_ts(start),
+                    format_vtt_ts(end),
+                    text
+                ));
+            }
+        }
+        pos = body_end + 4;
+    }
+    out
+}
+
+/// Converts LRC (`[MM:SS.xx]Text`) timestamped subtitles/lyrics to WebVTT.
+pub fn convert_lrc_to_vtt(raw: &str) -> String {
+    let mut cues: Vec<(f64, String)> = Vec::new();
+    for line in raw.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            continue;
+        };
+        let Some((ts_str, text)) = rest.split_once(']') else {
+            continue;
+        };
+        let Some(start) = parse_vtt_ts(ts_str.trim()) else {
+            continue;
+        };
+        let text = text.trim().to_string();
+        if !text.is_empty() {
+            cues.push((start, text));
+        }
+    }
+    let mut out = String::from("WEBVTT\n\n");
+    for i in 0..cues.len() {
+        let (start, ref text) = cues[i];
+        let end = cues
+            .get(i + 1)
+            .map(|(next_s, _)| *next_s)
+            .unwrap_or(start + 4.0)
+            .max(start + 0.5);
+        out.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_ts(start),
+            format_vtt_ts(end),
+            text
+        ));
+    }
+    out
+}
+
 pub async fn load_external_subtitle_vtt(path: &Path) -> Result<String, SubtitleError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if ext == "vtt" {
-        let raw = tokio::fs::read_to_string(path).await?;
-        return Ok(sanitize_vtt(&raw));
+    if ext == "mks" {
+        return extract_embedded_subtitle_vtt(path, 0).await;
     }
-    if ext == "srt" {
-        let raw = tokio::fs::read_to_string(path).await?;
-        return Ok(convert_srt_to_vtt(&raw));
+    let bytes = tokio::fs::read(path).await?;
+    let raw = decode_subtitle_bytes(&bytes);
+    match ext.as_str() {
+        "vtt" => Ok(sanitize_vtt(&raw)),
+        "srt" => Ok(convert_srt_to_vtt(&raw)),
+        "ass" | "ssa" => Ok(convert_ass_to_vtt(&raw)),
+        "sbv" => Ok(convert_sbv_to_vtt(&raw)),
+        "sub" => Ok(convert_sub_to_vtt(&raw)),
+        "smi" | "sami" => Ok(convert_sami_to_vtt(&raw)),
+        "ttml" | "dfxp" => Ok(convert_ttml_to_vtt(&raw)),
+        "lrc" => Ok(convert_lrc_to_vtt(&raw)),
+        _ => extract_embedded_subtitle_vtt(path, 0).await,
     }
-    extract_embedded_subtitle_vtt(path, 0).await
 }
 
 pub async fn extract_embedded_subtitle_vtt(
@@ -286,12 +737,15 @@ fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String,
     let mut ictx = ffmpeg::format::input(media_path)
         .map_err(|e| SubtitleError::ExtractionFailed(e.to_string()))?;
 
-    let time_base = {
+    let (time_base, codec_id) = {
         let stream = ictx
             .stream(stream_index as usize)
             .ok_or(SubtitleError::NotFound)?;
         let tb = stream.time_base();
-        tb.numerator() as f64 / tb.denominator().max(1) as f64
+        (
+            tb.numerator() as f64 / tb.denominator().max(1) as f64,
+            stream.parameters().id(),
+        )
     };
 
     let video_start_secs = ictx
@@ -325,7 +779,21 @@ fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String,
         let Some(data) = packet.data() else {
             continue;
         };
-        let text = clean_subtitle_text(&String::from_utf8_lossy(data));
+        let raw_text = if codec_id == ffmpeg::codec::Id::MOV_TEXT && data.len() >= 2 {
+            let text_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+            let slice = data.get(2..2 + text_len).unwrap_or(&data[2..]);
+            String::from_utf8_lossy(slice).into_owned()
+        } else {
+            let s = String::from_utf8_lossy(data).into_owned();
+            if matches!(codec_id, ffmpeg::codec::Id::ASS | ffmpeg::codec::Id::SSA)
+                && !s.starts_with("Dialogue:")
+            {
+                s.splitn(9, ',').nth(8).unwrap_or(&s).to_string()
+            } else {
+                s
+            }
+        };
+        let text = clean_subtitle_text(&raw_text);
         if text.is_empty() {
             continue;
         }
@@ -370,5 +838,48 @@ mod tests {
         assert!(!shifted.contains("Before seek"));
         assert!(shifted.contains("00:00:00.000 --> 00:00:02.500\nSpanning seek"));
         assert!(shifted.contains("00:00:10.000 --> 00:00:14.250\nAfter seek"));
+    }
+
+    #[test]
+    fn converts_all_popular_subtitle_formats_and_positions() {
+        let ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.50,0:00:04.25,Default,,0,0,0,,{\\an8}Hello\\NWorld\n";
+        let ass_vtt = convert_ass_to_vtt(ass);
+        assert!(ass_vtt.contains("00:00:01.500 --> 00:00:04.250\nHello\nWorld"));
+
+        let sbv = "0:00:02.000,0:00:05.500\nYouTube line\n\n";
+        let sbv_vtt = convert_sbv_to_vtt(sbv);
+        assert!(sbv_vtt.contains("00:00:02.000 --> 00:00:05.500\nYouTube line"));
+
+        let microdvd = "{1}{1}25.000\n{25}{75}First|Second\n";
+        let md_vtt = convert_sub_to_vtt(microdvd);
+        assert!(md_vtt.contains("00:00:01.000 --> 00:00:03.000\nFirst\nSecond"));
+
+        let subviewer = "00:00:01.00,00:00:03.50\nHello[br]There\n\n";
+        let sv_vtt = convert_sub_to_vtt(subviewer);
+        assert!(sv_vtt.contains("00:00:01.000 --> 00:00:03.500\nHello\nThere"));
+
+        let sami = "<SAMI><BODY><SYNC Start=1500><P>Line 1<br>Line 2</P><SYNC Start=4000><P>&nbsp;</P></BODY></SAMI>";
+        let sami_vtt = convert_sami_to_vtt(sami);
+        assert!(sami_vtt.contains("00:00:01.500 --> 00:00:04.000\nLine 1\nLine 2"));
+
+        let ttml = "<tt><body><div><p begin=\"00:00:02.000\" end=\"00:00:05.000\">TTML<br/>Text</p></div></body></tt>";
+        let ttml_vtt = convert_ttml_to_vtt(ttml);
+        assert!(ttml_vtt.contains("00:00:02.000 --> 00:00:05.000\nTTML\nText"));
+
+        let lrc = "[00:01.50]First lyric\n[00:04.00]Second lyric\n";
+        let lrc_vtt = convert_lrc_to_vtt(lrc);
+        assert!(lrc_vtt.contains("00:00:01.500 --> 00:00:04.000\nFirst lyric"));
+
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for unit in "Hello".encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_subtitle_bytes(&utf16_bytes), "Hello");
+
+        let top_vtt = apply_vtt_position(&sbv_vtt, "top");
+        assert!(top_vtt.contains("00:00:02.000 --> 00:00:05.500 line:6%"));
+        let bot_vtt = apply_vtt_position(&top_vtt, "bottom");
+        assert!(bot_vtt.contains("00:00:02.000 --> 00:00:05.500 line:90%"));
+        assert!(!bot_vtt.contains("line:6%"));
     }
 }

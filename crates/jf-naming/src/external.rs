@@ -2,7 +2,9 @@ use std::path::Path;
 
 use crate::video::AUDIO_EXTENSIONS;
 
-const SUBTITLE_EXTENSIONS: &[&str] = &["ass", "mks", "sami", "smi", "srt", "ssa", "sub", "vtt"];
+const SUBTITLE_EXTENSIONS: &[&str] = &[
+    "ass", "dfxp", "lrc", "mks", "sami", "sbv", "smi", "srt", "ssa", "sub", "ttml", "vtt",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalMediaKind {

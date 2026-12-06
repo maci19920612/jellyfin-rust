@@ -1067,8 +1067,12 @@ input, select { font: inherit; color: var(--text); }
   transition: transform 0.25s ease-out;
 }
 
-.jf-player-root.jf-osd-active .jf-player-video::-webkit-media-text-track-container {
+.jf-player-root.jf-osd-active:not(.jf-sub-top) .jf-player-video::-webkit-media-text-track-container {
   transform: translateY(-108px);
+}
+
+.jf-player-root.jf-sub-top.jf-osd-active .jf-player-video::-webkit-media-text-track-container {
+  transform: translateY(56px);
 }
 
 .jf-player-video::cue {

@@ -605,6 +605,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let skip_back_secs = user_prefs.skip_back_secs.max(1) as f64;
     let skip_fwd_secs = user_prefs.skip_forward_secs.max(1) as f64;
     let auto_next = user_prefs.play_next_episode_auto;
+    let sub_position = if user_prefs.subtitle_position.eq_ignore_ascii_case("Top") {
+        "top"
+    } else {
+        "bottom"
+    };
 
     let on_ended = {
         let seek_to = seek_to.clone();
@@ -848,10 +853,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
             | OpenMenu::SettingsRepeat
     );
 
+    let sub_pos_cls = (sub_position == "top").then_some("jf-sub-top");
+
     html! {
         <div
             ref={root_ref}
-            class={classes!("jf-player-root", root_osd_cls)}
+            class={classes!("jf-player-root", root_osd_cls, sub_pos_cls)}
             tabindex="0"
             onkeydown={on_keydown}
             onmousemove={Callback::from({
@@ -940,8 +947,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             None
                         };
                         let mut sub_url = format!(
-                            "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={}",
-                            props.item.id, props.item.id, sub.index, props.auth.token
+                            "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={}&position={}",
+                            props.item.id, props.item.id, sub.index, props.auth.token, sub_position
                         );
                         if let Some(ticks) = start_ticks {
                             sub_url.push_str(&format!("&startTimeTicks={ticks}"));
@@ -950,10 +957,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             sub_url.push_str(&format!("&offsetSeconds={:.1}", *sub_offset_secs));
                         }
                         let track_key = format!(
-                            "{}:{}:{:.1}",
+                            "{}:{}:{:.1}:{}",
                             sub.index,
                             start_ticks.unwrap_or(0),
-                            *sub_offset_secs
+                            *sub_offset_secs,
+                            sub_position
                         );
                         html! {
                             <track

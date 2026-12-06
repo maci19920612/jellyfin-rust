@@ -8,9 +8,9 @@ use axum::{Json, Router};
 use http::{header, HeaderMap, StatusCode};
 use jf_db::new_id;
 use jf_media::{
-    build_master_playlist, discover_external_subtitles, extract_embedded_subtitle_vtt,
-    load_external_subtitle_vtt, resolve_actual_start_secs, shift_vtt_timestamps,
-    start_fmp4_stream, HlsParams,
+    apply_vtt_position, build_master_playlist, discover_external_subtitles,
+    extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
+    shift_vtt_timestamps, start_fmp4_stream, HlsParams,
 };
 use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
@@ -276,6 +276,8 @@ struct SubtitleQuery {
     start_time_ticks: Option<i64>,
     #[serde(alias = "OffsetSeconds")]
     offset_seconds: Option<f64>,
+    #[serde(alias = "Position")]
+    position: Option<String>,
 }
 
 async fn get_subtitle(
@@ -333,6 +335,10 @@ async fn get_subtitle(
         shift_vtt_timestamps(&vtt, total_shift)
     } else {
         vtt
+    };
+    let vtt = match q.position.as_deref() {
+        Some(pos) if !pos.is_empty() => apply_vtt_position(&vtt, pos),
+        _ => vtt,
     };
 
     Ok((

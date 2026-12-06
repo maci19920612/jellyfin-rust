@@ -8,7 +8,9 @@ pub use keyframes::{extract_keyframes, KeyframeData};
 pub use probe::{ensure_ffmpeg_init, probe_file, ProbeResult};
 pub use stream::{content_type_for_path, parse_range_header, stream_file, ByteRange, StreamError};
 pub use subtitles::{
-    convert_srt_to_vtt, discover_external_subtitles, extract_embedded_subtitle_vtt,
+    apply_vtt_position, convert_ass_to_vtt, convert_lrc_to_vtt, convert_sami_to_vtt,
+    convert_sbv_to_vtt, convert_srt_to_vtt, convert_sub_to_vtt, convert_ttml_to_vtt,
+    decode_subtitle_bytes, discover_external_subtitles, extract_embedded_subtitle_vtt,
     load_external_subtitle_vtt, resolve_actual_start_secs, shift_vtt_timestamps, ExternalSubtitle,
     SubtitleError,
 };

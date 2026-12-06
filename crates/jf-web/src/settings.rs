@@ -134,9 +134,41 @@ pub struct UserPreferences {
     pub subtitle_text_color: String,
     pub subtitle_drop_shadow: String,
     pub subtitle_vertical_position: i32,
+    #[serde(default = "default_sub_min_size")]
+    pub subtitle_min_size_px: u32,
+    #[serde(default = "default_sub_max_size")]
+    pub subtitle_max_size_px: u32,
+    #[serde(default = "default_sub_position")]
+    pub subtitle_position: String,
 
     // Controls
     pub enable_gamepad: bool,
+}
+
+fn default_sub_min_size() -> u32 {
+    14
+}
+
+fn default_sub_max_size() -> u32 {
+    36
+}
+
+fn default_sub_position() -> String {
+    "Bottom".into()
+}
+
+pub fn compute_cue_size_css(prefs: &UserPreferences) -> String {
+    let min_px = prefs.subtitle_min_size_px.clamp(8, 72);
+    let max_px = prefs.subtitle_max_size_px.clamp(min_px, 96);
+    let preferred = match prefs.subtitle_text_size.as_str() {
+        "Smaller" => "1.8vw",
+        "Small" => "2.2vw",
+        "Large" => "3.2vw",
+        "Larger" => "3.8vw",
+        "Extra Large" => "4.5vw",
+        _ => "2.6vw",
+    };
+    format!("clamp({min_px}px, {preferred}, {max_px}px)")
 }
 
 impl Default for UserPreferences {
@@ -227,6 +259,9 @@ impl Default for UserPreferences {
             subtitle_text_color: "#ffffff".into(),
             subtitle_drop_shadow: "Drop Shadow".into(),
             subtitle_vertical_position: -2,
+            subtitle_min_size_px: default_sub_min_size(),
+            subtitle_max_size_px: default_sub_max_size(),
+            subtitle_position: default_sub_position(),
 
             enable_gamepad: false,
         }
@@ -330,14 +365,7 @@ pub fn apply_client_preferences(prefs: &UserPreferences) {
         "Light" => ("#f2f2f5", "#ffffff", "#e6e6eb", "#18181b", "#0086b8"),
         _ => ("#101010", "#181818", "#202020", "#e6e6e6", "#00a4dc"),
     };
-    let cue_size = match prefs.subtitle_text_size.as_str() {
-        "Smaller" => "0.85em",
-        "Small" => "0.95em",
-        "Large" => "1.35em",
-        "Larger" => "1.55em",
-        "Extra Large" => "1.8em",
-        _ => "1.15em",
-    };
+    let cue_size = compute_cue_size_css(prefs);
     let cue_weight = if prefs.subtitle_text_weight == "Bold" {
         "700"
     } else {
@@ -1465,14 +1493,7 @@ fn render_subtitles(
     on_save: Callback<SubmitEvent>,
 ) -> Html {
     let p = (**prefs).clone();
-    let preview_size = match p.subtitle_text_size.as_str() {
-        "Smaller" => "13px",
-        "Small" => "15px",
-        "Large" => "22px",
-        "Larger" => "26px",
-        "Extra Large" => "30px",
-        _ => "18px",
-    };
+    let preview_size = compute_cue_size_css(&p);
     let preview_weight = if p.subtitle_text_weight == "Bold" {
         "700"
     } else {
@@ -1488,6 +1509,11 @@ fn render_subtitles(
         "font-size:{preview_size};font-weight:{preview_weight};font-family:{preview_font};color:{};",
         p.subtitle_text_color
     );
+    let preview_box_align = if p.subtitle_position.eq_ignore_ascii_case("Top") {
+        "align-items:flex-start;padding-top:14px;"
+    } else {
+        "align-items:flex-end;padding-bottom:14px;"
+    };
 
     html! {
         <div class="jf-settings-page">
@@ -1569,6 +1595,69 @@ fn render_subtitles(
                     ],
                     None,
                     upd(prefs, |s, v| s.subtitle_text_size = v),
+                )}
+                <div class="jf-field">
+                    <label>{format!("Minimum font size ({}px)", p.subtitle_min_size_px)}</label>
+                    <input
+                        type="range"
+                        class="jf-range"
+                        style="width:100%;"
+                        min="8"
+                        max="72"
+                        step="1"
+                        value={p.subtitle_min_size_px.to_string()}
+                        oninput={Callback::from({
+                            let prefs = prefs.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                if let Ok(v) = i.value().parse::<u32>() {
+                                    let clamped = v.clamp(8, 72);
+                                    let mut next = (*prefs).clone();
+                                    next.subtitle_min_size_px = clamped;
+                                    if next.subtitle_max_size_px < clamped {
+                                        next.subtitle_max_size_px = clamped;
+                                    }
+                                    prefs.set(next);
+                                }
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"Lower bound for responsive subtitle text size (8px–72px)."}</div>
+                </div>
+                <div class="jf-field">
+                    <label>{format!("Maximum font size ({}px)", p.subtitle_max_size_px)}</label>
+                    <input
+                        type="range"
+                        class="jf-range"
+                        style="width:100%;"
+                        min="10"
+                        max="96"
+                        step="1"
+                        value={p.subtitle_max_size_px.to_string()}
+                        oninput={Callback::from({
+                            let prefs = prefs.clone();
+                            move |e: InputEvent| {
+                                let i: HtmlInputElement = e.target_unchecked_into();
+                                if let Ok(v) = i.value().parse::<u32>() {
+                                    let clamped = v.clamp(10, 96);
+                                    let mut next = (*prefs).clone();
+                                    next.subtitle_max_size_px = clamped;
+                                    if next.subtitle_min_size_px > clamped {
+                                        next.subtitle_min_size_px = clamped;
+                                    }
+                                    prefs.set(next);
+                                }
+                            }
+                        })}
+                    />
+                    <div class="jf-field-help">{"Upper bound for responsive subtitle text size (10px–96px)."}</div>
+                </div>
+                {select_field(
+                    "Position",
+                    &p.subtitle_position,
+                    &[("Bottom", "Bottom"), ("Top", "Top")],
+                    Some("Place subtitles at the top or bottom of the video player."),
+                    upd(prefs, |s, v| s.subtitle_position = v),
                 )}
                 {select_field(
                     "Text weight",
@@ -1656,7 +1745,7 @@ fn render_subtitles(
                 {
                     if **show_preview {
                         html! {
-                            <div class="jf-sub-preview-box">
+                            <div class="jf-sub-preview-box" style={preview_box_align}>
                                 <span style={preview_style}>{"Sample subtitle text preview"}</span>
                             </div>
                         }
@@ -1802,6 +1891,18 @@ mod tests {
         assert_eq!(partial.theme, "Blue Radiance");
         assert_eq!(partial.skip_forward_secs, 60);
         assert_eq!(partial.home_sections.len(), 10);
+        assert_eq!(partial.subtitle_min_size_px, 14);
+        assert_eq!(partial.subtitle_max_size_px, 36);
+        assert_eq!(partial.subtitle_position, "Bottom");
+        assert_eq!(compute_cue_size_css(&partial), "clamp(14px, 2.6vw, 36px)");
+
+        let mut custom = partial.clone();
+        custom.subtitle_text_size = "Large".into();
+        custom.subtitle_min_size_px = 18;
+        custom.subtitle_max_size_px = 42;
+        custom.subtitle_position = "Top".into();
+        assert_eq!(compute_cue_size_css(&custom), "clamp(18px, 3.2vw, 42px)");
+
         assert!(LANGUAGES.iter().any(|(code, _)| *code == "hun"));
         assert!(HOME_SECTION_OPTIONS.iter().any(|(k, _)| *k == "nextup"));
     }
