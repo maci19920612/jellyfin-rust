@@ -2,3 +2,8 @@
 target = "index.html"
 dist = "dist"
 public_url = "/web/"
+
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = ["externalize-boot.sh"]
