@@ -37,3 +37,10 @@ web-sys = { version = "0.3", features = [
     "Window",
 ] }
 yew = { version = "0.21", features = ["csr"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

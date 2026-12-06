@@ -1,6 +1,23 @@
 use std::collections::HashMap;
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use reqwest::Client;
+
+fn shared_http_client() -> Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .user_agent("Jellyfin-Rust/0.1.0")
+                .timeout(Duration::from_secs(10))
+                .pool_max_idle_per_host(4)
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
+        .clone()
+}
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +57,7 @@ struct TmdbEntry {
 impl TmdbProvider {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
-            client: Client::new(),
+            client: shared_http_client(),
             api_key: api_key.into(),
         }
     }
@@ -154,10 +171,7 @@ impl Default for MusicBrainzProvider {
 
 impl MusicBrainzProvider {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent("JellyfinRust/0.1 (https://github.com/jellyfin/jellyfin)")
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = shared_http_client();
         Self { client }
     }
 
@@ -321,11 +335,7 @@ impl Default for TvMazeProvider {
 
 impl TvMazeProvider {
     pub fn new() -> Self {
-        let client = Client::builder()
-            .user_agent("JellyfinRust/0.1")
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = shared_http_client();
         Self { client }
     }
 
@@ -395,8 +405,11 @@ impl TvMazeProvider {
         if !resp.status().is_success() {
             return None;
         }
+        if resp.content_length().is_some_and(|n| n > 15 * 1024 * 1024) {
+            return None;
+        }
         let bytes = resp.bytes().await.ok()?;
-        if bytes.len() < 128 {
+        if bytes.len() < 128 || bytes.len() > 15 * 1024 * 1024 {
             return None;
         }
         Some(bytes.to_vec())

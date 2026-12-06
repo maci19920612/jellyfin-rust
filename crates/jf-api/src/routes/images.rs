@@ -1,5 +1,7 @@
 use std::path::Path as FsPath;
+use std::time::UNIX_EPOCH;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -8,6 +10,7 @@ use http::{header, HeaderMap, StatusCode};
 use jf_db::ItemQuery;
 use jf_metadata::TvMazeProvider;
 use serde::Deserialize;
+use tokio_util::io::ReaderStream;
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -23,20 +26,6 @@ struct ImageQuery {
     quality: Option<u8>,
 }
 
-/// Computes a deterministic 128-bit hex content ETag from image bytes so any change
-/// to an image immediately produces a new ETag.
-fn compute_bytes_etag(bytes: &[u8]) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for (idx, &b) in bytes.iter().enumerate() {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x100000001b3);
-        h2 ^= u64::from(b).wrapping_add(idx as u64);
-        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15);
-    }
-    format!("\"{h1:016x}{h2:016x}\"")
-}
-
 fn if_none_match_matches(req_headers: &HeaderMap, etag: &str) -> bool {
     let Some(raw) = req_headers
         .get(header::IF_NONE_MATCH)
@@ -48,42 +37,6 @@ fn if_none_match_matches(req_headers: &HeaderMap, etag: &str) -> bool {
         let trimmed = candidate.trim();
         trimmed == "*" || trimmed == etag || trimmed.strip_prefix("W/") == Some(etag)
     })
-}
-
-fn build_image_response(
-    bytes: Vec<u8>,
-    mime: String,
-    req_headers: &HeaderMap,
-    query_tag: Option<&str>,
-) -> Response {
-    let etag = compute_bytes_etag(&bytes);
-    let cache_control = if query_tag.is_some_and(|t| !t.trim().is_empty()) {
-        "public, max-age=31536000, immutable"
-    } else {
-        "public, no-cache"
-    };
-
-    if if_none_match_matches(req_headers, &etag) {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag),
-                (header::CACHE_CONTROL, cache_control.to_string()),
-            ],
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::ETAG, etag),
-            (header::CACHE_CONTROL, cache_control.to_string()),
-        ],
-        bytes,
-    )
-        .into_response()
 }
 
 pub fn routes() -> Router<AppState> {
@@ -98,6 +51,63 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
+/// Computes a lightweight metadata fingerprint (`len` + `mtime` nanos) so cache
+/// hits and `If-None-Match` checks never need to read multi-MB image files into RAM.
+async fn file_meta_tag(path: &FsPath) -> Option<(u64, String)> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = format!("{len}:{mtime_ns}");
+    Some((len, jf_model::stable_tag_hash(&key)))
+}
+
+async fn serve_file_streamed(
+    path: &FsPath,
+    mime: String,
+    req_headers: &HeaderMap,
+    query_tag: Option<&str>,
+) -> Option<Response> {
+    let (len, meta_hash) = file_meta_tag(path).await?;
+    let etag = format!("\"{meta_hash}\"");
+    let cache_control = if query_tag.is_some_and(|t| !t.trim().is_empty()) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, no-cache"
+    };
+
+    if if_none_match_matches(req_headers, &etag) {
+        return Some(
+            (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, etag),
+                    (header::CACHE_CONTROL, cache_control.to_string()),
+                ],
+            )
+                .into_response(),
+        );
+    }
+
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let stream = ReaderStream::with_capacity(file, 32 * 1024);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, cache_control)
+        .body(Body::from_stream(stream))
+        .ok()
+}
+
 async fn serve_file_with_resize_cache(
     state: &AppState,
     norm_id: &str,
@@ -106,31 +116,26 @@ async fn serve_file_with_resize_cache(
     req_headers: &HeaderMap,
     q: &ImageQuery,
 ) -> Option<Response> {
-    let orig_bytes = tokio::fs::read(src_path).await.ok()?;
+    let (_, src_meta_hash) = file_meta_tag(src_path).await?;
     let has_resize = q.max_width.is_some_and(|w| w > 0) || q.max_height.is_some_and(|h| h > 0);
     if has_resize {
-        let src_hash = compute_bytes_etag(&orig_bytes)
-            .trim_matches('"')
-            .to_string();
         let mw = q.max_width.unwrap_or(0);
         let mh = q.max_height.unwrap_or(0);
         let qual = q.quality.unwrap_or(90).clamp(10, 100);
         let cache_dir = state.data_dir.join("cache").join("images");
         let cache_file = cache_dir.join(format!(
-            "{norm_id}_{}_{src_hash}_w{mw}_h{mh}_q{qual}.jpg",
+            "{norm_id}_{}_{src_meta_hash}_w{mw}_h{mh}_q{qual}.jpg",
             image_type.to_ascii_lowercase()
         ));
 
-        if let Ok(cached_bytes) = tokio::fs::read(&cache_file).await {
-            return Some(build_image_response(
-                cached_bytes,
-                "image/jpeg".to_string(),
-                req_headers,
-                q.tag.as_deref(),
-            ));
+        if let Some(resp) =
+            serve_file_streamed(&cache_file, "image/jpeg".to_string(), req_headers, q.tag.as_deref())
+                .await
+        {
+            return Some(resp);
         }
 
-        if let Some(resized) = jf_media::resize_image_jpeg(
+        if jf_media::resize_image_jpeg(
             src_path,
             &cache_file,
             q.max_width,
@@ -138,25 +143,23 @@ async fn serve_file_with_resize_cache(
             Some(qual),
         )
         .await
-        {
-            return Some(build_image_response(
-                resized,
+        .is_some()
+            && let Some(resp) = serve_file_streamed(
+                &cache_file,
                 "image/jpeg".to_string(),
                 req_headers,
                 q.tag.as_deref(),
-            ));
+            )
+            .await
+        {
+            return Some(resp);
         }
     }
 
     let mime = mime_guess::from_path(src_path)
         .first_or_octet_stream()
         .to_string();
-    Some(build_image_response(
-        orig_bytes,
-        mime,
-        req_headers,
-        q.tag.as_deref(),
-    ))
+    serve_file_streamed(src_path, mime, req_headers, q.tag.as_deref()).await
 }
 
 async fn serve_image(

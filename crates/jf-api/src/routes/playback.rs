@@ -197,14 +197,11 @@ async fn hls_file(
             .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
     }
 
+    state.transcode.touch_session(&play_session_id).await;
     let file_path = state
         .transcode
         .session_file_path(&play_session_id, &filename)
         .ok_or_else(|| ApiError::BadRequest("Invalid HLS filename".to_string()))?;
-
-    let bytes = tokio::fs::read(&file_path)
-        .await
-        .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
 
     let content_type = if filename.ends_with(".m3u8") {
         "application/vnd.apple.mpegurl; charset=utf-8"
@@ -214,7 +211,16 @@ async fn hls_file(
         "application/octet-stream"
     };
 
-    Ok((StatusCode::OK, [(header::CONTENT_TYPE, content_type)], bytes).into_response())
+    let file = tokio::fs::File::open(&file_path)
+        .await
+        .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
+    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from_stream(stream))
+        .unwrap())
 }
 
 async fn stop_active_encoding(

@@ -276,6 +276,15 @@ fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String,
         })
         .unwrap_or(0.0);
 
+    // Discard all non-target streams so demuxing skips video/audio packet payloads
+    for mut s in ictx.streams_mut() {
+        if s.index() as i32 != stream_index {
+            unsafe {
+                (*s.as_mut_ptr()).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+            }
+        }
+    }
+
     let mut out = String::from("WEBVTT\n\n");
     for (stream, packet) in ictx.packets() {
         if stream.index() as i32 != stream_index {

@@ -1239,7 +1239,7 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
         };
     }
 
-    let mut filtered: Vec<BaseItemDto> = items
+    let mut filtered: Vec<&BaseItemDto> = items
         .iter()
         .filter(|i| match *filter {
             LibFilter::All => true,
@@ -1262,12 +1262,21 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                 .map(|c| c.to_ascii_uppercase() == ch)
                 .unwrap_or(false),
         })
-        .cloned()
         .collect();
 
     match *sort {
-        LibSort::NameAsc => filtered.sort_by_key(|a| a.name.to_lowercase()),
-        LibSort::NameDesc => filtered.sort_by_key(|a| std::cmp::Reverse(a.name.to_lowercase())),
+        LibSort::NameAsc => filtered.sort_by(|a, b| {
+            a.name
+                .bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+        }),
+        LibSort::NameDesc => filtered.sort_by(|a, b| {
+            b.name
+                .bytes()
+                .map(|c| c.to_ascii_lowercase())
+                .cmp(a.name.bytes().map(|c| c.to_ascii_lowercase()))
+        }),
         LibSort::YearDesc => filtered.sort_by_key(|a| std::cmp::Reverse(a.production_year)),
         LibSort::RatingDesc => filtered.sort_by(|a, b| {
             b.community_rating

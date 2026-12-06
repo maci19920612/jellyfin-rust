@@ -265,7 +265,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let root_ref = use_node_ref();
 
     let streams = use_state(|| props.item.media_streams.clone());
-    let series_episodes = use_state(Vec::<BaseItemDto>::new);
+    let episode_neighbors = use_state(|| {
+        (
+            Option::<(String, String)>::None,
+            Option::<(String, String)>::None,
+            Option::<String>::None,
+        )
+    });
     let quality = use_state(|| QualityPreset::Auto);
     let aspect = use_state(|| AspectRatio::Auto);
     let repeat_mode = use_state(|| RepeatMode::None);
@@ -531,29 +537,35 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
-    // Fetch all episodes across all seasons for series next/previous jumping
+    // Fetch episodes once per item and retain only (id, label) for prev/next/first
+    // instead of keeping & re-sorting the full series Vec on every 4Hz timeupdate.
     {
         let auth = props.auth.clone();
         let series_id = props.item.series_id.clone();
         let is_ep = props.item.item_type == "Episode";
-        let series_episodes = series_episodes.clone();
+        let current_item = props.item.clone();
+        let episode_neighbors = episode_neighbors.clone();
         use_effect_with((props.item.id.clone(), series_id.clone()), move |_| {
             if is_ep && let Some(sid) = series_id {
                 spawn_local(async move {
                     if let Ok(eps) = api::fetch_episodes(&auth, &sid, None).await {
-                        series_episodes.set(eps);
+                        let (prev, next, first) = resolve_episode_neighbors(&eps, &current_item);
+                        episode_neighbors.set((
+                            prev.map(|e| (e.id.clone(), episode_tooltip_label(&e))),
+                            next.map(|e| (e.id.clone(), episode_tooltip_label(&e))),
+                            first.map(|e| e.id),
+                        ));
                     }
                 });
             } else {
-                series_episodes.set(Vec::new());
+                episode_neighbors.set((None, None, None));
             }
             || ()
         });
     }
 
     let is_episode = props.item.item_type == "Episode";
-    let (prev_episode, next_episode, first_episode) =
-        resolve_episode_neighbors(&series_episodes, &props.item);
+    let (prev_episode, next_episode, first_episode) = (*episode_neighbors).clone();
 
     let jump_to_episode = {
         let video_ref = video_ref.clone();
@@ -590,8 +602,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let seek_to = seek_to.clone();
         let video_ref = video_ref.clone();
         let rep = *repeat_mode;
-        let next_ep_id = next_episode.as_ref().map(|e| e.id.clone());
-        let first_ep_id = first_episode.as_ref().map(|e| e.id.clone());
+        let next_ep_id = next_episode.as_ref().map(|(id, _)| id.clone());
+        let first_ep_id = first_episode.clone();
         let current_id = props.item.id.clone();
         let jump_to_episode = jump_to_episode.clone();
         Callback::from(move |_| match rep {
@@ -752,8 +764,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let open_menu = open_menu.clone();
         let osd_visible = osd_visible.clone();
         let activity_tick = activity_tick.clone();
-        let prev_ep_id = prev_episode.as_ref().map(|e| e.id.clone());
-        let next_ep_id = next_episode.as_ref().map(|e| e.id.clone());
+        let prev_ep_id = prev_episode.as_ref().map(|(id, _)| id.clone());
+        let next_ep_id = next_episode.as_ref().map(|(id, _)| id.clone());
         let jump_to_episode = jump_to_episode.clone();
         Callback::from(move |e: KeyboardEvent| {
             osd_visible.set(true);
@@ -1369,9 +1381,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 <div class="jf-controls-row">
                     <div class="jf-controls-group">
                         {
-                            if let Some(prev_ep) = prev_episode.clone() {
-                                let pid = prev_ep.id.clone();
-                                let title = format!("Previous: {} (Shift+P)", episode_tooltip_label(&prev_ep));
+                            if let Some((pid, label)) = prev_episode.clone() {
+                                let title = format!("Previous: {label} (Shift+P)");
                                 let jump_to_episode = jump_to_episode.clone();
                                 html! {
                                     <button
@@ -1420,9 +1431,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         })}>{icons::fast_forward(22)}</button>
                         {
                             if is_episode {
-                                if let Some(next_ep) = next_episode.clone() {
-                                    let nid = next_ep.id.clone();
-                                    let title = format!("Next: {} (Shift+N)", episode_tooltip_label(&next_ep));
+                                if let Some((nid, label)) = next_episode.clone() {
+                                    let title = format!("Next: {label} (Shift+N)");
                                     let jump_to_episode = jump_to_episode.clone();
                                     html! {
                                         <button

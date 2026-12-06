@@ -68,6 +68,7 @@ ENV JF_HOST=0.0.0.0 \
     JF_MEDIA_DIR=/media \
     JF_WEB_DIR=/usr/share/jellyfin-web \
     JF_HWACCEL=none \
+    MALLOC_ARENA_MAX=2 \
     RUST_LOG=info,tower_http=info,sqlx=warn
 
 EXPOSE 8096/tcp

@@ -248,23 +248,39 @@ impl Db {
 
     pub async fn list_distinct_json_field(&self, column: &str) -> Result<Vec<String>, sqlx::Error> {
         let sql = match column {
-            "genres_json" => "SELECT genres_json FROM items WHERE genres_json != '[]'",
-            "studios_json" => "SELECT studios_json FROM items WHERE studios_json != '[]'",
-            "people_json" => "SELECT people_json FROM items WHERE people_json != '[]'",
+            "genres_json" => {
+                "SELECT DISTINCT TRIM(j.value) AS v \
+                 FROM items, json_each(items.genres_json) AS j \
+                 WHERE items.genres_json != '[]' AND json_valid(items.genres_json) \
+                   AND j.type = 'text' AND TRIM(j.value) != '' \
+                 ORDER BY v"
+            }
+            "studios_json" => {
+                "SELECT DISTINCT TRIM(j.value) AS v \
+                 FROM items, json_each(items.studios_json) AS j \
+                 WHERE items.studios_json != '[]' AND json_valid(items.studios_json) \
+                   AND j.type = 'text' AND TRIM(j.value) != '' \
+                 ORDER BY v"
+            }
+            "people_json" => {
+                "SELECT DISTINCT TRIM(CASE WHEN j.type = 'text' THEN j.value ELSE json_extract(j.value, '$.Name') END) AS v \
+                 FROM items, json_each(items.people_json) AS j \
+                 WHERE items.people_json != '[]' AND json_valid(items.people_json) \
+                   AND v IS NOT NULL AND v != '' \
+                 ORDER BY v"
+            }
             _ => return Ok(vec![]),
         };
         let rows: Vec<(String,)> = sqlx::query_as(sql).fetch_all(self.pool()).await?;
-        let mut set = std::collections::BTreeSet::new();
-        for (raw,) in rows {
-            if let Ok(vals) = serde_json::from_str::<Vec<String>>(&raw) {
-                for v in vals {
-                    if !v.trim().is_empty() {
-                        set.insert(v);
-                    }
-                }
-            }
-        }
-        Ok(set.into_iter().collect())
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    pub async fn count_items_by_type(&self) -> Result<std::collections::HashMap<String, i64>, sqlx::Error> {
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT item_type, COUNT(*) FROM items GROUP BY item_type")
+                .fetch_all(self.pool())
+                .await?;
+        Ok(rows.into_iter().collect())
     }
 
     pub async fn list_distinct_years(&self) -> Result<Vec<i32>, sqlx::Error> {

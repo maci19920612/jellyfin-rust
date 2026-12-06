@@ -3,9 +3,10 @@ pub mod repo;
 pub mod repo_extended;
 
 use std::path::Path;
+use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::{ConnectOptions, SqlitePool};
 
 pub use jf_model::{new_id, normalize_id, ChapterInfo, MediaSegmentDto, MediaStreamInfo};
 pub use models::*;
@@ -20,10 +21,18 @@ pub async fn connect(db_path: &Path) -> Result<Db, sqlx::Error> {
         .filename(db_path)
         .create_if_missing(true)
         .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal);
+        .journal_mode(SqliteJournalMode::Wal)
+        .statement_cache_capacity(64)
+        .pragma("cache_size", "-2000")
+        .pragma("mmap_size", "0")
+        .pragma("synchronous", "NORMAL")
+        .pragma("busy_timeout", "5000")
+        .pragma("journal_size_limit", "33554432")
+        .disable_statement_logging();
 
     let pool = SqlitePoolOptions::new()
-        .max_connections(8)
+        .max_connections(4)
+        .idle_timeout(Duration::from_secs(300))
         .connect_with(options)
         .await?;
 

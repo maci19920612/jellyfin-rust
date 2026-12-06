@@ -391,26 +391,14 @@ async fn item_counts(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<ItemCountsDto>, ApiError> {
-    let count_type = |t: &'static str| {
-        let db = state.db.clone();
-        async move {
-            let (_, total) = db
-                .query_items(&ItemQuery {
-                    include_item_types: vec![t.to_string()],
-                    limit: Some(0),
-                    ..Default::default()
-                })
-                .await?;
-            Ok::<i64, sqlx::Error>(total)
-        }
-    };
+    let counts = state.db.count_items_by_type().await?;
     Ok(Json(ItemCountsDto {
-        movie_count: count_type("Movie").await?,
-        series_count: count_type("Series").await?,
-        episode_count: count_type("Episode").await?,
-        artist_count: count_type("MusicArtist").await?,
-        album_count: count_type("MusicAlbum").await?,
-        song_count: count_type("Audio").await?,
+        movie_count: *counts.get("Movie").unwrap_or(&0),
+        series_count: *counts.get("Series").unwrap_or(&0),
+        episode_count: *counts.get("Episode").unwrap_or(&0),
+        artist_count: *counts.get("MusicArtist").unwrap_or(&0),
+        album_count: *counts.get("MusicAlbum").unwrap_or(&0),
+        song_count: *counts.get("Audio").unwrap_or(&0),
     }))
 }
 

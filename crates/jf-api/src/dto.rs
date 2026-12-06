@@ -387,8 +387,9 @@ impl BaseItemDto {
             }
         }
 
+        let parsed_streams = row.media_streams();
         let media_sources = if !is_folder && row.path.is_some() {
-            vec![build_media_source(row)]
+            vec![build_media_source_with_streams(row, parsed_streams.clone())]
         } else {
             vec![]
         };
@@ -429,7 +430,7 @@ impl BaseItemDto {
             date_created: row.date_created.clone(),
             user_data: user_data.map(UserItemDataDto::from_row),
             media_sources,
-            media_streams: row.media_streams(),
+            media_streams: parsed_streams,
         }
     }
 
@@ -476,6 +477,13 @@ impl BaseItemDto {
 }
 
 pub fn build_media_source(row: &ItemRow) -> MediaSourceInfoDto {
+    build_media_source_with_streams(row, row.media_streams())
+}
+
+fn build_media_source_with_streams(
+    row: &ItemRow,
+    mut media_streams: Vec<MediaStreamInfo>,
+) -> MediaSourceInfoDto {
     let is_audio = row.item_type == "Audio";
     let stream_url = if is_audio {
         format!("/Audio/{}/stream?static=true", row.id)
@@ -483,7 +491,6 @@ pub fn build_media_source(row: &ItemRow) -> MediaSourceInfoDto {
         format!("/Videos/{}/stream?static=true", row.id)
     };
 
-    let mut media_streams = row.media_streams();
     if let Some(ref path_str) = row.path {
         let base_idx = media_streams
             .iter()

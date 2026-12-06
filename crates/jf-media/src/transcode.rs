@@ -3,8 +3,8 @@ use std::ffi::{c_int, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ffmpeg_next as ffmpeg;
@@ -12,10 +12,23 @@ use ffmpeg_next::ffi;
 use ffmpeg_next::packet::Mut as PacketMut;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tracing::{error, info, warn};
 
 use crate::probe::ensure_ffmpeg_init;
+
+/// Bounds concurrent FFmpeg image decode/scale/thumbnail jobs to avoid >1 GB RAM
+/// spikes when a library grid loads dozens of uncached posters simultaneously.
+fn image_job_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
+
+/// Bounds concurrent FFmpeg video transcode jobs (fMP4 / HLS).
+fn transcode_job_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+}
 
 #[derive(Debug, Error)]
 pub enum TranscodeError {
@@ -90,6 +103,7 @@ impl Default for HlsParams {
 struct ActiveTranscode {
     dir: PathBuf,
     cancel: Arc<AtomicBool>,
+    last_accessed: Instant,
 }
 
 #[derive(Clone)]
@@ -117,35 +131,65 @@ impl TranscodeManager {
         &self.base_dir
     }
 
+    /// Cancels and removes HLS sessions idle longer than `max_idle`.
+    pub async fn reap_idle_sessions(&self, max_idle: Duration) -> usize {
+        let now = Instant::now();
+        let mut sessions = self.sessions.lock().await;
+        let stale: Vec<String> = sessions
+            .iter()
+            .filter(|(_, a)| now.duration_since(a.last_accessed) > max_idle)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = stale.len();
+        for key in stale {
+            if let Some(active) = sessions.remove(&key) {
+                active.cancel.store(true, Ordering::SeqCst);
+                let _ = std::fs::remove_dir_all(&active.dir);
+            }
+        }
+        count
+    }
+
+    pub async fn touch_session(&self, play_session_id: &str) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(active) = sessions.get_mut(play_session_id) {
+            active.last_accessed = Instant::now();
+        }
+    }
+
     pub async fn ensure_hls_session(
         &self,
         play_session_id: &str,
         input_path: &Path,
         params: &HlsParams,
     ) -> Result<PathBuf, TranscodeError> {
+        let _ = self.reap_idle_sessions(Duration::from_secs(600)).await;
         let session_dir = self.base_dir.join(play_session_id);
         let playlist_path = session_dir.join("main.m3u8");
 
-        {
-            let sessions = self.sessions.lock().await;
-            if sessions.contains_key(play_session_id) && playlist_path.exists() {
-                return Ok(session_dir);
-            }
-        }
-
-        std::fs::create_dir_all(&session_dir)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
+        let cancel = {
             let mut sessions = self.sessions.lock().await;
+            if let Some(existing) = sessions.get_mut(play_session_id) {
+                existing.last_accessed = Instant::now();
+                if playlist_path.exists() {
+                    return Ok(session_dir);
+                }
+                existing.cancel.store(true, Ordering::SeqCst);
+            }
+            std::fs::create_dir_all(&session_dir)?;
+            let cancel = Arc::new(AtomicBool::new(false));
             sessions.insert(
                 play_session_id.to_string(),
                 ActiveTranscode {
                     dir: session_dir.clone(),
                     cancel: cancel.clone(),
+                    last_accessed: Instant::now(),
                 },
             );
-        }
+            cancel
+        };
 
+        let permit = transcode_job_semaphore().clone().acquire_owned().await.ok();
         let in_path = input_path.to_path_buf();
         let out_dir = session_dir.clone();
         let hls_params = params.clone();
@@ -153,6 +197,7 @@ impl TranscodeManager {
         info!(session = %sid, hwaccel = ?hls_params.hwaccel, "starting native libav HLS transcode");
 
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             if let Err(e) = run_hls_transcode_sync(&in_path, &out_dir, &hls_params, &cancel) {
                 error!(session = %sid, error = %e, "native libav HLS transcode failed");
             }
@@ -220,28 +265,40 @@ pub fn start_fmp4_stream(
     max_height: Option<u32>,
     video_bitrate: Option<u32>,
 ) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let in_path = input_path.to_path_buf();
 
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = run_fmp4_stream_sync(
-            &in_path,
-            copy_video,
-            hwaccel,
-            start_secs,
-            max_height,
-            video_bitrate,
-            tx.clone(),
-        ) {
-            warn!(error = %e, "native libav fMP4 stream ended with error");
-            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-        }
+    tokio::spawn(async move {
+        let permit = match transcode_job_semaphore().clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if let Err(e) = run_fmp4_stream_sync(
+                &in_path,
+                copy_video,
+                hwaccel,
+                start_secs,
+                max_height,
+                video_bitrate,
+                tx.clone(),
+            ) {
+                warn!(error = %e, "native libav fMP4 stream ended with error");
+                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+            }
+        })
+        .await;
     });
 
     rx
 }
 
 pub async fn extract_thumbnail_jpeg(media_path: &Path, output_path: &Path) -> bool {
+    let _permit = match image_job_semaphore().clone().acquire_owned().await {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
     let in_path = media_path.to_path_buf();
     let out_path = output_path.to_path_buf();
     tokio::task::spawn_blocking(move || extract_thumbnail_sync(&in_path, &out_path))
@@ -386,6 +443,7 @@ pub async fn resize_image_jpeg(
     max_height: Option<u32>,
     quality: Option<u8>,
 ) -> Option<Vec<u8>> {
+    let _permit = image_job_semaphore().clone().acquire_owned().await.ok()?;
     let src = src_path.to_path_buf();
     let dst = dst_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -522,6 +580,11 @@ struct AudioTranscoder {
     encoder: ffmpeg::encoder::Audio,
     swr: *mut ffi::SwrContext,
     fifo: *mut ffi::AVAudioFifo,
+    decoded: ffmpeg::frame::Audio,
+    resampled: *mut ffi::AVFrame,
+    resampled_cap: c_int,
+    enc_frame: ffmpeg::frame::Audio,
+    out_pkt: ffmpeg::Packet,
     next_pts: i64,
     frame_size: usize,
 }
@@ -529,6 +592,9 @@ struct AudioTranscoder {
 impl Drop for AudioTranscoder {
     fn drop(&mut self) {
         unsafe {
+            if !self.resampled.is_null() {
+                ffi::av_frame_free(&mut self.resampled);
+            }
             if !self.swr.is_null() {
                 ffi::swr_free(&mut self.swr);
             }
@@ -605,11 +671,23 @@ impl AudioTranscoder {
             (swr_ptr, fifo_ptr)
         };
 
+        let mut enc_frame = ffmpeg::frame::Audio::new(
+            ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
+            frame_size,
+            ffmpeg::ChannelLayout::STEREO,
+        );
+        enc_frame.set_rate(48_000);
+
         Ok(Self {
             decoder,
             encoder,
             swr,
             fifo,
+            decoded: ffmpeg::frame::Audio::empty(),
+            resampled: ptr::null_mut(),
+            resampled_cap: 0,
+            enc_frame,
+            out_pkt: ffmpeg::Packet::empty(),
             next_pts: 0,
             frame_size,
         })
@@ -618,7 +696,7 @@ impl AudioTranscoder {
     fn process_packet(
         &mut self,
         pkt: Option<&ffmpeg::Packet>,
-        mut on_encoded: impl FnMut(ffmpeg::Packet) -> Result<(), TranscodeError>,
+        mut on_encoded: impl FnMut(&mut ffmpeg::Packet) -> Result<(), TranscodeError>,
     ) -> Result<(), TranscodeError> {
         if let Some(p) = pkt {
             if self.decoder.send_packet(p).is_err() {
@@ -628,50 +706,61 @@ impl AudioTranscoder {
             let _ = self.decoder.send_eof();
         }
 
-        let mut decoded = ffmpeg::frame::Audio::empty();
-        while self.decoder.receive_frame(&mut decoded).is_ok() {
-            self.resample_and_queue(&decoded)?;
+        while self.decoder.receive_frame(&mut self.decoded).is_ok() {
+            self.resample_and_queue()?;
             self.drain_fifo(false, &mut on_encoded)?;
         }
 
         if pkt.is_none() {
             self.drain_fifo(true, &mut on_encoded)?;
             let _ = self.encoder.send_eof();
-            let mut out_pkt = ffmpeg::Packet::empty();
-            while self.encoder.receive_packet(&mut out_pkt).is_ok() {
-                on_encoded(out_pkt)?;
-                out_pkt = ffmpeg::Packet::empty();
+            while self.encoder.receive_packet(&mut self.out_pkt).is_ok() {
+                let res = on_encoded(&mut self.out_pkt);
+                unsafe {
+                    ffi::av_packet_unref(self.out_pkt.as_mut_ptr());
+                }
+                res?;
             }
         }
         Ok(())
     }
 
-    fn resample_and_queue(&mut self, decoded: &ffmpeg::frame::Audio) -> Result<(), TranscodeError> {
+    fn resample_and_queue(&mut self) -> Result<(), TranscodeError> {
         unsafe {
-            let in_ptr = decoded.as_ptr();
+            let in_ptr = self.decoded.as_ptr();
             let in_samples = (*in_ptr).nb_samples;
             if in_samples <= 0 {
                 return Ok(());
             }
             let out_samples = ffi::swr_get_out_samples(self.swr, in_samples).max(in_samples);
-            let mut out_frame = ffi::av_frame_alloc();
-            if out_frame.is_null() {
-                return Err(TranscodeError::Ffmpeg("av_frame_alloc failed".into()));
-            }
-            (*out_frame).format = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as c_int;
-            (*out_frame).sample_rate = 48_000;
-            (*out_frame).nb_samples = out_samples;
-            ffi::av_channel_layout_default(&mut (*out_frame).ch_layout, 2);
+            if self.resampled.is_null() || out_samples > self.resampled_cap {
+                if !self.resampled.is_null() {
+                    ffi::av_frame_free(&mut self.resampled);
+                }
+                let out_frame = ffi::av_frame_alloc();
+                if out_frame.is_null() {
+                    return Err(TranscodeError::Ffmpeg("av_frame_alloc failed".into()));
+                }
+                (*out_frame).format = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as c_int;
+                (*out_frame).sample_rate = 48_000;
+                (*out_frame).nb_samples = out_samples;
+                ffi::av_channel_layout_default(&mut (*out_frame).ch_layout, 2);
 
-            if ffi::av_frame_get_buffer(out_frame, 0) < 0 {
-                ffi::av_frame_free(&mut out_frame);
-                return Err(TranscodeError::Ffmpeg("av_frame_get_buffer failed".into()));
+                if ffi::av_frame_get_buffer(out_frame, 0) < 0 {
+                    let mut tmp = out_frame;
+                    ffi::av_frame_free(&mut tmp);
+                    return Err(TranscodeError::Ffmpeg("av_frame_get_buffer failed".into()));
+                }
+                self.resampled = out_frame;
+                self.resampled_cap = out_samples;
+            } else {
+                ffi::av_frame_make_writable(self.resampled);
             }
 
             let converted = ffi::swr_convert(
                 self.swr,
-                (*out_frame).data.as_mut_ptr(),
-                out_samples,
+                (*self.resampled).data.as_mut_ptr(),
+                self.resampled_cap,
                 (*in_ptr).data.as_ptr() as *mut *const u8,
                 in_samples,
             );
@@ -680,12 +769,11 @@ impl AudioTranscoder {
                 if ffi::av_audio_fifo_realloc(self.fifo, new_size) >= 0 {
                     ffi::av_audio_fifo_write(
                         self.fifo,
-                        (*out_frame).data.as_mut_ptr() as *mut *mut c_void,
+                        (*self.resampled).data.as_mut_ptr() as *mut *mut c_void,
                         converted,
                     );
                 }
             }
-            ffi::av_frame_free(&mut out_frame);
         }
         Ok(())
     }
@@ -693,7 +781,7 @@ impl AudioTranscoder {
     fn drain_fifo(
         &mut self,
         flush: bool,
-        on_encoded: &mut impl FnMut(ffmpeg::Packet) -> Result<(), TranscodeError>,
+        on_encoded: &mut impl FnMut(&mut ffmpeg::Packet) -> Result<(), TranscodeError>,
     ) -> Result<(), TranscodeError> {
         loop {
             let avail = unsafe { ffi::av_audio_fifo_size(self.fifo) } as usize;
@@ -701,29 +789,26 @@ impl AudioTranscoder {
                 break;
             }
             let take = avail.min(self.frame_size);
-            let mut enc_frame = ffmpeg::frame::Audio::new(
-                ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
-                take,
-                ffmpeg::ChannelLayout::STEREO,
-            );
-            enc_frame.set_rate(48_000);
-            enc_frame.set_pts(Some(self.next_pts));
-            self.next_pts += take as i64;
-
             unsafe {
-                let fptr = enc_frame.as_mut_ptr();
+                let fptr = self.enc_frame.as_mut_ptr();
+                ffi::av_frame_make_writable(fptr);
+                (*fptr).nb_samples = take as c_int;
+                (*fptr).pts = self.next_pts;
                 ffi::av_audio_fifo_read(
                     self.fifo,
                     (*fptr).data.as_mut_ptr() as *mut *mut c_void,
                     take as c_int,
                 );
             }
+            self.next_pts += take as i64;
 
-            if self.encoder.send_frame(&enc_frame).is_ok() {
-                let mut out_pkt = ffmpeg::Packet::empty();
-                while self.encoder.receive_packet(&mut out_pkt).is_ok() {
-                    on_encoded(out_pkt)?;
-                    out_pkt = ffmpeg::Packet::empty();
+            if self.encoder.send_frame(&self.enc_frame).is_ok() {
+                while self.encoder.receive_packet(&mut self.out_pkt).is_ok() {
+                    let res = on_encoded(&mut self.out_pkt);
+                    unsafe {
+                        ffi::av_packet_unref(self.out_pkt.as_mut_ptr());
+                    }
+                    res?;
                 }
             }
         }
@@ -735,6 +820,9 @@ struct VideoTranscoder {
     decoder: ffmpeg::decoder::Video,
     encoder: ffmpeg::encoder::Video,
     scaler: Option<ffmpeg::software::scaling::Context>,
+    decoded: ffmpeg::frame::Video,
+    scaled: ffmpeg::frame::Video,
+    out_pkt: ffmpeg::Packet,
     dst_w: u32,
     dst_h: u32,
     next_pts: i64,
@@ -800,6 +888,7 @@ impl VideoTranscoder {
         if codec.name() == "libx264" {
             opts.set("preset", "veryfast");
             opts.set("tune", "zerolatency");
+            opts.set("threads", "2");
         } else if codec.name() == "h264_videotoolbox" {
             opts.set("allow_sw", "1");
             opts.set("realtime", "1");
@@ -818,8 +907,11 @@ impl VideoTranscoder {
         max_height: Option<u32>,
         bitrate: usize,
     ) -> Result<Self, TranscodeError> {
-        let dec_ctx = ffmpeg::codec::context::Context::from_parameters(in_params)
+        let mut dec_ctx = ffmpeg::codec::context::Context::from_parameters(in_params)
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+        unsafe {
+            (*dec_ctx.as_mut_ptr()).thread_count = 2;
+        }
         let decoder = dec_ctx
             .decoder()
             .video()
@@ -853,6 +945,9 @@ impl VideoTranscoder {
             decoder,
             encoder,
             scaler: None,
+            decoded: ffmpeg::frame::Video::empty(),
+            scaled: ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, dst_w, dst_h),
+            out_pkt: ffmpeg::Packet::empty(),
             dst_w,
             dst_h,
             next_pts: 0,
@@ -862,7 +957,7 @@ impl VideoTranscoder {
     fn process_packet(
         &mut self,
         pkt: Option<&ffmpeg::Packet>,
-        mut on_encoded: impl FnMut(ffmpeg::Packet) -> Result<(), TranscodeError>,
+        mut on_encoded: impl FnMut(&mut ffmpeg::Packet) -> Result<(), TranscodeError>,
     ) -> Result<(), TranscodeError> {
         if let Some(p) = pkt {
             if self.decoder.send_packet(p).is_err() {
@@ -872,15 +967,14 @@ impl VideoTranscoder {
             let _ = self.decoder.send_eof();
         }
 
-        let mut decoded = ffmpeg::frame::Video::empty();
-        while self.decoder.receive_frame(&mut decoded).is_ok() {
+        while self.decoder.receive_frame(&mut self.decoded).is_ok() {
             let scaler = match self.scaler.as_mut() {
                 Some(s) => s,
                 None => {
                     let s = ffmpeg::software::scaling::Context::get(
-                        decoded.format(),
-                        decoded.width(),
-                        decoded.height(),
+                        self.decoded.format(),
+                        self.decoded.width(),
+                        self.decoded.height(),
                         ffmpeg::format::Pixel::YUV420P,
                         self.dst_w,
                         self.dst_h,
@@ -890,28 +984,34 @@ impl VideoTranscoder {
                     self.scaler.insert(s)
                 }
             };
-            let mut scaled = ffmpeg::frame::Video::empty();
+            unsafe {
+                ffi::av_frame_make_writable(self.scaled.as_mut_ptr());
+            }
             scaler
-                .run(&decoded, &mut scaled)
+                .run(&self.decoded, &mut self.scaled)
                 .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
-            scaled.set_pts(Some(self.next_pts));
+            self.scaled.set_pts(Some(self.next_pts));
             self.next_pts += 1;
 
-            if self.encoder.send_frame(&scaled).is_ok() {
-                let mut out_pkt = ffmpeg::Packet::empty();
-                while self.encoder.receive_packet(&mut out_pkt).is_ok() {
-                    on_encoded(out_pkt)?;
-                    out_pkt = ffmpeg::Packet::empty();
+            if self.encoder.send_frame(&self.scaled).is_ok() {
+                while self.encoder.receive_packet(&mut self.out_pkt).is_ok() {
+                    let res = on_encoded(&mut self.out_pkt);
+                    unsafe {
+                        ffi::av_packet_unref(self.out_pkt.as_mut_ptr());
+                    }
+                    res?;
                 }
             }
         }
 
         if pkt.is_none() {
             let _ = self.encoder.send_eof();
-            let mut out_pkt = ffmpeg::Packet::empty();
-            while self.encoder.receive_packet(&mut out_pkt).is_ok() {
-                on_encoded(out_pkt)?;
-                out_pkt = ffmpeg::Packet::empty();
+            while self.encoder.receive_packet(&mut self.out_pkt).is_ok() {
+                let res = on_encoded(&mut self.out_pkt);
+                unsafe {
+                    ffi::av_packet_unref(self.out_pkt.as_mut_ptr());
+                }
+                res?;
             }
         }
         Ok(())
@@ -1087,6 +1187,7 @@ fn run_fmp4_stream_sync(
             None,
         );
         if avio_ctx.is_null() {
+            ffi::av_free(avio_buf as *mut c_void);
             let _ = Box::from_raw(sink);
             ffi::avformat_free_context(octx);
             return Err(TranscodeError::Ffmpeg("avio_alloc_context failed".into()));
@@ -1174,7 +1275,7 @@ fn run_fmp4_stream_sync(
                 }
                 if let Some(ref mut vtx) = video_tx {
                     let enc_tb = (*vtx.encoder.as_ptr()).time_base;
-                    let _ = vtx.process_packet(Some(&packet), |mut out_pkt| {
+                    let _ = vtx.process_packet(Some(&packet), |out_pkt| {
                         let p = out_pkt.as_mut_ptr();
                         (*p).stream_index = out_vid_idx;
                         ffi::av_packet_rescale_ts(p, enc_tb, out_vid_tb);
@@ -1226,7 +1327,7 @@ fn run_fmp4_stream_sync(
                     audio_started = true;
                 }
                 let enc_tb = (*atx.encoder.as_ptr()).time_base;
-                let _ = atx.process_packet(Some(&packet), |mut out_pkt| {
+                let _ = atx.process_packet(Some(&packet), |out_pkt| {
                     let p = out_pkt.as_mut_ptr();
                     (*p).stream_index = aud_out_idx;
                     ffi::av_packet_rescale_ts(p, enc_tb, aud_tb);
@@ -1243,7 +1344,7 @@ fn run_fmp4_stream_sync(
             }
             if let Some(ref mut vtx) = video_tx {
                 let enc_tb = (*vtx.encoder.as_ptr()).time_base;
-                let _ = vtx.process_packet(None, |mut out_pkt| {
+                let _ = vtx.process_packet(None, |out_pkt| {
                     let p = out_pkt.as_mut_ptr();
                     (*p).stream_index = out_vid_idx;
                     ffi::av_packet_rescale_ts(p, enc_tb, out_vid_tb);
@@ -1255,7 +1356,7 @@ fn run_fmp4_stream_sync(
                 (audio_tx.as_mut(), out_aud_idx, out_aud_tb)
             {
                 let enc_tb = (*atx.encoder.as_ptr()).time_base;
-                let _ = atx.process_packet(None, |mut out_pkt| {
+                let _ = atx.process_packet(None, |out_pkt| {
                     let p = out_pkt.as_mut_ptr();
                     (*p).stream_index = aud_out_idx;
                     ffi::av_packet_rescale_ts(p, enc_tb, aud_tb);
@@ -1394,7 +1495,7 @@ fn run_hls_transcode_sync(
         if s_idx == in_vid_idx {
             if let Some(ref mut vtx) = video_tx {
                 let enc_tb = vtx.encoder.time_base();
-                let _ = vtx.process_packet(Some(&packet), |mut out_pkt| {
+                let _ = vtx.process_packet(Some(&packet), |out_pkt| {
                     out_pkt.set_stream(out_vid_idx);
                     out_pkt.rescale_ts(enc_tb, out_vid_tb);
                     let _ = out_pkt.write_interleaved(&mut octx);
@@ -1411,7 +1512,7 @@ fn run_hls_transcode_sync(
                 (audio_tx.as_mut(), out_aud_idx, out_aud_tb)
         {
             let enc_tb = atx.encoder.time_base();
-            let _ = atx.process_packet(Some(&packet), |mut out_pkt| {
+            let _ = atx.process_packet(Some(&packet), |out_pkt| {
                 out_pkt.set_stream(aud_idx);
                 out_pkt.rescale_ts(enc_tb, aud_tb);
                 let _ = out_pkt.write_interleaved(&mut octx);
