@@ -350,7 +350,7 @@ pub fn start_fmp4_stream(
     video_bitrate: Option<u32>,
     audio_stream_index: Option<usize>,
 ) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let in_path = input_path.to_path_buf();
 
     tokio::spawn(async move {
@@ -970,11 +970,15 @@ impl VideoTranscoder {
             (*enc_v.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
         }
 
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
         let mut opts = ffmpeg::Dictionary::new();
         if codec.name() == "libx264" {
-            opts.set("preset", "veryfast");
+            let preset = if dst_h > 1080 { "superfast" } else { "veryfast" };
+            opts.set("preset", preset);
             opts.set("tune", "zerolatency");
-            opts.set("threads", "2");
+            opts.set("threads", &threads.to_string());
         } else if codec.name() == "h264_videotoolbox" {
             opts.set("allow_sw", "1");
             opts.set("realtime", "1");
@@ -995,8 +999,11 @@ impl VideoTranscoder {
     ) -> Result<Self, TranscodeError> {
         let mut dec_ctx = ffmpeg::codec::context::Context::from_parameters(in_params)
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+        let dec_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8) as c_int)
+            .unwrap_or(4);
         unsafe {
-            (*dec_ctx.as_mut_ptr()).thread_count = 2;
+            (*dec_ctx.as_mut_ptr()).thread_count = dec_threads;
         }
         let decoder = dec_ctx
             .decoder()
@@ -1274,7 +1281,7 @@ fn run_fmp4_stream_sync(
             return Err(TranscodeError::Ffmpeg("avformat_alloc_output_context2 failed".into()));
         }
 
-        let avio_buf_size = 32 * 1024;
+        let avio_buf_size = 64 * 1024;
         let avio_buf = ffi::av_malloc(avio_buf_size) as *mut u8;
         let sink = Box::into_raw(Box::new(StreamSink { tx, closed: false }));
         let avio_ctx = ffi::avio_alloc_context(
@@ -1303,7 +1310,12 @@ fn run_fmp4_stream_sync(
             (*(*out_vid_stream).codecpar).sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
         } else {
             ffi::avcodec_parameters_copy((*out_vid_stream).codecpar, in_vid_params.as_ptr());
-            (*(*out_vid_stream).codecpar).codec_tag = 0;
+            // Browsers (Safari & Chrome) require the `hvc1` FourCC tag for HEVC in fMP4
+            (*(*out_vid_stream).codecpar).codec_tag = if in_vid_params.id() == ffmpeg::codec::Id::HEVC {
+                u32::from_le_bytes(*b"hvc1")
+            } else {
+                0
+            };
             (*out_vid_stream).time_base = in_vid_tb.into();
             if in_vid_sar.numerator() > 0 && in_vid_sar.denominator() > 0 {
                 (*out_vid_stream).sample_aspect_ratio = in_vid_sar.into();

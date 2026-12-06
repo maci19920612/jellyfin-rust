@@ -61,6 +61,8 @@ struct HlsQuery {
     start_time_ticks: Option<i64>,
     #[serde(alias = "AudioStreamIndex")]
     audio_stream_index: Option<usize>,
+    #[serde(default, alias = "AllowHevc")]
+    allow_hevc: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -109,10 +111,14 @@ async fn transcode_fmp4(
         .as_deref()
         .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
 
-    let is_h264 = item
-        .media_streams()
-        .iter()
-        .any(|s| s.stream_type == "Video" && s.codec.as_deref() == Some("h264"));
+    let can_copy_video = item.media_streams().iter().any(|s| {
+        s.stream_type == "Video"
+            && match s.codec.as_deref() {
+                Some("h264") => true,
+                Some("hevc") | Some("h265") => q.allow_hevc,
+                _ => false,
+            }
+    });
     let start_secs = q
         .start_time_ticks
         .map(|t| (t.max(0) as f64) / 10_000_000.0);
@@ -121,7 +127,7 @@ async fn transcode_fmp4(
     let video_bitrate = q.video_bitrate.map(|b| b.clamp(150_000, 40_000_000));
     let rx = start_fmp4_stream(
         FsPath::new(input_path),
-        is_h264,
+        can_copy_video,
         state.transcode.default_hwaccel(),
         start_secs,
         max_height,

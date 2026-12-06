@@ -186,3 +186,61 @@ async fn fmp4_selects_requested_audio_stream_index() {
 
     let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
 }
+
+#[tokio::test]
+async fn fmp4_remuxes_hevc_with_hvc1_tag() {
+    let dir = std::env::temp_dir().join(format!("jf-hevc-remux-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mkv_path = dir.join("hevc_sample.mkv");
+
+    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=640x360:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2:sample_rate=48000",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "eac3",
+        ])
+        .arg(&mkv_path)
+        .status()
+        .expect("failed to generate HEVC fixture");
+    assert!(status.success());
+
+    // Remux HEVC video directly (copy_video = true) + transcode EAC3 -> AAC
+    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, None);
+    let mut out_bytes = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        out_bytes.extend_from_slice(&chunk.unwrap());
+    }
+    let out_mp4 = dir.join("hevc_remux.mp4");
+    std::fs::write(&out_mp4, &out_bytes).unwrap();
+
+    // Must contain `hvc1` FourCC box for Safari & Chrome native HEVC playback
+    assert!(
+        out_bytes.windows(4).any(|w| w == b"hvc1"),
+        "expected hvc1 box in remuxed HEVC fMP4"
+    );
+    let probed = probe_file(&out_mp4).await.expect("probe hevc_remux.mp4");
+    assert!(probed.streams.iter().any(|s| s.codec.as_deref() == Some("hevc")));
+    assert!(probed.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
+
+    let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
+}

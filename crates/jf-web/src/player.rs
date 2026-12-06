@@ -227,6 +227,25 @@ fn needs_remux(item: &BaseItemDto, streams: &[MediaStreamDto]) -> bool {
     !audio_ok
 }
 
+#[cfg(target_arch = "wasm32")]
+fn browser_supports_hevc() -> bool {
+    use wasm_bindgen::JsCast;
+    gloo_utils::document()
+        .create_element("video")
+        .ok()
+        .and_then(|el| el.dyn_into::<HtmlVideoElement>().ok())
+        .map(|v| {
+            let res = v.can_play_type(r#"video/mp4; codecs="hvc1.1.6.L120.90""#);
+            !res.is_empty()
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn browser_supports_hevc() -> bool {
+    false
+}
+
 fn build_stream_url(
     item_id: &str,
     token: &str,
@@ -239,6 +258,9 @@ fn build_stream_url(
         return format!("/Videos/{item_id}/stream?static=true&api_key={token}");
     }
     let mut url = format!("/Videos/{item_id}/transcode.mp4?api_key={token}");
+    if browser_supports_hevc() {
+        url.push_str("&allowHevc=true");
+    }
     if start_secs > 0.5 {
         let ticks = (start_secs * 10_000_000.0) as i64;
         url.push_str(&format!("&startTimeTicks={ticks}"));
@@ -906,7 +928,17 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 })}
                 oncanplay={Callback::from({
                     let is_buffering = is_buffering.clone();
-                    move |_| is_buffering.set(false)
+                    let is_paused = is_paused.clone();
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        is_buffering.set(false);
+                        if !*is_paused
+                            && let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && v.paused()
+                        {
+                            let _ = v.play();
+                        }
+                    }
                 })}
                 onplaying={Callback::from({
                     let is_buffering = is_buffering.clone();
