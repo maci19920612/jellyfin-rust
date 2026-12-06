@@ -4,6 +4,8 @@
 
 # Jellyfin Rust
 
+> **Note:** This project was implemented using an AI Agent.
+
 A full Rust port of the Jellyfin Media Server featuring:
 
 - **Native FFmpeg integration** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libavfilter`, `libavdevice` via `ffmpeg-next`) — zero `ffmpeg` / `ffprobe` CLI subprocess calls in production code.
