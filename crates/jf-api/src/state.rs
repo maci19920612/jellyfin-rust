@@ -57,6 +57,47 @@ impl AppState {
         self
     }
 
+    /// Validates that `raw_path` resolves inside `self.media_dir` (preventing
+    /// path traversal and symlink escapes outside the configured read-only media volume).
+    pub fn validate_path_in_media_dir(&self, raw_path: &str) -> Result<PathBuf, crate::error::ApiError> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(crate::error::ApiError::BadRequest("Path is required".to_string()));
+        }
+        let media_root = std::fs::canonicalize(&self.media_dir)
+            .unwrap_or_else(|_| self.media_dir.clone());
+        let candidate = std::path::Path::new(trimmed);
+        // Reject explicit parent-dir traversal segments up front
+        if candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(crate::error::ApiError::Forbidden);
+        }
+        let resolved = if candidate.exists() {
+            std::fs::canonicalize(candidate).map_err(|_| crate::error::ApiError::Forbidden)?
+        } else {
+            // For non-existent paths, canonicalize nearest existing ancestor to prevent existence oracle
+            let mut cur = candidate;
+            while !cur.exists() {
+                cur = match cur.parent() {
+                    Some(p) => p,
+                    None => return Err(crate::error::ApiError::Forbidden),
+                };
+            }
+            let canon_anc =
+                std::fs::canonicalize(cur).map_err(|_| crate::error::ApiError::Forbidden)?;
+            if !canon_anc.starts_with(&media_root) {
+                return Err(crate::error::ApiError::Forbidden);
+            }
+            candidate.to_path_buf()
+        };
+        if !resolved.starts_with(&media_root) {
+            return Err(crate::error::ApiError::Forbidden);
+        }
+        Ok(resolved)
+    }
+
     pub fn trigger_library_scan(&self) -> bool {
         if self
             .scan_in_progress

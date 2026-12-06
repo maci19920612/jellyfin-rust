@@ -106,6 +106,27 @@ struct ActiveTranscode {
     last_accessed: Instant,
 }
 
+/// Validates that `play_session_id` is a safe single-segment identifier
+/// (alphanumeric, `-`, or `_`, max 64 chars) so it can never traverse outside `base_dir`.
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates that an HLS asset filename is a safe single path component.
+pub fn is_valid_hls_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 #[derive(Clone)]
 pub struct TranscodeManager {
     base_dir: PathBuf,
@@ -163,6 +184,9 @@ impl TranscodeManager {
         input_path: &Path,
         params: &HlsParams,
     ) -> Result<PathBuf, TranscodeError> {
+        if !is_valid_session_id(play_session_id) {
+            return Err(TranscodeError::SessionNotFound);
+        }
         let _ = self.reap_idle_sessions(Duration::from_secs(600)).await;
         let session_dir = self.base_dir.join(play_session_id);
         let playlist_path = session_dir.join("main.m3u8");
@@ -214,13 +238,16 @@ impl TranscodeManager {
     }
 
     pub fn session_file_path(&self, play_session_id: &str, filename: &str) -> Option<PathBuf> {
-        if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+        if !is_valid_session_id(play_session_id) || !is_valid_hls_filename(filename) {
             return None;
         }
         Some(self.base_dir.join(play_session_id).join(filename))
     }
 
     pub async fn stop_session(&self, play_session_id: &str) -> bool {
+        if !is_valid_session_id(play_session_id) {
+            return false;
+        }
         let mut sessions = self.sessions.lock().await;
         if let Some(active) = sessions.remove(play_session_id) {
             active.cancel.store(true, Ordering::SeqCst);

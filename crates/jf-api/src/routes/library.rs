@@ -135,7 +135,8 @@ async fn add_virtual_folder(
         for part in p.split(',') {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
-                paths.push(trimmed.to_string());
+                let validated = state.validate_path_in_media_dir(trimmed)?;
+                paths.push(validated.to_string_lossy().to_string());
             }
         }
     }
@@ -143,8 +144,13 @@ async fn add_virtual_folder(
         && let Some(opts) = b.library_options
     {
         for info in opts.path_infos {
-            if !info.path.trim().is_empty() && !paths.contains(&info.path) {
-                paths.push(info.path);
+            let trimmed = info.path.trim();
+            if !trimmed.is_empty() {
+                let validated = state.validate_path_in_media_dir(trimmed)?;
+                let s = validated.to_string_lossy().to_string();
+                if !paths.contains(&s) {
+                    paths.push(s);
+                }
             }
         }
     }
@@ -185,10 +191,14 @@ async fn add_media_path(
         .get_library_by_name(&body.name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Library '{}' not found", body.name)))?;
-    let new_path = body
+    let raw_path = body
         .path
         .or_else(|| body.path_info.map(|p| p.path))
         .ok_or_else(|| ApiError::BadRequest("Path is required".to_string()))?;
+    let new_path = state
+        .validate_path_in_media_dir(&raw_path)?
+        .to_string_lossy()
+        .to_string();
     let mut paths = lib.paths();
     if !paths.contains(&new_path) {
         paths.push(new_path);

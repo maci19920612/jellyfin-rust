@@ -138,9 +138,12 @@ async fn logout(auth: AuthUser, State(state): State<AppState>) -> Result<StatusC
 }
 
 async fn list_users(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<UserDto>>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let users = state.db.list_users().await?;
     Ok(Json(
@@ -154,10 +157,13 @@ async fn get_me(auth: AuthUser, State(state): State<AppState>) -> Result<Json<Us
 }
 
 async fn get_user(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(user_id): Path<String>,
 ) -> Result<Json<UserDto>, ApiError> {
+    if auth.user.id != user_id && !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let user = state
         .db
@@ -218,6 +224,10 @@ async fn update_user_password(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
 
+    if body.reset_password && !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+
     if !body.reset_password
         && !auth.user.is_admin
         && !jf_auth::verify_password(&body.current_pw, &target.password_hash)
@@ -234,6 +244,13 @@ async fn update_user_password(
     let next_pw = if body.reset_password { "" } else { &body.new_pw };
     let hash = jf_auth::hash_password(next_pw).map_err(jf_auth::AuthError::from)?;
     state.db.update_user_password(&user_id, &hash).await?;
+    // Revoke other active sessions for this user upon password change/reset
+    let keep = if auth.user.id == user_id {
+        Some(auth.session.token.as_str())
+    } else {
+        None
+    };
+    let _ = state.db.delete_sessions_for_user(&user_id, keep).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

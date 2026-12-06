@@ -158,9 +158,12 @@ async fn system_endpoint(_auth: AuthUser) -> Json<Value> {
 }
 
 async fn get_configuration(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let qc = state
         .db
         .get_config("quick_connect_enabled")
@@ -428,15 +431,13 @@ async fn directory_contents(
         return Err(ApiError::Forbidden);
     }
     let root = canonical_media_root(&state);
-    let requested = if q.path.trim().is_empty() {
+    let canon_target = if q.path.trim().is_empty() {
         root.clone()
     } else {
-        std::path::PathBuf::from(q.path.trim())
+        state.validate_path_in_media_dir(&q.path)?
     };
-    let canon_target = std::fs::canonicalize(&requested)
-        .map_err(|_| ApiError::NotFound(format!("Directory {} not found", requested.display())))?;
-    if !canon_target.starts_with(&root) {
-        return Err(ApiError::Forbidden);
+    if !canon_target.is_dir() {
+        return Err(ApiError::NotFound("Directory not found".to_string()));
     }
 
     let mut entries = Vec::new();

@@ -108,6 +108,26 @@ async fn serve_file_streamed(
         .ok()
 }
 
+/// Quantizes requested resize dimensions to bounded buckets to prevent
+/// disk/CPU cache exhaustion via thousands of arbitrary width/height permutations.
+fn bucket_dimension(v: Option<u32>) -> Option<u32> {
+    let raw = v.filter(|&n| n > 0)?;
+    const BUCKETS: &[u32] = &[160, 240, 300, 320, 480, 640, 800, 960, 1280, 1920];
+    for &b in BUCKETS {
+        if raw <= b {
+            return Some(b);
+        }
+    }
+    Some(1920)
+}
+
+fn bucket_quality(q: Option<u8>) -> u8 {
+    match q.unwrap_or(90) {
+        0..=75 => 75,
+        _ => 90,
+    }
+}
+
 async fn serve_file_with_resize_cache(
     state: &AppState,
     norm_id: &str,
@@ -117,11 +137,13 @@ async fn serve_file_with_resize_cache(
     q: &ImageQuery,
 ) -> Option<Response> {
     let (_, src_meta_hash) = file_meta_tag(src_path).await?;
-    let has_resize = q.max_width.is_some_and(|w| w > 0) || q.max_height.is_some_and(|h| h > 0);
+    let eff_w = bucket_dimension(q.max_width);
+    let eff_h = bucket_dimension(q.max_height);
+    let has_resize = eff_w.is_some() || eff_h.is_some();
     if has_resize {
-        let mw = q.max_width.unwrap_or(0);
-        let mh = q.max_height.unwrap_or(0);
-        let qual = q.quality.unwrap_or(90).clamp(10, 100);
+        let mw = eff_w.unwrap_or(0);
+        let mh = eff_h.unwrap_or(0);
+        let qual = bucket_quality(q.quality);
         let cache_dir = state.data_dir.join("cache").join("images");
         let cache_file = cache_dir.join(format!(
             "{norm_id}_{}_{src_meta_hash}_w{mw}_h{mh}_q{qual}.jpg",
@@ -138,8 +160,8 @@ async fn serve_file_with_resize_cache(
         if jf_media::resize_image_jpeg(
             src_path,
             &cache_file,
-            q.max_width,
-            q.max_height,
+            eff_w,
+            eff_h,
             Some(qual),
         )
         .await
@@ -170,6 +192,18 @@ async fn serve_image(
     q: &ImageQuery,
 ) -> Result<Response, ApiError> {
     let norm_id = jf_db::normalize_id(item_id);
+    if norm_id.is_empty()
+        || norm_id.len() > 64
+        || !norm_id.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(ApiError::BadRequest("Invalid item ID".to_string()));
+    }
+    if !matches!(
+        image_type.to_ascii_lowercase().as_str(),
+        "primary" | "backdrop" | "logo" | "banner" | "thumb" | "art" | "disc" | "box"
+    ) {
+        return Err(ApiError::BadRequest("Invalid image type".to_string()));
+    }
 
     if let Some(img) = state.db.get_item_image(item_id, image_type).await? {
         let path = FsPath::new(&img.path);

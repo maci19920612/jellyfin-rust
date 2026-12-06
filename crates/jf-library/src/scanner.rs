@@ -59,7 +59,7 @@ pub async fn scan_library(db: &Db, lib: &LibraryRow) -> anyhow::Result<ScanSumma
         }
 
         let walker = WalkDir::new(root)
-            .follow_links(true)
+            .follow_links(false)
             .into_iter()
             .filter_entry(|e| !e.file_type().is_dir() || should_descend(root, e.path()));
 

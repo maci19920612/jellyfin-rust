@@ -49,13 +49,16 @@ struct PlaybackReportBody {
 }
 
 async fn list_sessions(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SessionInfoDto>>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let sessions = state.db.list_sessions().await?;
     let mut dtos = Vec::with_capacity(sessions.len());
     for s in sessions {
+        if !auth.user.is_admin && s.user_id != auth.user.id {
+            continue;
+        }
         if let Some(user) = state.db.get_user_by_id(&s.user_id).await? {
             dtos.push(SessionInfoDto::from_rows(&s, &user, &server_id));
         }

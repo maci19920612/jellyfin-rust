@@ -113,13 +113,15 @@ async fn transcode_fmp4(
         .any(|s| s.stream_type == "Video" && s.codec.as_deref() == Some("h264"));
     let start_secs = q.start_time_ticks.map(|t| t as f64 / 10_000_000.0);
 
+    let max_height = q.max_height.map(|h| h.clamp(144, 2160));
+    let video_bitrate = q.video_bitrate.map(|b| b.clamp(150_000, 40_000_000));
     let rx = start_fmp4_stream(
         FsPath::new(input_path),
         is_h264,
         state.transcode.default_hwaccel(),
         start_secs,
-        q.max_height,
-        q.video_bitrate,
+        max_height,
+        video_bitrate,
     );
 
     let stream = ReceiverStream::new(rx);
@@ -167,10 +169,16 @@ async fn hls_master_playlist(
 }
 
 async fn hls_file(
+    _auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, play_session_id, filename)): Path<(String, String, String)>,
     Query(q): Query<HlsQuery>,
 ) -> Result<Response, ApiError> {
+    if !jf_media::transcode::is_valid_session_id(&play_session_id)
+        || !jf_media::transcode::is_valid_hls_filename(&filename)
+    {
+        return Err(ApiError::BadRequest("Invalid HLS session or filename".to_string()));
+    }
     let item = state
         .db
         .get_item_by_id(&item_id)
@@ -182,10 +190,10 @@ async fn hls_file(
 
     if filename == "main.m3u8" {
         let params = HlsParams {
-            video_bitrate: q.video_bitrate.unwrap_or(4_000_000),
-            audio_bitrate: q.audio_bitrate.unwrap_or(192_000),
-            max_width: q.max_width,
-            max_height: q.max_height.or(Some(1080)),
+            video_bitrate: q.video_bitrate.unwrap_or(4_000_000).clamp(150_000, 40_000_000),
+            audio_bitrate: q.audio_bitrate.unwrap_or(192_000).clamp(64_000, 512_000),
+            max_width: q.max_width.map(|w| w.clamp(160, 3840)),
+            max_height: q.max_height.or(Some(1080)).map(|h| h.clamp(144, 2160)),
             hwaccel: state.transcode.default_hwaccel(),
             segment_seconds: 4,
             start_time_secs: q.start_time_ticks.map(|t| t as f64 / 10_000_000.0),
@@ -244,6 +252,7 @@ struct SubtitleQuery {
 }
 
 async fn get_subtitle(
+    _auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, _media_source_id, index, _format)): Path<(String, String, i32, String)>,
     Query(q): Query<SubtitleQuery>,

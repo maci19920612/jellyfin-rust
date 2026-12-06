@@ -207,8 +207,8 @@ async fn run_item_query(
         years,
         sort_by: params.sort_by,
         sort_order: params.sort_order,
-        start_index: params.start_index,
-        limit: params.limit,
+        start_index: params.start_index.map(|s| s.max(0)),
+        limit: params.limit.map(|l| l.clamp(0, 1000)),
         ..Default::default()
     };
 
@@ -589,6 +589,9 @@ async fn get_playlist_items(
         .get_playlist(&playlist_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("Playlist not found".into()))?;
+    if pl.owner_user_id != auth.user.id && !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let mut rows = Vec::new();
     for id in pl.item_ids() {
         if let Some(item) = state.db.get_item_by_id(&id).await? {
@@ -605,7 +608,7 @@ async fn get_playlist_items(
 }
 
 async fn add_playlist_items(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(playlist_id): Path<String>,
     Query(q): Query<IdsQuery>,
@@ -615,6 +618,9 @@ async fn add_playlist_items(
         .get_playlist(&playlist_id)
         .await?
         .ok_or_else(|| ApiError::NotFound("Playlist not found".into()))?;
+    if pl.owner_user_id != auth.user.id && !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let mut ids = pl.item_ids();
     for id in split_csv(q.ids) {
         if !ids.contains(&id) {
@@ -626,10 +632,13 @@ async fn add_playlist_items(
 }
 
 async fn create_collection(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<CreateCollectionQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let col = state
         .db
         .create_collection(&q.name, &split_csv(q.ids))
@@ -638,11 +647,14 @@ async fn create_collection(
 }
 
 async fn add_collection_items(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(collection_id): Path<String>,
     Query(q): Query<IdsQuery>,
 ) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let col = state
         .db
         .get_collection(&collection_id)

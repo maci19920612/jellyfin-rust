@@ -77,9 +77,19 @@ pub async fn discover_plugins(db: &Db, plugins_dir: &FsPath) -> anyhow::Result<u
             continue;
         };
         let id = manifest.id.unwrap_or_else(new_id);
-        let entry_path = manifest
-            .entry
-            .map(|e| entry.path().join(e).to_string_lossy().to_string());
+        let plugin_dir_canon = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
+        let entry_path = manifest.entry.and_then(|e| {
+            let p = entry.path().join(&e);
+            if p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None;
+            }
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            canon
+                .starts_with(&plugin_dir_canon)
+                .then(|| canon.to_string_lossy().to_string())
+        });
         db.upsert_plugin(&PluginRow {
             id,
             name: manifest.name,
@@ -146,10 +156,13 @@ async fn uninstall_plugin(
 }
 
 async fn get_plugin_config(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(plugin_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let plugins = state.db.list_plugins().await?;
     let norm = jf_db::normalize_id(&plugin_id);
     let plugin = plugins

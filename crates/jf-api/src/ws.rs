@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tracing::debug;
 
-use crate::extractors::MaybeAuthUser;
+use crate::extractors::AuthUser;
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,14 +68,10 @@ pub fn routes() -> Router<AppState> {
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
-    auth: MaybeAuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Response {
-    let user_name = auth
-        .0
-        .as_ref()
-        .map(|a| a.user.name.clone())
-        .unwrap_or_else(|| "anonymous".to_string());
+    let user_name = auth.user.name.clone();
     ws.on_upgrade(move |socket| handle_socket(socket, state, user_name))
 }
 

@@ -34,6 +34,24 @@ impl TestHarness {
         }
     }
 
+    async fn new_with_media(name: &str, media_dir: PathBuf) -> Self {
+        jf_media::ensure_ffmpeg_init();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "jf_e2e_{}_{}",
+            name,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = jf_db::connect_in_memory().await.expect("in-memory db");
+        let state = AppState::new(db, tmp_dir.clone()).with_media_dir(media_dir);
+        let app = build_router(state.clone());
+        Self {
+            app,
+            state,
+            tmp_dir,
+        }
+    }
+
     async fn send(&self, req: Request<Body>) -> (StatusCode, http::HeaderMap, Vec<u8>) {
         let resp = self.app.clone().oneshot(req).await.expect("oneshot");
         let status = resp.status();
@@ -1524,4 +1542,215 @@ async fn image_resize_and_disk_cache_e2e() {
     let (st, _, body2) = h.send(req2).await;
     assert_eq!(st, StatusCode::NOT_MODIFIED);
     assert!(body2.is_empty());
+}
+
+#[tokio::test]
+async fn security_hardening_e2e() {
+    let media_dir = std::env::temp_dir().join(format!("jf-sec-media-{}", jf_db::new_id()));
+    std::fs::create_dir_all(media_dir.join("movies")).unwrap();
+    let h = TestHarness::new_with_media("sec_hardening", media_dir.clone()).await;
+    let (admin_tok, _admin_id) = h.complete_setup_and_login().await;
+
+    // 1. Security headers present on responses (M-2)
+    let (st, hdrs, _) = h
+        .send(
+            Request::builder()
+                .uri("/System/Info/Public")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("x-content-type-options").unwrap().to_str().unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        hdrs.get("x-frame-options").unwrap().to_str().unwrap(),
+        "SAMEORIGIN"
+    );
+    assert_eq!(
+        hdrs.get("referrer-policy").unwrap().to_str().unwrap(),
+        "no-referrer"
+    );
+
+    // 2. C-1 & H-1: Unauthenticated HLS & subtitle endpoints return 401; path traversal in play_session_id returns 400
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .uri("/Videos/abc123/hls/sess1/main.m3u8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .uri("/Videos/abc123/abc123/Subtitles/0/Stream.vtt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = h
+        .json_req(
+            Method::GET,
+            "/Videos/abc123/hls/..%2F..%2Fetc/passwd",
+            Some(&admin_tok),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 3. C-2: DLNA rejects malicious XML/XSS server_id and adds sandbox CSP
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .uri("/dlna/bad%3Cscript%3E/description.xml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, dlna_hdrs, _) = h
+        .send(
+            Request::builder()
+                .uri("/dlna/server-123/description.xml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        dlna_hdrs
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "default-src 'none'; sandbox"
+    );
+
+    // 4. C-3: Library creation & LiveTV local M3U tuner reject paths outside media_dir
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/Library/VirtualFolders?name=Escape&collectionType=movies&refreshLibrary=false",
+            Some(&admin_tok),
+            Some(json!({ "LibraryOptions": { "PathInfos": [{ "Path": "/etc" }] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/LiveTv/TunerHosts",
+            Some(&admin_tok),
+            Some(json!({ "Type": "m3u", "Url": "/etc/passwd", "FriendlyName": "Bad" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. H-2 & H-3: SSRF loopback blocked on set_item_image_url; invalid image_type rejected
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/Items/abcdef0123456789/Images/Primary/Url",
+            Some(&admin_tok),
+            Some(json!({ "Url": "http://127.0.0.1:8096/health" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/Items/abcdef0123456789/Images/..%2Fevil/Url",
+            Some(&admin_tok),
+            Some(json!({ "Url": "https://example.com/a.jpg" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. H-4 & M-1: Non-admin user cannot reset password without admin, cannot read /System/Configuration or /Users,
+    // and password change revokes other active sessions
+    let (st, user_json) = h
+        .json_req(
+            Method::POST,
+            "/Users/New",
+            Some(&admin_tok),
+            Some(json!({ "Name": "alice", "Password": "secret1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_id = user_json["Id"].as_str().unwrap().to_string();
+
+    let (st, auth1) = h
+        .json_req(
+            Method::POST,
+            "/Users/AuthenticateByName",
+            None,
+            Some(json!({ "Username": "alice", "Pw": "secret1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_tok1 = auth1["AccessToken"].as_str().unwrap().to_string();
+
+    let (st, auth2) = h
+        .json_req(
+            Method::POST,
+            "/Users/AuthenticateByName",
+            None,
+            Some(json!({ "Username": "alice", "Pw": "secret1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let alice_tok2 = auth2["AccessToken"].as_str().unwrap().to_string();
+
+    // Non-admin blocked from admin endpoints
+    let (st, _) = h
+        .json_req(Method::GET, "/System/Configuration", Some(&alice_tok1), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h
+        .json_req(Method::GET, "/Users", Some(&alice_tok1), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Non-admin blocked from resetPassword=true bypass
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/Users/{alice_id}/Password"),
+            Some(&alice_tok1),
+            Some(json!({ "ResetPassword": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Valid password change revokes other session (alice_tok2) while keeping current session (alice_tok1)
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/Users/{alice_id}/Password"),
+            Some(&alice_tok1),
+            Some(json!({ "CurrentPw": "secret1", "NewPw": "secret2" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _) = h
+        .json_req(Method::GET, "/Users/Me", Some(&alice_tok1), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .json_req(Method::GET, "/Users/Me", Some(&alice_tok2), None)
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let _ = std::fs::remove_dir_all(&media_dir);
 }

@@ -43,7 +43,10 @@ impl IntoResponse for ApiError {
             }
             ApiError::Auth(_) | ApiError::Db(_) | ApiError::Internal(_) => {
                 tracing::error!(error = %self, "internal API error");
-                (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_string(),
+                )
             }
         };
         (status, Json(json!({ "error": msg }))).into_response()

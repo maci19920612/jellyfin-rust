@@ -357,9 +357,25 @@ pub fn apply_client_preferences(prefs: &UserPreferences) {
         _ => "0 2px 4px rgba(0,0,0,0.9)",
     };
 
+    let safe_cue_color = if prefs.subtitle_text_color.len() == 7
+        && prefs.subtitle_text_color.starts_with('#')
+        && prefs.subtitle_text_color[1..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        prefs.subtitle_text_color.as_str()
+    } else {
+        "#ffffff"
+    };
+    let safe_custom_css: String = prefs
+        .custom_css
+        .lines()
+        .filter(|line| !line.trim_start().to_ascii_lowercase().starts_with("@import"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let css = format!(
-        ":root {{ --bg: {bg}; --bg-card: {bg_card}; --bg-elevated: {bg_elev}; --text: {text}; --accent: {accent}; --jf-cue-size: {cue_size}; --jf-cue-weight: {cue_weight}; --jf-cue-font: {cue_font}; --jf-cue-color: {}; --jf-cue-shadow: {cue_shadow}; }}\n{}",
-        prefs.subtitle_text_color, prefs.custom_css
+        ":root {{ --bg: {bg}; --bg-card: {bg_card}; --bg-elevated: {bg_elev}; --text: {text}; --accent: {accent}; --jf-cue-size: {cue_size}; --jf-cue-weight: {cue_weight}; --jf-cue-font: {cue_font}; --jf-cue-color: {safe_cue_color}; --jf-cue-shadow: {cue_shadow}; }}\n{safe_custom_css}",
     );
 
     if let Some(head) = doc.head() {

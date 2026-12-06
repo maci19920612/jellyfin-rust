@@ -163,9 +163,12 @@ async fn live_tv_info(
 }
 
 async fn list_tuners(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<TunerHostRow>>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     Ok(Json(state.db.list_tuner_hosts().await?))
 }
 
@@ -177,14 +180,22 @@ async fn add_tuner(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    let trimmed_url = body.url.trim();
+    let is_http = trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://");
+    let local_m3u = if !is_http {
+        Some(state.validate_path_in_media_dir(trimmed_url)?)
+    } else {
+        None
+    };
+
     let tuner = state
         .db
-        .create_tuner_host(&body.tuner_type, &body.url, body.friendly_name.as_deref())
+        .create_tuner_host(&body.tuner_type, trimmed_url, body.friendly_name.as_deref())
         .await?;
 
-    let p = std::path::Path::new(&body.url);
-    if p.is_file()
-        && let Ok(content) = tokio::fs::read_to_string(p).await
+    if let Some(p) = local_m3u
+        && p.is_file()
+        && let Ok(content) = tokio::fs::read_to_string(&p).await
     {
         let channels = parse_m3u_playlist(&tuner.id, &content);
         let _ = state.db.replace_channels_for_tuner(&tuner.id, &channels).await;

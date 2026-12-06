@@ -46,15 +46,41 @@ async fn profile_infos(_auth: AuthUser) -> Json<Vec<DeviceProfileInfoDto>> {
     }])
 }
 
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 async fn device_description(
     State(state): State<AppState>,
     Path(server_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let server_name = state
-        .db
-        .get_config("server_name")
-        .await?
-        .unwrap_or_else(|| "Jellyfin Rust".to_string());
+    if server_id.is_empty()
+        || server_id.len() > 64
+        || !server_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(ApiError::NotFound("Invalid server id".to_string()));
+    }
+    let server_name = xml_escape(
+        &state
+            .db
+            .get_config("server_name")
+            .await?
+            .unwrap_or_else(|| "Jellyfin Rust".to_string()),
+    );
+    let safe_id = xml_escape(&server_id);
     let xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
@@ -64,14 +90,14 @@ async fn device_description(
     <friendlyName>{server_name}</friendlyName>
     <manufacturer>Jellyfin</manufacturer>
     <modelName>Jellyfin Rust Server</modelName>
-    <UDN>uuid:{server_id}</UDN>
+    <UDN>uuid:{safe_id}</UDN>
     <serviceList>
       <service>
         <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>
         <serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId>
-        <SCPDURL>/dlna/{server_id}/contentdirectory/contentdirectory.xml</SCPDURL>
-        <controlURL>/dlna/{server_id}/contentdirectory/control</controlURL>
-        <eventSubURL>/dlna/{server_id}/contentdirectory/events</eventSubURL>
+        <SCPDURL>/dlna/{safe_id}/contentdirectory/contentdirectory.xml</SCPDURL>
+        <controlURL>/dlna/{safe_id}/contentdirectory/control</controlURL>
+        <eventSubURL>/dlna/{safe_id}/contentdirectory/events</eventSubURL>
       </service>
     </serviceList>
   </device>
@@ -79,7 +105,10 @@ async fn device_description(
     );
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/xml; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
+        ],
         xml,
     )
         .into_response())

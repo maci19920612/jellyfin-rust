@@ -250,6 +250,26 @@ impl Db {
         Ok(())
     }
 
+    pub async fn delete_sessions_for_user(
+        &self,
+        user_id: &str,
+        keep_token: Option<&str>,
+    ) -> Result<u64, sqlx::Error> {
+        let res = if let Some(tok) = keep_token {
+            sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token != ?")
+                .bind(user_id)
+                .bind(tok)
+                .execute(&self.pool)
+                .await?
+        } else {
+            sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?
+        };
+        Ok(res.rows_affected())
+    }
+
     pub async fn delete_device_sessions(&self, device_id: &str) -> Result<u64, sqlx::Error> {
         let res = sqlx::query("DELETE FROM sessions WHERE device_id = ?")
             .bind(device_id)

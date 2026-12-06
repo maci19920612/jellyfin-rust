@@ -178,6 +178,84 @@ pub async fn update_item_metadata(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn validate_safe_item_id(raw: &str) -> Result<String, ApiError> {
+    let norm = jf_db::normalize_id(raw);
+    if norm.is_empty()
+        || norm.len() > 64
+        || !norm.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(ApiError::BadRequest("Invalid item ID".to_string()));
+    }
+    Ok(norm)
+}
+
+fn validate_image_type(raw: &str) -> Result<&'static str, ApiError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "primary" => Ok("Primary"),
+        "backdrop" => Ok("Backdrop"),
+        "logo" => Ok("Logo"),
+        "banner" => Ok("Banner"),
+        "thumb" => Ok("Thumb"),
+        "art" => Ok("Art"),
+        "disc" => Ok("Disc"),
+        "box" => Ok("Box"),
+        _ => Err(ApiError::BadRequest("Invalid image type".to_string())),
+    }
+}
+
+fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+/// Validates that a remote image URL is HTTP(S) and resolves only to public IPs (SSRF guard).
+async fn validate_public_http_url(raw_url: &str) -> Result<(), ApiError> {
+    let uri: http::Uri = raw_url
+        .parse()
+        .map_err(|_| ApiError::BadRequest("Invalid URL".to_string()))?;
+    let scheme = uri.scheme_str().unwrap_or("");
+    if !matches!(scheme, "http" | "https") {
+        return Err(ApiError::BadRequest("Only http/https URLs are allowed".to_string()));
+    }
+    let host = uri
+        .host()
+        .ok_or_else(|| ApiError::BadRequest("URL host is required".to_string()))?;
+    let port = uri
+        .port_u16()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| ApiError::BadRequest("Unable to resolve URL host".to_string()))?;
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_forbidden_ip(addr.ip()) {
+            return Err(ApiError::Forbidden);
+        }
+    }
+    if !resolved_any {
+        return Err(ApiError::BadRequest("URL host did not resolve".to_string()));
+    }
+    Ok(())
+}
+
 pub async fn delete_item_image(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -186,8 +264,9 @@ pub async fn delete_item_image(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    let norm = jf_db::normalize_id(&item_id);
-    clear_cached_visuals(&state, &norm, Some(&image_type)).await;
+    let norm = validate_safe_item_id(&item_id)?;
+    let safe_type = validate_image_type(&image_type)?;
+    clear_cached_visuals(&state, &norm, Some(safe_type)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -200,22 +279,25 @@ async fn set_item_image_url(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    let norm = jf_db::normalize_id(&item_id);
+    let norm = validate_safe_item_id(&item_id)?;
+    let safe_type = validate_image_type(&image_type)?;
+    let url = body.url.trim();
+    validate_public_http_url(url).await?;
     let provider = TvMazeProvider::new();
     let bytes = provider
-        .download_image(body.url.trim())
+        .download_image(url)
         .await
         .ok_or_else(|| ApiError::BadRequest("Failed to download image from URL".to_string()))?;
 
     let poster_dir = state.data_dir.join("posters");
     let _ = tokio::fs::create_dir_all(&poster_dir).await;
-    let file_path = poster_dir.join(format!("{norm}_{}.jpg", image_type.to_ascii_lowercase()));
+    let file_path = poster_dir.join(format!("{norm}_{}.jpg", safe_type.to_ascii_lowercase()));
     tokio::fs::write(&file_path, &bytes)
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
     state
         .db
-        .upsert_item_image(&norm, &image_type, &file_path.to_string_lossy())
+        .upsert_item_image(&norm, safe_type, &file_path.to_string_lossy())
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
