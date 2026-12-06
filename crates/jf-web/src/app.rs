@@ -2864,33 +2864,44 @@ fn search_view(props: &SearchProps) -> Html {
     let term = use_state(String::new);
     let results = use_state(Vec::<BaseItemDto>::new);
     let loading = use_state(|| false);
+    let search_seq = use_mut_ref(|| 0u64);
 
     let on_input = {
         let term = term.clone();
         let results = results.clone();
         let loading = loading.clone();
+        let search_seq = search_seq.clone();
         let auth = props.auth.clone();
         Callback::from(move |e: InputEvent| {
             let input: HtmlInputElement = e.target_unchecked_into();
             let val = input.value();
             term.set(val.clone());
+            let my_seq = {
+                let mut s = search_seq.borrow_mut();
+                *s += 1;
+                *s
+            };
+            if val.trim().is_empty() {
+                results.set(Vec::new());
+                loading.set(false);
+                return;
+            }
+            loading.set(true);
             let results = results.clone();
             let loading = loading.clone();
+            let search_seq = search_seq.clone();
             let auth = auth.clone();
             spawn_local(async move {
-                if val.trim().is_empty() {
-                    results.set(Vec::new());
+                let enc: String = js_sys::encode_uri_component(val.trim()).into();
+                let res =
+                    api::fetch_items(&auth, &format!("Recursive=true&SearchTerm={enc}&Limit=30"))
+                        .await;
+                if *search_seq.borrow() == my_seq {
+                    if let Ok(r) = res {
+                        results.set(r.items);
+                    }
                     loading.set(false);
-                    return;
                 }
-                loading.set(true);
-                if let Ok(res) =
-                    api::fetch_items(&auth, &format!("Recursive=true&SearchTerm={val}&Limit=30"))
-                        .await
-                {
-                    results.set(res.items);
-                }
-                loading.set(false);
             });
         })
     };
