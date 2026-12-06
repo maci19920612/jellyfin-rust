@@ -277,6 +277,75 @@ fn build_stream_url(
     url
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct VttCue {
+    start: f64,
+    end: f64,
+    text: String,
+}
+
+fn parse_vtt_ts(raw: &str) -> Option<f64> {
+    let clean = raw.trim().split_whitespace().next()?;
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.as_slice() {
+        [h, m, s] => {
+            let h: f64 = h.parse().ok()?;
+            let m: f64 = m.parse().ok()?;
+            let s: f64 = s.replace(',', ".").parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + s)
+        }
+        [m, s] => {
+            let m: f64 = m.parse().ok()?;
+            let s: f64 = s.replace(',', ".").parse().ok()?;
+            Some(m * 60.0 + s)
+        }
+        _ => None,
+    }
+}
+
+fn strip_vtt_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+fn parse_vtt_cues(raw: &str) -> Vec<VttCue> {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block.lines().collect();
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((lhs, rhs)) = lines[ts_idx].split_once("-->") else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (parse_vtt_ts(lhs), parse_vtt_ts(rhs)) else {
+            continue;
+        };
+        let text = strip_vtt_tags(&lines[ts_idx + 1..].join("\n"))
+            .trim()
+            .to_string();
+        if !text.is_empty() && end > start {
+            cues.push(VttCue { start, end, text });
+        }
+    }
+    cues
+}
+
 fn resolve_displayed_time(current_time: f64, scrubbing_time: Option<f64>) -> f64 {
     scrubbing_time.unwrap_or(current_time).max(0.0)
 }
@@ -300,6 +369,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let show_sub_offset = use_state(|| false);
     let show_playback_info = use_state(|| false);
     let sub_offset_secs = use_state(|| 0.0_f64);
+    let sub_cues = use_state(Vec::<VttCue>::new);
 
     let audio_idx = use_state(|| props.initial_audio_index);
     let subtitle_idx = use_state(|| {
@@ -490,6 +560,43 @@ pub fn video_player(props: &PlayerProps) -> Html {
             .find(|s| s.index == idx)
             .cloned()
     });
+
+    let sub_fetch_url = active_subtitle.as_ref().map(|sub| {
+        let start_ticks = if !is_direct && *base_offset > 1.0 {
+            Some((*base_offset * 10_000_000.0) as i64)
+        } else {
+            None
+        };
+        let mut url = format!(
+            "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={}",
+            props.item.id, props.item.id, sub.index, props.auth.token
+        );
+        if let Some(ticks) = start_ticks {
+            url.push_str(&format!("&startTimeTicks={ticks}"));
+        }
+        url
+    });
+
+    {
+        let sub_cues = sub_cues.clone();
+        use_effect_with(sub_fetch_url.clone(), move |url_opt| {
+            if let Some(url) = url_opt.clone() {
+                spawn_local(async move {
+                    if let Ok(resp) = gloo_net::http::Request::get(&url).send().await
+                        && resp.ok()
+                        && let Ok(text) = resp.text().await
+                    {
+                        sub_cues.set(parse_vtt_cues(&text));
+                    } else {
+                        sub_cues.set(Vec::new());
+                    }
+                });
+            } else {
+                sub_cues.set(Vec::new());
+            }
+            || ()
+        });
+    }
 
     let on_timeupdate = {
         let video_ref = video_ref.clone();
@@ -970,46 +1077,87 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         }
                     }
                 })}
-            >
-                {
-                    if let Some(sub) = &active_subtitle {
-                        let start_ticks = if !is_direct && *base_offset > 1.0 {
-                            Some((*base_offset * 10_000_000.0) as i64)
+            />
+
+            {
+                if active_subtitle.is_some() && !sub_cues.is_empty() {
+                    let stream_time = if is_direct {
+                        *current_time
+                    } else {
+                        (*current_time - *base_offset).max(0.0)
+                    };
+                    let cue_t = stream_time - *sub_offset_secs;
+                    let active_texts: Vec<&str> = sub_cues
+                        .iter()
+                        .filter(|c| c.start <= cue_t && cue_t <= c.end)
+                        .map(|c| c.text.as_str())
+                        .collect();
+                    if !active_texts.is_empty() {
+                        let cue_size = crate::settings::compute_cue_size_css(&user_prefs);
+                        let cue_weight = if user_prefs.subtitle_text_weight == "Bold" {
+                            "700"
                         } else {
-                            None
+                            "400"
                         };
-                        let mut sub_url = format!(
-                            "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={}&position={}",
-                            props.item.id, props.item.id, sub.index, props.auth.token, sub_position
-                        );
-                        if let Some(ticks) = start_ticks {
-                            sub_url.push_str(&format!("&startTimeTicks={ticks}"));
-                        }
-                        if sub_offset_secs.abs() > 0.05 {
-                            sub_url.push_str(&format!("&offsetSeconds={:.1}", *sub_offset_secs));
-                        }
-                        let track_key = format!(
-                            "{}:{}:{:.1}:{}",
-                            sub.index,
-                            start_ticks.unwrap_or(0),
-                            *sub_offset_secs,
-                            sub_position
+                        let cue_font = match user_prefs.subtitle_font.as_str() {
+                            "Sans-serif" => "Arial, Helvetica, sans-serif",
+                            "Serif" => "Georgia, 'Times New Roman', serif",
+                            "Monospace" | "Typewriter" => "'Courier New', Courier, monospace",
+                            _ => "'Noto Sans', -apple-system, BlinkMacSystemFont, sans-serif",
+                        };
+                        let cue_shadow = match user_prefs.subtitle_drop_shadow.as_str() {
+                            "None" => "none",
+                            "Raised" => "0 -1px 2px rgba(0,0,0,0.9), 0 2px 3px rgba(0,0,0,0.95)",
+                            "Depressed" => "0 1px 1px rgba(255,255,255,0.25), 0 -1px 2px rgba(0,0,0,0.95)",
+                            "Uniform" => "-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000",
+                            _ => "0 2px 4px rgba(0,0,0,0.9)",
+                        };
+                        let cue_color = if user_prefs.subtitle_text_color.len() == 7
+                            && user_prefs.subtitle_text_color.starts_with('#')
+                            && user_prefs.subtitle_text_color[1..]
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit())
+                        {
+                            user_prefs.subtitle_text_color.as_str()
+                        } else {
+                            "#ffffff"
+                        };
+                        let cue_style = format!(
+                            "font-size:{cue_size};font-weight:{cue_weight};font-family:{cue_font};color:{cue_color};text-shadow:{cue_shadow};"
                         );
                         html! {
-                            <track
-                                key={track_key}
-                                kind="subtitles"
-                                label={sub.label()}
-                                srclang={sub.language.clone().unwrap_or_else(|| "en".to_string())}
-                                src={sub_url}
-                                default=true
-                            />
+                            <div class={classes!(
+                                "jf-sub-overlay",
+                                (sub_position == "top").then_some("jf-sub-top"),
+                                (*osd_visible).then_some("jf-sub-osd-visible")
+                            )}>
+                                {
+                                    for active_texts.into_iter().map(|txt| {
+                                        html! {
+                                            <div class="jf-sub-cue" style={cue_style.clone()}>
+                                                {
+                                                    for txt.lines().enumerate().map(|(li, line)| {
+                                                        html! {
+                                                            <>
+                                                                if li > 0 { <br /> }
+                                                                {line}
+                                                            </>
+                                                        }
+                                                    })
+                                                }
+                                            </div>
+                                        }
+                                    })
+                                }
+                            </div>
                         }
                     } else {
                         html! {}
                     }
+                } else {
+                    html! {}
                 }
-            </video>
+            }
 
             {
                 if *is_buffering {
