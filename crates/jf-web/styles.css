@@ -1241,7 +1241,8 @@ input, select { font: inherit; color: var(--text); }
   top: 0;
   left: 0;
   right: 0;
-  padding: 14px 22px 44px;
+  z-index: 80;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) 22px 44px;
   background: linear-gradient(180deg, rgba(16, 16, 16, 0.78) 0%, rgba(16, 16, 16, 0) 100%);
   display: flex;
   align-items: center;
@@ -1253,9 +1254,14 @@ input, select { font: inherit; color: var(--text); }
   display: inline-flex;
   align-items: center;
   gap: 12px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 8px;
   font-size: 15px;
   font-weight: 500;
   color: #fff;
+  cursor: pointer;
+  touch-action: manipulation;
 }
 
 .jf-osd-bottom {
@@ -1263,7 +1269,8 @@ input, select { font: inherit; color: var(--text); }
   left: 0;
   right: 0;
   bottom: 0;
-  padding: 54px 20px 18px;
+  z-index: 80;
+  padding: 54px 20px calc(18px + env(safe-area-inset-bottom, 0px));
   background: linear-gradient(0deg, rgba(16, 16, 16, 0.82) 0%, rgba(16, 16, 16, 0) 100%);
   transition: opacity 0.3s ease-out;
 }
@@ -2808,21 +2815,24 @@ input, select { font: inherit; color: var(--text); }
   }
 
   /* Video player mobile OSD */
-  .jf-player-top {
-    padding: 10px 12px;
-    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+  .jf-osd-top {
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 12px 32px;
   }
 
-  .jf-player-title {
+  .jf-osd-title-btn {
     font-size: 14px;
-    max-width: 68vw;
+    gap: 8px;
+    max-width: calc(100vw - 24px);
+  }
+
+  .jf-osd-title-btn span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .jf-player-bottom {
-    padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  .jf-osd-bottom {
+    padding: 36px 12px calc(14px + env(safe-area-inset-bottom, 0px));
   }
 
   .jf-controls-row {

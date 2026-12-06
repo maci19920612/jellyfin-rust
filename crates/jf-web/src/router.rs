@@ -167,14 +167,37 @@ pub fn replace_route(route: &Route) {
 }
 
 pub fn navigate_back() {
+    navigate_back_or(Route::Home);
+}
+
+pub fn navigate_back_or(fallback: Route) {
     if let Some(w) = window() {
+        let before = w.location().hash().unwrap_or_default();
         if let Ok(hist) = w.history()
             && hist.length().unwrap_or(0) > 1
         {
             let _ = hist.back();
+            // iOS Safari / standalone PWA fallback: if history.back() did not
+            // change the hash (e.g. player was opened directly or prior entry
+            // wasn't a hash route), navigate explicitly to the fallback route.
+            #[cfg(target_arch = "wasm32")]
+            {
+                let fallback_hash = fallback.to_hash();
+                gloo_timers::callback::Timeout::new(180, move || {
+                    if let Some(win) = window() {
+                        let after = win.location().hash().unwrap_or_default();
+                        if after == before {
+                            let _ = win.location().set_hash(&fallback_hash);
+                        }
+                    }
+                })
+                .forget();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = (&before, &fallback);
             return;
         }
-        let _ = w.location().set_hash("#/home");
+        let _ = w.location().set_hash(&fallback.to_hash());
     }
 }
 

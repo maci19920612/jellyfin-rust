@@ -51,7 +51,13 @@ pub fn app() -> Html {
             if win.location().hash().unwrap_or_default().is_empty() {
                 router::push_route(&Route::Home);
             }
+            let route_hash = route.clone();
+            let user_menu_hash = user_menu_open.clone();
             let hash_listener = EventListener::new(&win, "hashchange", move |_| {
+                user_menu_hash.set(false);
+                route_hash.set(router::current_route());
+            });
+            let pop_listener = EventListener::new(&win, "popstate", move |_| {
                 user_menu_open.set(false);
                 route.set(router::current_route());
             });
@@ -62,6 +68,7 @@ pub fn app() -> Html {
             });
             move || {
                 drop(hash_listener);
+                drop(pop_listener);
                 drop(auth_listener);
             }
         });
@@ -600,6 +607,7 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
         });
     }
 
+    let fallback_detail_id = props.item_id.clone();
     match (*item).clone() {
         Some(loaded) => html! {
             <VideoPlayer
@@ -608,12 +616,28 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
                 initial_audio_index={props.audio_idx}
                 initial_subtitle_index={props.subtitle_idx}
                 restart={props.restart}
-                on_close={Callback::from(|_| router::navigate_back())}
+                on_close={Callback::from(move |_| {
+                    router::navigate_back_or(Route::ItemDetail(fallback_detail_id.clone()));
+                })}
                 on_switch_item={props.on_switch_item.clone()}
             />
         },
         None => html! {
             <div class="jf-player-root">
+                <div class="jf-osd-top">
+                    <button
+                        type="button"
+                        class="jf-osd-title-btn"
+                        aria-label="Back"
+                        onclick={Callback::from(move |e: MouseEvent| {
+                            e.stop_propagation();
+                            router::navigate_back_or(Route::ItemDetail(fallback_detail_id.clone()));
+                        })}
+                    >
+                        {icons::arrow_back(22)}
+                        <span>{"Back"}</span>
+                    </button>
+                </div>
                 <div class="jf-player-spinner-wrap" role="status" aria-label="Loading media">
                     <div class="jf-player-spinner" />
                 </div>

@@ -1087,7 +1087,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let item_id = props.item.id.clone();
         let ticks = (*current_time * 10_000_000.0) as i64;
         let on_close = props.on_close.clone();
+        let video_ref = video_ref.clone();
         Callback::from(move |_| {
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                let _ = v.pause();
+                let _ = v.remove_attribute("src");
+                v.load();
+            }
             let auth = auth.clone();
             let item_id = item_id.clone();
             spawn_local(async move {
@@ -1276,6 +1282,22 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     activity_tick.set(*activity_tick + 1);
                 }
             })}
+            ontouchstart={Callback::from({
+                let osd_visible = osd_visible.clone();
+                let activity_tick = activity_tick.clone();
+                move |_| {
+                    osd_visible.set(true);
+                    activity_tick.set(*activity_tick + 1);
+                }
+            })}
+            onpointerdown={Callback::from({
+                let osd_visible = osd_visible.clone();
+                let activity_tick = activity_tick.clone();
+                move |_| {
+                    osd_visible.set(true);
+                    activity_tick.set(*activity_tick + 1);
+                }
+            })}
         >
             <video
                 ref={video_ref.clone()}
@@ -1347,9 +1369,14 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 onclick={Callback::from({
                     let toggle_play = toggle_play.clone();
                     let open_menu = open_menu.clone();
+                    let osd_visible = osd_visible.clone();
+                    let activity_tick = activity_tick.clone();
                     move |_| {
                         if *open_menu != OpenMenu::None {
                             open_menu.set(OpenMenu::None);
+                        } else if !*osd_visible {
+                            osd_visible.set(true);
+                            activity_tick.set(*activity_tick + 1);
                         } else {
                             toggle_play.emit(());
                         }
@@ -1531,10 +1558,19 @@ pub fn video_player(props: &PlayerProps) -> Html {
             }
 
             <div class={classes!("jf-osd-top", osd_cls)}>
-                <button class="jf-osd-title-btn" onclick={Callback::from({
-                    let on_back = on_back.clone();
-                    move |_| on_back.emit(())
-                })}>
+                <button
+                    type="button"
+                    class="jf-osd-title-btn"
+                    aria-label="Back"
+                    onclick={Callback::from({
+                        let on_back = on_back.clone();
+                        move |e: MouseEvent| {
+                            e.prevent_default();
+                            e.stop_propagation();
+                            on_back.emit(());
+                        }
+                    })}
+                >
                     {icons::arrow_back(22)}
                     <span>{header_title}</span>
                 </button>
