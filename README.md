@@ -1,10 +1,183 @@
+<p align="center">
+  <img src="assets/logo-banner.svg" alt="Jellyfin Rust" width="420" />
+</p>
+
 # Jellyfin Rust
 
 A full Rust port of the Jellyfin Media Server featuring:
 
-- **Native FFmpeg integration** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample` via `ffmpeg-next`) — zero `ffmpeg` / `ffprobe` CLI subprocess calls.
-- **Pure-Rust WebAssembly frontend** (`crates/jf-web` built with `yew` + `trunk`) implementing the official Jellyfin single-bar layout, Home shelves, poster grids, Series/Season/Episode detail views, and minimalist full-screen OSD video player.
-- **Jellyfin REST & WebSocket API compatibility**: Startup wizard, Argon2id auth & API keys, Libraries & `.ignore` scanner, Movies/Shows/Seasons/Episodes/Music, NFO/Lyrics/TMDB/MusicBrainz metadata, native fMP4 & HLS transcoding, auto-generated JPEG thumbnails, on-demand embedded & external WebVTT subtitles, SyncPlay, Live TV (M3U + XMLTV + DVR timers), DLNA/UPnP, Plugins, Scheduled Tasks, Playlists, Collections, and Activity Log.
+- **Native FFmpeg integration** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libavfilter`, `libavdevice` via `ffmpeg-next`) — zero `ffmpeg` / `ffprobe` CLI subprocess calls in production code.
+- **Pure-Rust WebAssembly frontend** (`crates/jf-web` built with `yew` + `trunk`) implementing the Jellyfin layout, Home shelves, dynamic title-bar libraries, Directory Chooser, Series/Season/Episode views, Settings, Admin Dashboard, and full-screen OSD video player.
+- **Separate `appData` (read-write) and `media` (read-only) volumes** — the server never writes inside the media directory; SQLite, resized image caches, thumbnails, metadata, plugins, and transcodes live exclusively in `appData`.
+- **Jellyfin REST & WebSocket API compatibility**: Startup wizard, Argon2id auth & SHA-256 session tokens, API keys, Libraries & `.ignore` scanner, Movies/Shows/Seasons/Episodes/Music, NFO/Lyrics/TMDB/TVMaze/MusicBrainz metadata, native fMP4 & HLS transcoding, cached `libswscale` downscaled images with ETags, on-demand embedded & external WebVTT subtitles, SyncPlay, Live TV (M3U + XMLTV + DVR timers), opt-in DLNA/UPnP, Plugins, Scheduled Tasks, Playlists, Collections, and Activity Log.
+
+---
+
+## Prerequisites
+
+### Native Build
+- **Rust** `1.85+` (Rust 2024 edition) with the WebAssembly target:
+  ```bash
+  rustup target add wasm32-unknown-unknown
+  ```
+- **Trunk** (`v0.21+`) for bundling the WASM frontend:
+  ```bash
+  cargo install --locked trunk
+  ```
+- **FFmpeg 7 development libraries** + `pkg-config` + `clang`:
+  - **macOS (Homebrew):**
+    ```bash
+    brew install ffmpeg pkg-config
+    ```
+  - **Debian Trixie / Ubuntu 25+:**
+    ```bash
+    sudo apt-get install -y pkg-config clang libclang-dev \
+      libavformat-dev libavcodec-dev libavutil-dev \
+      libswscale-dev libswresample-dev libavfilter-dev libavdevice-dev
+    ```
+
+### Docker Build
+- **Docker** `24+` and **Docker Compose** `v2+` (no local Rust or FFmpeg installation required).
+
+---
+
+## Building & Starting the Server
+
+### Option 1: Docker Compose (Recommended)
+
+```bash
+# Build and start in the background
+docker compose up -d --build
+```
+
+Customize host ports and volume paths via environment variables:
+
+```bash
+JF_PORT=8096 \
+JF_APP_DATA_DIR=./app_data \
+JF_MEDIA_DIR=/path/to/your/media \
+JF_HWACCEL=none \
+docker compose up -d
+```
+
+- `/config` is mounted read-write (`${JF_APP_DATA_DIR:-./app_data}`).
+- `/media` is mounted strictly read-only (`${JF_MEDIA_DIR:-~/Downloads}:/media:ro`).
+- The container runs as non-root user `jellyfin` (`uid=1000`, `gid=1000`) with a built-in `/health` healthcheck.
+- For Linux Intel/AMD VAAPI hardware transcoding, set `JF_HWACCEL=vaapi` and uncomment the `/dev/dri:/dev/dri` device mapping in `docker-compose.yml`.
+
+To stop the container:
+```bash
+docker compose down
+```
+
+### Option 2: `start.sh` Helper Script (Local Native)
+
+`start.sh` builds both the WASM frontend and release `jf-server` binary, validates that `appData` and `media` do not overlap, and starts the server bound to `127.0.0.1:8096` by default:
+
+```bash
+./start.sh
+```
+
+With custom paths or options:
+
+```bash
+./start.sh \
+  --app-data ./app_data \
+  --media /path/to/your/media \
+  --port 8096 \
+  --hwaccel videotoolbox
+```
+
+Run `./start.sh --help` to view all options. To expose `start.sh` on your LAN, set `JF_HOST=0.0.0.0`.
+
+### Option 3: Manual Native Build & Run
+
+```bash
+# 1. Build the Rust WASM frontend (outputs to crates/jf-web/dist)
+(cd crates/jf-web && trunk build --release)
+
+# 2. Build the server binary
+cargo build --release --bin jf-server
+
+# 3. Start the server
+./target/release/jf-server \
+  --host 127.0.0.1 \
+  --port 8096 \
+  --data-dir ./app_data \
+  --media-dir /path/to/your/media \
+  --web-dir ./crates/jf-web/dist \
+  --hwaccel none
+```
+
+### First-Run Setup
+
+Open **http://127.0.0.1:8096/web/index.html** in your browser:
+
+1. Complete the **Startup Wizard** to create your initial administrator account (username + non-empty password).
+2. Sign in and open **Dashboard → Libraries → Add Media Library**.
+3. Choose a content type (`Movies`, `Shows`, `Music`, `Books`, `Home Videos and Photos`, `Music Videos`, or `Mixed Movies and Shows`) and pick any subfolder inside your configured `media` volume using the **Directory Chooser**.
+
+---
+
+## Server Configuration Reference
+
+Configuration values are loaded in the following precedence order (highest priority first):
+
+1. **CLI flags**
+2. **Environment variables**
+3. **TOML config file** (`--config <path>`)
+4. **Built-in defaults**
+
+### Options Table
+
+| CLI Flag | Environment Variable | TOML Key | Default | Description |
+| --- | --- | --- | --- | --- |
+| `--config <path>` | `JF_CONFIG` | — | *(none)* | Path to an optional TOML configuration file |
+| `--host <addr>` | `JF_HOST` | `host` | `0.0.0.0` (`127.0.0.1` in `start.sh`) | Bind IP address |
+| `--port <port>` | `JF_PORT` | `port` | `8096` | HTTP listen port |
+| `--data-dir <path>` | `JF_DATA_DIR` | `data_dir` | `./app_data` (`/config` in Docker) | Writable `appData` directory for SQLite DB, image resize cache, thumbnails, metadata, plugins, and transcodes |
+| `--media-dir <path>` | `JF_MEDIA_DIR` | `media_dir` | `~/Downloads` (fallback `./media`, `/media` in Docker) | Read-only root directory exposed to the library Directory Chooser; all library paths are strictly confined inside this directory |
+| `--web-dir <path>` | `JF_WEB_DIR` | `web_dir` | Auto-detected `crates/jf-web/dist` | Directory containing the compiled Trunk WASM frontend |
+| `--hwaccel <mode>` | `JF_HWACCEL` | `hwaccel` | `none` (`videotoolbox` in `start.sh`) | Hardware video encoder backend: `none` (`libx264`), `videotoolbox` (macOS), `vaapi` (Linux Intel/AMD), `nvenc` (NVIDIA), `qsv` (Intel Quick Sync) |
+| `--tmdb-api-key <key>` | `JF_TMDB_API_KEY` | `tmdb_api_key` | *(none)* | Optional TMDB API key for online movie/show metadata lookups |
+| `--enable-dlna` | `JF_ENABLE_DLNA` | `enable_dlna` | `false` | Enable DLNA/UPnP SSDP responder (UDP `1900`) and `/dlna/*` HTTP endpoints |
+| — | `RUST_LOG` | — | `info,tower_http=info,sqlx=warn` | Tracing log filter (query strings such as `?api_key=` are automatically redacted) |
+| — | `MALLOC_ARENA_MAX` | — | `2` (in Docker) | Limits glibc malloc arenas inside Linux containers to reduce steady-state RSS |
+
+### Example `config.toml`
+
+```toml
+host = "127.0.0.1"
+port = 8096
+data_dir = "./app_data"
+media_dir = "/mnt/media"
+web_dir = "./crates/jf-web/dist"
+hwaccel = "none"
+enable_dlna = false
+# tmdb_api_key = "your-tmdb-api-key"
+```
+
+Run with:
+```bash
+./target/release/jf-server --config ./config.toml
+```
+
+### Runtime Directory Layout (`appData`)
+
+Everything written by the server stays inside `--data-dir`:
+
+```text
+app_data/
+├── jellyfin.db          # SQLite database (WAL mode)
+├── cache/
+│   └── images/          # Downscaled JPEG cache (256 MiB auto-evicting quota)
+├── posters/             # Downloaded/uploaded item posters & backdrops
+├── thumbs/              # Auto-extracted video frame thumbnails
+├── transcodes/          # Active HLS segment directories (auto-reaped when idle)
+└── plugins/             # Local plugin directories (plugin.json)
+```
+
+---
 
 ## Workspace Crates
 
@@ -13,31 +186,26 @@ A full Rust port of the Jellyfin Media Server featuring:
 | `crates/jf-model` | Shared DTOs, GUID normalization, sort names, FNV-1a tags |
 | `crates/jf-naming` | Port of `Emby.Naming` (TV episodes, 3D formats, movies, external tracks, music) |
 | `crates/jf-db` | SQLite persistence via `sqlx` + migrations |
-| `crates/jf-auth` | Argon2id password hashing, `MediaBrowser`/`Emby` auth header parser, sessions & API keys |
-| `crates/jf-media` | Native `libav*` probing, keyframes, JPEG thumbnails, WebVTT subtitles, range streaming, fMP4 & HLS transcoding |
-| `crates/jf-metadata` | XBMC NFO parser, `.lrc` lyrics, local artwork discovery, TMDB & MusicBrainz clients |
-| `crates/jf-library` | Media library scanner respecting `.ignore` rules |
-| `crates/jf-api` | Axum REST + WebSocket routers, SyncPlay, Scheduled Tasks, DLNA, Plugins |
+| `crates/jf-auth` | Async Argon2id password hashing, SHA-256 session tokens, login rate limiting, `MediaBrowser`/`Emby` auth header parser |
+| `crates/jf-media` | Native `libav*` probing, keyframes, JPEG thumbnails, `libswscale` image resizing, WebVTT subtitles, range streaming, fMP4 & HLS transcoding |
+| `crates/jf-metadata` | XBMC NFO parser, `.lrc` lyrics, local artwork discovery, TMDB, TVMaze & MusicBrainz clients |
+| `crates/jf-library` | Symlink-safe media library scanner respecting `.ignore` rules |
+| `crates/jf-api` | Axum REST + WebSocket routers, RBAC & security headers, SyncPlay, Scheduled Tasks, DLNA, Plugins |
 | `crates/jf-server` | CLI server binary serving API + Rust WASM frontend |
 | `crates/jf-web` | Pure-Rust Yew WASM SPA frontend |
 
-## Quick Start
-
-```bash
-./start.sh
-```
-
-Then open <http://127.0.0.1:8096/web/index.html> (default bootstrap credentials: `admin` / `admin`, media library: `~/Downloads`).
+---
 
 ## Testing
 
 ```bash
-# Lint backend workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Run all unit, ported Jellyfin naming/scanner/controller tests, and E2E native FFmpeg tests
+# Run all backend unit, naming, scanner, security, and native FFmpeg E2E tests
 cargo test --workspace
 
-# Lint Rust WASM frontend
+# Run Rust WASM frontend unit tests
+cargo test --manifest-path crates/jf-web/Cargo.toml
+
+# Lint backend workspace & WASM frontend
+cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --manifest-path crates/jf-web/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 ```
