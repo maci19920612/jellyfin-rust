@@ -373,6 +373,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let media_segments = use_state(Vec::<MediaSegmentDto>::new);
     let skipped_segment_ids = use_state(Vec::<String>::new);
     let dismissed_segment_ids = use_state(Vec::<String>::new);
+    let cast_device = use_state(crate::cast::connected_device_name);
+    let cast_notice = use_state(|| Option::<String>::None);
 
     let audio_idx = use_state(|| props.initial_audio_index);
     let subtitle_idx = use_state(|| {
@@ -888,6 +890,101 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    let on_cast_click = {
+        let video_ref = video_ref.clone();
+        let cast_device = cast_device.clone();
+        let cast_notice = cast_notice.clone();
+        let is_paused = is_paused.clone();
+        let item = props.item.clone();
+        let token = props.auth.token.clone();
+        let cur_time = *current_time;
+        let audio_sel = *audio_idx;
+        let active_sub = active_subtitle.clone();
+        let cc_quality = user_prefs.chromecast_quality.clone();
+        Callback::from(move |_| {
+            let video_ref = video_ref.clone();
+            let cast_device = cast_device.clone();
+            let cast_notice = cast_notice.clone();
+            let is_paused = is_paused.clone();
+            let item = item.clone();
+            let token = token.clone();
+            let active_sub = active_sub.clone();
+            let cc_quality = cc_quality.clone();
+
+            if cast_device.is_some() {
+                crate::cast::stop_cast_session();
+                cast_device.set(None);
+                cast_notice.set(Some("Stopped casting".to_string()));
+                return;
+            }
+
+            spawn_local(async move {
+                if crate::cast::is_cast_sdk_available() {
+                    match crate::cast::request_cast_session().await {
+                        Ok(dev) => {
+                            let mut path = format!("/Videos/{}/transcode.mp4?api_key={token}", item.id);
+                            if let Some(a) = audio_sel {
+                                path.push_str(&format!("&audioStreamIndex={a}"));
+                            }
+                            if let Some((max_h, bitrate)) = crate::cast::chromecast_quality_params(&cc_quality) {
+                                if let Some(h) = max_h {
+                                    path.push_str(&format!("&maxHeight={h}"));
+                                }
+                                path.push_str(&format!("&videoBitrate={bitrate}"));
+                            }
+                            let abs_stream = crate::cast::to_absolute_url(&path);
+                            let poster = crate::cast::to_absolute_url(&api::item_image_url(&item, "Primary", &token));
+                            let vtt_url = active_sub.as_ref().map(|sub| {
+                                crate::cast::to_absolute_url(&format!(
+                                    "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={token}",
+                                    item.id, item.id, sub.index
+                                ))
+                            });
+                            let sub_title = item.series_name.as_deref();
+                            match crate::cast::load_media_on_cast(
+                                &abs_stream,
+                                "video/mp4",
+                                &item.name,
+                                sub_title,
+                                Some(&poster),
+                                vtt_url.as_deref(),
+                                cur_time,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                                        let _ = v.pause();
+                                        is_paused.set(true);
+                                    }
+                                    cast_device.set(Some(dev.clone()));
+                                    cast_notice.set(Some(format!("Casting to {dev}")));
+                                }
+                                Err(err) => {
+                                    cast_notice.set(Some(format!("Cast load failed: {err}")));
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                                && crate::cast::prompt_remote_playback(&v).await.is_ok()
+                            {
+                                cast_notice.set(Some("Casting via browser Remote Playback".to_string()));
+                            }
+                        }
+                    }
+                } else if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                    match crate::cast::prompt_remote_playback(&v).await {
+                        Ok(()) => cast_notice.set(Some("Casting via browser Remote Playback".to_string())),
+                        Err(_) => cast_notice.set(Some(
+                            "Chromecast requires Chrome or Edge on the same network".to_string(),
+                        )),
+                    }
+                }
+            });
+        })
+    };
+
     let on_fullscreen = {
         let root_ref = root_ref.clone();
         Callback::from(move |_| {
@@ -1254,6 +1351,41 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     html! {}
                                 }
                             }
+
+            {
+                if let Some(msg) = (*cast_notice).clone() {
+                    let cast_notice = cast_notice.clone();
+                    let cast_device = cast_device.clone();
+                    let is_active = cast_device.is_some();
+                    html! {
+                        <div class="jf-cast-banner">
+                            {icons::cast_connected(18)}
+                            <span>{msg}</span>
+                            if is_active {
+                                <button
+                                    class="jf-cast-stop-btn"
+                                    onclick={Callback::from(move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        crate::cast::stop_cast_session();
+                                        cast_device.set(None);
+                                        cast_notice.set(None);
+                                    })}
+                                >{"Stop Casting"}</button>
+                            } else {
+                                <button
+                                    class="jf-cast-stop-btn"
+                                    onclick={Callback::from(move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        cast_notice.set(None);
+                                    })}
+                                >{"×"}</button>
+                            }
+                        </div>
+                    }
+                } else {
+                    html! {}
+                }
+            }
 
             {
                 if let Some(seg) = ask_skip_segment {
@@ -1879,6 +2011,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             )}
                             oninput={on_volume_input}
                         />
+                        <button
+                            class={classes!("jf-osd-btn", cast_device.is_some().then_some("active"))}
+                            title={(*cast_device).as_ref().map(|d| format!("Casting to {d} (click to stop)")).unwrap_or_else(|| "Cast to Chromecast".to_string())}
+                            onclick={on_cast_click}
+                        >{if cast_device.is_some() { icons::cast_connected(20) } else { icons::cast(20) }}</button>
                         <button
                             class={classes!("jf-osd-btn", is_settings_open.then_some("active"))}
                             title="Settings"

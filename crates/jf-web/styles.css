@@ -1155,6 +1155,39 @@ input, select { font: inherit; color: var(--text); }
   color: #ffffff;
 }
 
+.jf-cast-banner {
+  position: absolute;
+  top: 74px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(20, 20, 20, 0.88);
+  border: 1px solid rgba(0, 164, 220, 0.45);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 500;
+  z-index: 65;
+  backdrop-filter: blur(8px);
+}
+
+.jf-cast-stop-btn {
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.jf-cast-stop-btn:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+
 .jf-player-spinner-wrap {
   position: absolute;
   inset: 0;

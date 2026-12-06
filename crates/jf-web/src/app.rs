@@ -308,6 +308,29 @@ pub fn app() -> Html {
 
                 <div class="jf-header-right">
                     <button
+                        class={classes!("jf-icon-btn", crate::cast::connected_device_name().is_some().then_some("active"))}
+                        title={crate::cast::connected_device_name().map(|d| format!("Casting to {d} (click to disconnect)")).unwrap_or_else(|| "Cast to device".to_string())}
+                        onclick={Callback::from({
+                            let show_toast = show_toast.clone();
+                            move |_| {
+                                let show_toast = show_toast.clone();
+                                if let Some(dev) = crate::cast::connected_device_name() {
+                                    crate::cast::stop_cast_session();
+                                    show_toast.emit(format!("Disconnected from {dev}"));
+                                } else {
+                                    spawn_local(async move {
+                                        match crate::cast::request_cast_session().await {
+                                            Ok(dev) => show_toast.emit(format!("Connected to {dev}")),
+                                            Err(_) => show_toast.emit(
+                                                "Open a video and click Cast in the player (or use Chrome/Edge on HTTPS for global Cast)".to_string(),
+                                            ),
+                                        }
+                                    });
+                                }
+                            }
+                        })}
+                    >{if crate::cast::connected_device_name().is_some() { icons::cast_connected(20) } else { icons::cast(20) }}</button>
+                    <button
                         class={classes!("jf-icon-btn", (*route == Route::SyncPlay).then_some("active"))}
                         title="SyncPlay"
                         onclick={Callback::from({

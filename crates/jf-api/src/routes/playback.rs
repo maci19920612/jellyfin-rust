@@ -140,6 +140,7 @@ async fn transcode_fmp4(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(Body::from_stream(stream))
         .unwrap())
 }
@@ -349,7 +350,10 @@ async fn get_subtitle(
 
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
         vtt,
     )
         .into_response())
@@ -368,9 +372,14 @@ async fn stream_item(
     let path_str = item
         .path
         .ok_or_else(|| ApiError::NotFound("Item has no playable media file".to_string()))?;
-    jf_media::stream_file(FsPath::new(&path_str), headers)
+    let mut resp = jf_media::stream_file(FsPath::new(&path_str), headers)
         .await
-        .map_err(|_| ApiError::NotFound("Media file not found on disk".to_string()))
+        .map_err(|_| ApiError::NotFound("Media file not found on disk".to_string()))?;
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        http::HeaderValue::from_static("*"),
+    );
+    Ok(resp)
 }
 
 async fn stream_video(
