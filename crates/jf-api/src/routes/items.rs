@@ -253,7 +253,7 @@ async fn similar_items(
             start_index: 0,
         }));
     };
-    let limit = params.limit.unwrap_or(12);
+    let limit = params.limit.unwrap_or(12).clamp(1, 100);
     let (rows, _) = state
         .db
         .query_items(&ItemQuery {
@@ -281,7 +281,7 @@ async fn resume_items(
     State(state): State<AppState>,
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    let limit = params.limit.unwrap_or(12);
+    let limit = params.limit.unwrap_or(12).clamp(1, 100);
     let rows = state.db.list_resume_items(&auth.user.id, limit).await?;
     let total = rows.len() as i64;
     let items = hydrate_items(&state, &auth.user.id, &rows).await?;
@@ -298,7 +298,7 @@ async fn resume_items_for_user(
     Path(_user_id): Path<String>,
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    let limit = params.limit.unwrap_or(12);
+    let limit = params.limit.unwrap_or(12).clamp(1, 100);
     let rows = state.db.list_resume_items(&auth.user.id, limit).await?;
     let total = rows.len() as i64;
     let items = hydrate_items(&state, &auth.user.id, &rows).await?;

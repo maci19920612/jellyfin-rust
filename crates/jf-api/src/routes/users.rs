@@ -173,13 +173,14 @@ async fn get_user(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
 ) -> Result<Json<UserDto>, ApiError> {
-    if auth.user.id != user_id && !auth.user.is_admin {
+    let norm_user_id = jf_db::normalize_id(&user_id);
+    if auth.user.id != norm_user_id && !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let user = state
         .db
-        .get_user_by_id(&user_id)
+        .get_user_by_id(&norm_user_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
     Ok(Json(UserDto::from_row(&user, &server_id)))
@@ -227,12 +228,13 @@ async fn update_user_password(
     Path(user_id): Path<String>,
     Json(body): Json<UpdatePasswordBody>,
 ) -> Result<StatusCode, ApiError> {
-    if auth.user.id != user_id && !auth.user.is_admin {
+    let norm_user_id = jf_db::normalize_id(&user_id);
+    if auth.user.id != norm_user_id && !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
     let target = state
         .db
-        .get_user_by_id(&user_id)
+        .get_user_by_id(&norm_user_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
 
@@ -242,21 +244,21 @@ async fn update_user_password(
 
     // Require current password verification whenever changing one's own password (including admins)
     if !body.reset_password
-        && auth.user.id == user_id
+        && auth.user.id == target.id
         && !jf_auth::verify_password_async(body.current_pw.clone(), target.password_hash.clone()).await
     {
         return Err(ApiError::BadRequest("Current password is incorrect".into()));
     }
     let next_pw = if body.reset_password { "" } else { &body.new_pw };
     let hash = jf_auth::hash_password_async(next_pw.to_string()).await?;
-    state.db.update_user_password(&user_id, &hash).await?;
+    state.db.update_user_password(&target.id, &hash).await?;
     // Revoke other active sessions for this user upon password change/reset
-    let keep = if auth.user.id == user_id {
+    let keep = if auth.user.id == target.id {
         Some(auth.session.token.as_str())
     } else {
         None
     };
-    let _ = state.db.delete_sessions_for_user(&user_id, keep).await;
+    let _ = state.db.delete_sessions_for_user(&target.id, keep).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

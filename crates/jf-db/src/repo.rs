@@ -255,15 +255,16 @@ impl Db {
         user_id: &str,
         keep_token: Option<&str>,
     ) -> Result<u64, sqlx::Error> {
+        let norm_uid = normalize_id(user_id);
         let res = if let Some(tok) = keep_token {
             sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token != ?")
-                .bind(user_id)
+                .bind(&norm_uid)
                 .bind(tok)
                 .execute(&self.pool)
                 .await?
         } else {
             sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-                .bind(user_id)
+                .bind(&norm_uid)
                 .execute(&self.pool)
                 .await?
         };

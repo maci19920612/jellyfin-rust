@@ -65,8 +65,8 @@ async fn get_episodes(
             season_id: q.season_id,
             include_item_types: vec!["Episode".to_string()],
             sort_by: Some("IndexNumber".to_string()),
-            start_index: q.start_index,
-            limit: q.limit,
+            start_index: q.start_index.map(|s| s.max(0)),
+            limit: q.limit.map(|l| l.clamp(0, 1000)),
             ..Default::default()
         })
         .await?;
