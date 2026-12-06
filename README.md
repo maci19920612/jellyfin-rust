@@ -4,9 +4,9 @@
 
 # Jellyfin Rust
 
-> **Note:** This project was implemented using an AI Agent.
+> **Note:** This project was implemented using an AI Agent as a Rust port of the original [Jellyfin](https://github.com/jellyfin/jellyfin) server and [Jellyfin Web](https://github.com/jellyfin/jellyfin-web) client.
 
-A full Rust port of the Jellyfin Media Server featuring:
+A full Rust port of the [Jellyfin Media Server](https://github.com/jellyfin/jellyfin) featuring:
 
 - **Native FFmpeg integration** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libavfilter`, `libavdevice` via `ffmpeg-next`) — zero `ffmpeg` / `ffprobe` CLI subprocess calls in production code.
 - **Pure-Rust WebAssembly frontend** (`crates/jf-web` built with `yew` + `trunk`) implementing the Jellyfin layout, Home shelves, dynamic title-bar libraries, Directory Chooser, Series/Season/Episode views, Settings, Admin Dashboard, and full-screen OSD video player.
