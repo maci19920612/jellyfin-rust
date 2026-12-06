@@ -35,7 +35,7 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         h.insert(
             http::header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'self'",
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://image.tmdb.org https://static.tvmaze.com; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'self'",
             ),
         );
     }
