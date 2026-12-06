@@ -423,8 +423,28 @@ async fn refresh_item(
         } else {
             item.series_name.clone().unwrap_or_else(|| item.name.clone())
         };
-        if let Some(meta) = tmdb.fetch_series(&series_name, item.production_year).await {
+        let series_path = if item.item_type == "Series" {
+            item.path.clone()
+        } else if let Some(ref sid) = item.series_id {
+            state
+                .db
+                .get_item_by_id(sid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.path)
+        } else {
+            None
+        };
+        if let Some(meta) = tmdb
+            .fetch_series_with_hint(&series_name, item.production_year, series_path.as_deref())
+            .await
+        {
             if item.item_type == "Series" {
+                if full_refresh && !meta.name.is_empty() {
+                    item.name = meta.name.clone();
+                    item.sort_name = jf_model::make_sort_name(&item.name);
+                }
                 if full_refresh || item.overview.is_none() {
                     item.overview = meta.overview.clone().or(item.overview);
                 }
@@ -565,8 +585,14 @@ async fn refresh_item(
     }
 
     if item.item_type == "Movie"
-        && let Some(meta) = tmdb.fetch_movie(&item.name, item.production_year).await
+        && let Some(meta) = tmdb
+            .fetch_movie_with_hint(&item.name, item.production_year, item.path.as_deref())
+            .await
     {
+        if full_refresh && !meta.name.is_empty() {
+            item.name = meta.name.clone();
+            item.sort_name = jf_model::make_sort_name(&item.name);
+        }
         if full_refresh || item.overview.is_none() {
             item.overview = meta.overview.clone().or(item.overview);
         }

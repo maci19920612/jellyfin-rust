@@ -1198,6 +1198,7 @@ dependencies = [
 name = "jf-metadata"
 version = "12.4.0"
 dependencies = [
+ "jf-naming",
  "quick-xml",
  "reqwest",
  "serde",

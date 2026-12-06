@@ -99,6 +99,14 @@ struct TmdbCredits {
 }
 
 #[derive(Debug, Deserialize)]
+struct TmdbFindResponse {
+    #[serde(default)]
+    movie_results: Vec<TmdbEntry>,
+    #[serde(default)]
+    tv_results: Vec<TmdbEntry>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TmdbMovieDetail {
     title: Option<String>,
     overview: Option<String>,
@@ -373,6 +381,155 @@ impl TmdbProvider {
             .json()
             .await?;
         Ok(resp.results)
+    }
+
+    pub async fn fetch_movie_by_id(&self, id: u64) -> Option<TmdbMediaMetadata> {
+        let resp = self
+            .client
+            .get(format!("https://api.themoviedb.org/3/movie/{id}"))
+            .query(&[
+                ("api_key", self.api_key.as_str()),
+                ("append_to_response", "credits"),
+            ])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let detail: TmdbMovieDetail = resp.json().await.ok()?;
+        Some(TmdbMediaMetadata {
+            name: detail.title.unwrap_or_default(),
+            overview: detail.overview.filter(|s| !s.is_empty()),
+            production_year: tmdb_parse_year(detail.release_date.as_deref()),
+            rating: detail.vote_average.filter(|&r| r > 0.0),
+            genres: detail.genres.into_iter().map(|g| g.name).collect(),
+            studios: detail
+                .production_companies
+                .into_iter()
+                .take(4)
+                .map(|c| c.name)
+                .collect(),
+            poster_url: tmdb_poster_url(detail.poster_path),
+            backdrop_url: tmdb_backdrop_url(detail.backdrop_path),
+            season_posters: HashMap::new(),
+            cast: tmdb_map_cast(detail.credits),
+        })
+    }
+
+    pub async fn fetch_series_by_id(&self, id: u64) -> Option<TmdbMediaMetadata> {
+        let resp = self
+            .client
+            .get(format!("https://api.themoviedb.org/3/tv/{id}"))
+            .query(&[
+                ("api_key", self.api_key.as_str()),
+                ("append_to_response", "credits"),
+            ])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let detail: TmdbSeriesDetail = resp.json().await.ok()?;
+        let mut season_posters = HashMap::new();
+        for s in detail.seasons {
+            if let (Some(num), Some(url)) = (s.season_number, tmdb_poster_url(s.poster_path)) {
+                season_posters.insert(num, url);
+            }
+        }
+        let studios: Vec<String> = if !detail.networks.is_empty() {
+            detail.networks.into_iter().take(4).map(|n| n.name).collect()
+        } else {
+            detail
+                .production_companies
+                .into_iter()
+                .take(4)
+                .map(|c| c.name)
+                .collect()
+        };
+        Some(TmdbMediaMetadata {
+            name: detail.name.unwrap_or_default(),
+            overview: detail.overview.filter(|s| !s.is_empty()),
+            production_year: tmdb_parse_year(detail.first_air_date.as_deref()),
+            rating: detail.vote_average.filter(|&r| r > 0.0),
+            genres: detail.genres.into_iter().map(|g| g.name).collect(),
+            studios,
+            poster_url: tmdb_poster_url(detail.poster_path),
+            backdrop_url: tmdb_backdrop_url(detail.backdrop_path),
+            season_posters,
+            cast: tmdb_map_cast(detail.credits),
+        })
+    }
+
+    async fn find_by_imdb_id(&self, imdb_id: &str, is_series: bool) -> Option<u64> {
+        let resp = self
+            .client
+            .get(format!("https://api.themoviedb.org/3/find/{imdb_id}"))
+            .query(&[
+                ("api_key", self.api_key.as_str()),
+                ("external_source", "imdb_id"),
+            ])
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let found: TmdbFindResponse = resp.json().await.ok()?;
+        if is_series {
+            found.tv_results.first().map(|e| e.id)
+        } else {
+            found.movie_results.first().map(|e| e.id)
+        }
+    }
+
+    pub async fn fetch_movie_with_hint(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        path_hint: Option<&str>,
+    ) -> Option<TmdbMediaMetadata> {
+        let mut ids = path_hint.map(jf_naming::parse_provider_ids).unwrap_or_default();
+        if ids.is_empty() {
+            ids = jf_naming::parse_provider_ids(title);
+        }
+        if let Some(tmdb_id) = ids.get("Tmdb").and_then(|s| s.parse::<u64>().ok())
+            && let Some(meta) = self.fetch_movie_by_id(tmdb_id).await
+        {
+            return Some(meta);
+        }
+        if let Some(imdb_id) = ids.get("Imdb")
+            && let Some(tmdb_id) = self.find_by_imdb_id(imdb_id, false).await
+            && let Some(meta) = self.fetch_movie_by_id(tmdb_id).await
+        {
+            return Some(meta);
+        }
+        self.fetch_movie(title, year).await
+    }
+
+    pub async fn fetch_series_with_hint(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        path_hint: Option<&str>,
+    ) -> Option<TmdbMediaMetadata> {
+        let mut ids = path_hint.map(jf_naming::parse_provider_ids).unwrap_or_default();
+        if ids.is_empty() {
+            ids = jf_naming::parse_provider_ids(title);
+        }
+        if let Some(tmdb_id) = ids.get("Tmdb").and_then(|s| s.parse::<u64>().ok())
+            && let Some(meta) = self.fetch_series_by_id(tmdb_id).await
+        {
+            return Some(meta);
+        }
+        if let Some(imdb_id) = ids.get("Imdb")
+            && let Some(tmdb_id) = self.find_by_imdb_id(imdb_id, true).await
+            && let Some(meta) = self.fetch_series_by_id(tmdb_id).await
+        {
+            return Some(meta);
+        }
+        self.fetch_series(title, year).await
     }
 
     pub async fn fetch_movie(&self, title: &str, year: Option<i32>) -> Option<TmdbMediaMetadata> {

@@ -1,9 +1,96 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::video::clean_title;
+use crate::video::{clean_title, parse_provider_ids, strip_provider_ids};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedSeries {
+    pub name: String,
+    pub year: Option<i32>,
+    pub provider_ids: HashMap<String, String>,
+}
+
+/// Replaces runs of `.` or `_` that border a word of >= 2 characters with a single space,
+/// preserving acronyms like `S.H.I.E.L.D.` (faithful port of upstream Jellyfin's
+/// `Emby.Naming.TV.SeriesResolver.SeriesNameRegex`).
+fn replace_word_separators(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let is_sep = |c: char| c == '.' || c == '_';
+    let is_word = |c: char| !c.is_whitespace() && !is_sep(c);
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if is_sep(chars[i]) {
+            let run_start = i;
+            while i < chars.len() && is_sep(chars[i]) {
+                i += 1;
+            }
+            let left_two = run_start >= 2
+                && is_word(chars[run_start - 1])
+                && is_word(chars[run_start - 2]);
+            let right_two = i + 1 < chars.len() && is_word(chars[i]) && is_word(chars[i + 1]);
+            if left_two || right_two {
+                out.push(' ');
+            } else {
+                for &c in &chars[run_start..i] {
+                    out.push(c);
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Faithful port of `Emby.Naming.TV.SeriesResolver.Resolve`:
+/// extracts `[tmdbid-...]`/`[imdbid-...]` provider IDs, handles `Title (YYYY)` (including numeric
+/// titles like `1923 (2022)`), normalizes `.`/`_` separators while preserving acronyms like
+/// `S.H.I.E.L.D.`, and strips trailing season/release tags from torrent-style folders.
+pub fn resolve_series_name(dir_name: &str) -> ParsedSeries {
+    let provider_ids = parse_provider_ids(dir_name);
+    let stripped = strip_provider_ids(dir_name);
+
+    static TITLE_YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    let title_year_re = TITLE_YEAR_RE.get_or_init(|| {
+        Regex::new(r"^(?P<title>.+?)\s*[\(\[](?P<year>(?:19|20)\d{2})[\)\]]").unwrap()
+    });
+    if let Some(caps) = title_year_re.captures(&stripped) {
+        let raw_title = caps["title"].trim();
+        let year = caps["year"].parse::<i32>().ok();
+        let name = replace_word_separators(raw_title);
+        if !name.is_empty() {
+            return ParsedSeries {
+                name,
+                year,
+                provider_ids,
+            };
+        }
+    }
+
+    // Strip trailing torrent-style season/quality tags (e.g. `Cyberpunk.Edgerunners.S01.1080p.WEB-DL`)
+    static RELEASE_TAIL_RE: OnceLock<Regex> = OnceLock::new();
+    let release_tail = RELEASE_TAIL_RE.get_or_init(|| {
+        Regex::new(r"(?i)[\s\._-]+(?:S\d{1,4}(?:E\d{1,4})?|Season[\s\._-]+\d{1,4}|2160p|1080p|720p|480p|4k|uhd|web-dl|webdl|webrip|bluray|bdrip|hdtv|x264|x265|hevc|complete)\b.*").unwrap()
+    });
+    let without_release = release_tail.replace(&stripped, "");
+    let name = replace_word_separators(without_release.trim());
+    let final_name = if name.is_empty() {
+        stripped
+    } else {
+        name
+    };
+
+    ParsedSeries {
+        name: final_name,
+        year: None,
+        provider_ids,
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EpisodeParseResult {
@@ -296,5 +383,24 @@ mod tests {
         let daily = parse_episode_path("The Daily Show 2020-05-14 Guest Name.mkv").unwrap();
         assert_eq!(daily.air_date, Some((2020, 5, 14)));
         assert_eq!(daily.series_name.as_deref(), Some("The Daily Show"));
+    }
+
+    #[test]
+    fn resolves_series_folders_matching_jellyfin_rules() {
+        let numeric = resolve_series_name("1923 (2022)");
+        assert_eq!(numeric.name, "1923");
+        assert_eq!(numeric.year, Some(2022));
+
+        let acronym = resolve_series_name("Marvel's.Agents.of.S.H.I.E.L.D.");
+        assert_eq!(acronym.name, "Marvel's Agents of S.H.I.E.L.D.");
+        assert_eq!(acronym.year, None);
+
+        let tagged = resolve_series_name("Cyberpunk Edgerunners (2022) [tmdbid-105248]");
+        assert_eq!(tagged.name, "Cyberpunk Edgerunners");
+        assert_eq!(tagged.year, Some(2022));
+        assert_eq!(tagged.provider_ids.get("Tmdb").map(String::as_str), Some("105248"));
+
+        let torrent = resolve_series_name("Cyberpunk.Edgerunners.S01.1080p.WEB-DL");
+        assert_eq!(torrent.name, "Cyberpunk Edgerunners");
     }
 }

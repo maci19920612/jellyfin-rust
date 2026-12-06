@@ -6,8 +6,8 @@ use jf_media::{probe_file, ProbeResult};
 use jf_metadata::{discover_dir_images, discover_file_images, parse_nfo_file, NfoMetadata};
 use jf_model::make_sort_name;
 use jf_naming::{
-    is_audio_file, is_video_file, parse_episode_path, parse_movie_name, parse_season_dir,
-    parse_track_name,
+    is_audio_file, is_extra_or_sample_path, is_video_file, parse_episode_path, parse_season_dir,
+    parse_track_name, resolve_movie_from_path, resolve_series_name,
 };
 use tracing::{info, warn};
 use walkdir::WalkDir;
@@ -71,24 +71,31 @@ pub async fn scan_library(db: &Db, lib: &LibraryRow) -> anyhow::Result<ScanSumma
             let path_str = path.to_string_lossy().to_string();
 
             if is_video_file(path) {
+                if is_extra_or_sample_path(root, path) {
+                    continue;
+                }
                 seen_paths.push(path_str.clone());
                 match lib.collection_type.to_ascii_lowercase().as_str() {
                     "tvshows" => {
-                        if scan_episode(db, lib, root, path).await? {
+                        if let Some(series_dir) = scan_episode(db, lib, root, path).await? {
+                            seen_paths.push(series_dir);
+                            summary.items_upserted += 1;
+                        } else {
                             summary.items_upserted += 1;
                         }
                     }
                     "movies" => {
-                        scan_movie(db, lib, path).await?;
+                        scan_movie(db, lib, root, path).await?;
                         summary.items_upserted += 1;
                     }
                     _ => {
                         if parse_episode_path(&path_str).is_some() {
-                            if scan_episode(db, lib, root, path).await? {
-                                summary.items_upserted += 1;
+                            if let Some(series_dir) = scan_episode(db, lib, root, path).await? {
+                                seen_paths.push(series_dir);
                             }
+                            summary.items_upserted += 1;
                         } else {
-                            scan_movie(db, lib, path).await?;
+                            scan_movie(db, lib, root, path).await?;
                             summary.items_upserted += 1;
                         }
                     }
@@ -111,11 +118,11 @@ pub async fn scan_library(db: &Db, lib: &LibraryRow) -> anyhow::Result<ScanSumma
     Ok(summary)
 }
 
-async fn scan_movie(db: &Db, lib: &LibraryRow, path: &Path) -> anyhow::Result<()> {
+async fn scan_movie(db: &Db, lib: &LibraryRow, root: &Path, path: &Path) -> anyhow::Result<()> {
     let path_str = path.to_string_lossy().to_string();
     let existing = db.get_item_by_path(&path_str).await?;
     let id = existing.as_ref().map(|i| i.id.clone()).unwrap_or_else(new_id);
-    let parsed = parse_movie_name(&path_str);
+    let parsed = resolve_movie_from_path(root, path);
 
     let nfo = path
         .with_extension("nfo")
@@ -192,7 +199,7 @@ async fn scan_episode(
     lib: &LibraryRow,
     root: &Path,
     path: &Path,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<String>> {
     let path_str = path.to_string_lossy().to_string();
     let parsed = parse_episode_path(&path_str);
 
@@ -221,9 +228,11 @@ async fn scan_episode(
         .flatten()
         .unwrap_or_default();
 
-    let series_name = dir_series
+    let raw_series_name = dir_series
         .or_else(|| parsed.as_ref().and_then(|p| p.series_name.clone()))
         .unwrap_or_else(|| "Unknown Series".to_string());
+    let resolved_series = resolve_series_name(&raw_series_name);
+    let series_name = resolved_series.name;
     let season_num = nfo
         .season
         .or_else(|| parsed.as_ref().and_then(|p| p.season_number))
@@ -234,7 +243,14 @@ async fn scan_episode(
         .or_else(|| parsed.as_ref().and_then(|p| p.episode_number))
         .unwrap_or(1);
 
-    let series_id = ensure_series(db, lib, &series_name, series_dir_path.as_deref()).await?;
+    let series_id = ensure_series(
+        db,
+        lib,
+        &series_name,
+        resolved_series.year,
+        series_dir_path.as_deref(),
+    )
+    .await?;
     let season_id =
         ensure_season(db, lib, &series_id, &series_name, season_num, path.parent()).await?;
 
@@ -293,13 +309,14 @@ async fn scan_episode(
 
     db.upsert_item(&row).await?;
     attach_file_images_only(db, &id, path).await?;
-    Ok(true)
+    Ok(series_dir_path.map(|d| d.to_string_lossy().to_string()))
 }
 
 async fn ensure_series(
     db: &Db,
     lib: &LibraryRow,
     series_name: &str,
+    parsed_year: Option<i32>,
     series_dir: Option<&Path>,
 ) -> anyhow::Result<String> {
     if let Some(existing) = db
@@ -331,9 +348,9 @@ async fn ensure_series(
         name: display_name,
         original_title: nfo.original_title,
         overview: nfo.overview,
-        path: None,
+        path: series_dir.map(|d| d.to_string_lossy().to_string()),
         container: None,
-        production_year: nfo.year,
+        production_year: nfo.year.or(parsed_year),
         premiere_date: nfo.premiere_date,
         index_number: None,
         parent_index_number: None,

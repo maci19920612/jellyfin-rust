@@ -367,11 +367,29 @@ async fn try_fetch_remote_artwork(
     // 1. Primary provider: TheMovieDb (same default data source as upstream Jellyfin)
     let tmdb = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
     let tmdb_meta = match item.item_type.as_str() {
-        "Movie" => tmdb.fetch_movie(&item.name, item.production_year).await,
-        "Series" => tmdb.fetch_series(&item.name, item.production_year).await,
+        "Movie" => {
+            tmdb.fetch_movie_with_hint(&item.name, item.production_year, item.path.as_deref())
+                .await
+        }
+        "Series" => {
+            tmdb.fetch_series_with_hint(&item.name, item.production_year, item.path.as_deref())
+                .await
+        }
         "Season" => {
             let series_name = item.series_name.clone().unwrap_or_else(|| item.name.clone());
-            tmdb.fetch_series(&series_name, None).await
+            let series_path = if let Some(ref sid) = item.series_id {
+                state
+                    .db
+                    .get_item_by_id(sid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.path)
+            } else {
+                None
+            };
+            tmdb.fetch_series_with_hint(&series_name, None, series_path.as_deref())
+                .await
         }
         _ => None,
     };
