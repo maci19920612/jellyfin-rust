@@ -607,7 +607,7 @@ struct AuthViewProps {
 
 #[function_component(LoginView)]
 fn login_view(props: &AuthViewProps) -> Html {
-    let username = use_state(|| "admin".to_string());
+    let username = use_state(String::new);
     let password = use_state(String::new);
     let error = use_state(|| Option::<String>::None);
 
@@ -684,7 +684,7 @@ struct SetupProps {
 
 #[function_component(SetupWizard)]
 fn setup_wizard(props: &SetupProps) -> Html {
-    let username = use_state(|| "admin".to_string());
+    let username = use_state(String::new);
     let password = use_state(String::new);
     let error = use_state(|| Option::<String>::None);
 
