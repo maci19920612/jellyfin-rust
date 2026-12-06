@@ -63,6 +63,8 @@ struct HlsQuery {
     audio_stream_index: Option<usize>,
     #[serde(default, alias = "AllowHevc")]
     allow_hevc: bool,
+    #[serde(alias = "apiKey", alias = "ApiKey", alias = "token")]
+    api_key: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -165,19 +167,53 @@ async fn hls_master_playlist(
     if !jf_media::transcode::is_valid_session_id(&play_session_id) {
         return Err(ApiError::BadRequest("Invalid play session ID".to_string()));
     }
-    let playlist = build_master_playlist(
+    let mut query_parts: Vec<String> = Vec::new();
+    if let Some(ref key) = q.api_key
+        && !key.is_empty()
+    {
+        query_parts.push(format!("api_key={key}"));
+    }
+    if let Some(vb) = q.video_bitrate {
+        query_parts.push(format!("videoBitrate={vb}"));
+    }
+    if let Some(ab) = q.audio_bitrate {
+        query_parts.push(format!("audioBitrate={ab}"));
+    }
+    if let Some(mw) = q.max_width {
+        query_parts.push(format!("maxWidth={mw}"));
+    }
+    if let Some(mh) = q.max_height {
+        query_parts.push(format!("maxHeight={mh}"));
+    }
+    if let Some(st) = q.start_time_ticks {
+        query_parts.push(format!("startTimeTicks={st}"));
+    }
+    if let Some(ai) = q.audio_stream_index {
+        query_parts.push(format!("audioStreamIndex={ai}"));
+    }
+    let base_playlist = build_master_playlist(
         &item.id,
         &play_session_id,
         q.video_bitrate.unwrap_or(4_000_000),
         q.max_width.unwrap_or(1920),
         q.max_height.unwrap_or(1080),
     );
+    let playlist = if query_parts.is_empty() {
+        base_playlist
+    } else {
+        let qs = query_parts.join("&");
+        base_playlist.replace("/main.m3u8\n", &format!("/main.m3u8?{qs}\n"))
+    };
     Ok((
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/vnd.apple.mpegurl; charset=utf-8",
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/vnd.apple.mpegurl; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
         playlist,
     )
         .into_response())
@@ -215,7 +251,7 @@ async fn hls_file(
             video_bitrate: q.video_bitrate.unwrap_or(4_000_000).clamp(150_000, 40_000_000),
             audio_bitrate: q.audio_bitrate.unwrap_or(192_000).clamp(64_000, 512_000),
             max_width: q.max_width.map(|w| w.clamp(160, 3840)),
-            max_height: q.max_height.or(Some(1080)).map(|h| h.clamp(144, 2160)),
+            max_height: q.max_height.map(|h| h.clamp(144, 2160)),
             hwaccel: state.transcode.default_hwaccel(),
             segment_seconds: 4,
             start_time_secs: q
@@ -241,9 +277,42 @@ async fn hls_file(
         .session_file_path(&play_session_id, &filename)
         .ok_or_else(|| ApiError::BadRequest("Invalid HLS filename".to_string()))?;
 
-    let content_type = if filename.ends_with(".m3u8") {
-        "application/vnd.apple.mpegurl; charset=utf-8"
-    } else if filename.ends_with(".ts") {
+    if filename.ends_with(".m3u8") {
+        let raw = tokio::fs::read_to_string(&file_path)
+            .await
+            .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
+        // Append api_key to segment URIs so iOS AVPlayer authenticates every .ts request
+        let body = if let Some(ref key) = q.api_key
+            && !key.is_empty()
+        {
+            raw.lines()
+                .map(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.ends_with(".ts") && !trimmed.starts_with('#') {
+                        format!("{trimmed}?api_key={key}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        } else {
+            raw
+        };
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "application/vnd.apple.mpegurl; charset=utf-8",
+            )
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from(body))
+            .unwrap());
+    }
+
+    let content_type = if filename.ends_with(".ts") {
         "video/mp2t"
     } else {
         "application/octet-stream"
@@ -257,6 +326,7 @@ async fn hls_file(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(Body::from_stream(stream))
         .unwrap())
 }

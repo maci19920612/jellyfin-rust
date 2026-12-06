@@ -2696,3 +2696,189 @@ input, select { font: inherit; color: var(--text); }
     display: none;
   }
 }
+
+@media (max-width: 640px) {
+  html,
+  body {
+    overflow-x: hidden;
+  }
+
+  .jf-header {
+    padding: 0 10px;
+    padding-top: env(safe-area-inset-top, 0px);
+    height: calc(56px + env(safe-area-inset-top, 0px));
+    gap: 6px;
+  }
+
+  .jf-header-left {
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .jf-nav {
+    display: none;
+  }
+
+  .jf-header-right {
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .jf-icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .jf-brand-logo {
+    height: 24px;
+  }
+
+  .jf-main {
+    padding: calc(68px + env(safe-area-inset-top, 0px)) 12px 32px;
+  }
+
+  .jf-section-title {
+    font-size: 17px;
+  }
+
+  .jf-scroll-arrows {
+    display: none;
+  }
+
+  .jf-row {
+    gap: 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .jf-poster-card {
+    width: 132px;
+    min-width: 132px;
+  }
+
+  .jf-media-card {
+    width: 210px;
+    min-width: 210px;
+  }
+
+  .jf-cast-card {
+    width: 112px;
+    min-width: 112px;
+  }
+
+  .jf-grid-cards,
+  .jf-admin-libs-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 12px;
+  }
+
+  .jf-detail-hero {
+    height: 200px;
+  }
+
+  .jf-detail-body {
+    padding: 0 14px 24px;
+    margin-top: -64px;
+    gap: 16px;
+  }
+
+  .jf-detail-poster {
+    width: 140px;
+    margin: 0 auto;
+  }
+
+  .jf-detail-title {
+    font-size: 24px;
+    text-align: center;
+  }
+
+  .jf-detail-subtitle,
+  .jf-detail-meta {
+    justify-content: center;
+    text-align: center;
+  }
+
+  .jf-detail-actions {
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .jf-detail-secondary {
+    padding: 0 14px 32px;
+  }
+
+  /* Video player mobile OSD */
+  .jf-player-top {
+    padding: 10px 12px;
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+  }
+
+  .jf-player-title {
+    font-size: 14px;
+    max-width: 68vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .jf-player-bottom {
+    padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .jf-controls-row {
+    gap: 4px;
+    flex-wrap: nowrap;
+  }
+
+  .jf-controls-group {
+    gap: 2px;
+  }
+
+  .jf-osd-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .jf-vol-slider,
+  .jf-ends-at {
+    display: none;
+  }
+
+  .jf-popover {
+    right: 10px;
+    left: auto;
+    max-width: calc(100vw - 20px);
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+
+  .jf-skip-segment-wrap {
+    right: 14px;
+    bottom: 24px;
+  }
+
+  .jf-skip-segment-wrap.jf-skip-osd-visible {
+    bottom: 112px;
+  }
+
+  .jf-skip-segment-btn {
+    padding: 8px 14px;
+    font-size: 14px;
+  }
+
+  .jf-settings-page,
+  .jf-settings-hub {
+    padding: calc(68px + env(safe-area-inset-top, 0px)) 12px 32px;
+  }
+
+  .jf-admin-action-row {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .jf-admin-lib-modal {
+    width: calc(100vw - 24px);
+    max-width: 100%;
+    max-height: 88vh;
+  }
+}

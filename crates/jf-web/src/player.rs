@@ -1,5 +1,6 @@
 use gloo_timers::callback::{Interval, Timeout};
 use serde_json::json;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlVideoElement, KeyboardEvent};
 use yew::prelude::*;
@@ -246,21 +247,64 @@ fn browser_supports_hevc() -> bool {
     false
 }
 
-fn build_stream_url(
+#[cfg(target_arch = "wasm32")]
+fn is_ios_native_hls() -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let win_js: wasm_bindgen::JsValue = win.into();
+    let nav = js_sys::Reflect::get(&win_js, &wasm_bindgen::JsValue::from_str("navigator"))
+        .unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
+    let ua = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("userAgent"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let touch_points = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("maxTouchPoints"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let is_ios_ua = ua.contains("iPhone")
+        || ua.contains("iPad")
+        || ua.contains("iPod")
+        || (ua.contains("Macintosh") && touch_points > 1.0);
+    if !is_ios_ua {
+        return false;
+    }
+    gloo_utils::document()
+        .create_element("video")
+        .ok()
+        .and_then(|el| el.dyn_into::<HtmlVideoElement>().ok())
+        .map(|v| !v.can_play_type("application/vnd.apple.mpegurl").is_empty())
+        .unwrap_or(true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_ios_native_hls() -> bool {
+    false
+}
+
+fn build_stream_url_for_platform(
     item_id: &str,
     token: &str,
     is_direct: bool,
     quality: QualityPreset,
     start_secs: f64,
     audio_idx: Option<i32>,
+    use_hls: bool,
+    play_session_id: &str,
 ) -> String {
     if is_direct && quality == QualityPreset::Auto {
         return format!("/Videos/{item_id}/stream?static=true&api_key={token}");
     }
-    let mut url = format!("/Videos/{item_id}/transcode.mp4?api_key={token}");
-    if browser_supports_hevc() {
-        url.push_str("&allowHevc=true");
-    }
+    let mut url = if use_hls {
+        format!("/Videos/{item_id}/master.m3u8?api_key={token}&playSessionId={play_session_id}")
+    } else {
+        let mut u = format!("/Videos/{item_id}/transcode.mp4?api_key={token}");
+        if browser_supports_hevc() {
+            u.push_str("&allowHevc=true");
+        }
+        u
+    };
     if start_secs > 0.5 {
         let ticks = (start_secs * 10_000_000.0) as i64;
         url.push_str(&format!("&startTimeTicks={ticks}"));
@@ -275,6 +319,27 @@ fn build_stream_url(
         url.push_str(&format!("&videoBitrate={bitrate}"));
     }
     url
+}
+
+#[cfg(test)]
+fn build_stream_url(
+    item_id: &str,
+    token: &str,
+    is_direct: bool,
+    quality: QualityPreset,
+    start_secs: f64,
+    audio_idx: Option<i32>,
+) -> String {
+    build_stream_url_for_platform(
+        item_id,
+        token,
+        is_direct,
+        quality,
+        start_secs,
+        audio_idx,
+        false,
+        "hls-default",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -562,13 +627,22 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
-    let stream_url = build_stream_url(
+    let use_ios_hls = is_ios_native_hls();
+    let hls_session_id = format!(
+        "ios-{}-{}-{}",
+        props.item.id.chars().take(12).collect::<String>(),
+        *seek_generation,
+        (*audio_idx).unwrap_or(0)
+    );
+    let stream_url = build_stream_url_for_platform(
         &props.item.id,
         &props.auth.token,
         is_direct,
         *quality,
         *base_offset,
         *audio_idx,
+        use_ios_hls,
+        &hls_session_id,
     );
 
     // Show loading spinner whenever a new stream URL or seek generation begins loading
@@ -987,12 +1061,23 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
     let on_fullscreen = {
         let root_ref = root_ref.clone();
+        let video_ref = video_ref.clone();
         Callback::from(move |_| {
             let doc = gloo_utils::document();
             if doc.fullscreen_element().is_some() {
                 doc.exit_fullscreen();
-            } else if let Some(el) = root_ref.cast::<web_sys::Element>() {
-                let _ = el.request_fullscreen();
+            } else if let Some(el) = root_ref.cast::<web_sys::Element>()
+                && el.request_fullscreen().is_ok()
+            {
+                // Standard fullscreen entered
+            } else if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                // iOS Safari fallback: video.webkitEnterFullscreen()
+                let v_js: wasm_bindgen::JsValue = v.into();
+                if let Ok(fn_val) = js_sys::Reflect::get(&v_js, &wasm_bindgen::JsValue::from_str("webkitEnterFullscreen"))
+                    && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+                {
+                    let _ = func.call0(&v_js);
+                }
             }
         })
     };
