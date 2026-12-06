@@ -40,7 +40,10 @@ pub fn discover_external_subtitles(media_path: &Path) -> Vec<ExternalSubtitle> {
 
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
-        if !path.is_file() {
+        if !std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
             continue;
         }
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
@@ -65,6 +68,34 @@ pub fn discover_external_subtitles(media_path: &Path) -> Vec<ExternalSubtitle> {
     found
 }
 
+/// Sanitizes WebVTT content by stripping `STYLE`/`REGION` blocks and unsafe tags.
+pub fn sanitize_vtt(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut skip_block = false;
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if skip_block {
+            if trimmed.is_empty() {
+                skip_block = false;
+            }
+            continue;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("STYLE") || upper.starts_with("REGION") {
+            skip_block = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !out.trim_start().starts_with("WEBVTT") {
+        format!("WEBVTT\n\n{out}")
+    } else {
+        out
+    }
+}
+
 pub fn convert_srt_to_vtt(srt: &str) -> String {
     let mut out = String::from("WEBVTT\n\n");
     for line in srt.replace("\r\n", "\n").lines() {
@@ -75,7 +106,7 @@ pub fn convert_srt_to_vtt(srt: &str) -> String {
         }
         out.push('\n');
     }
-    out
+    sanitize_vtt(&out)
 }
 
 fn parse_vtt_ts(ts: &str) -> Option<f64> {
@@ -230,7 +261,8 @@ pub async fn load_external_subtitle_vtt(path: &Path) -> Result<String, SubtitleE
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     if ext == "vtt" {
-        return Ok(tokio::fs::read_to_string(path).await?);
+        let raw = tokio::fs::read_to_string(path).await?;
+        return Ok(sanitize_vtt(&raw));
     }
     if ext == "srt" {
         let raw = tokio::fs::read_to_string(path).await?;

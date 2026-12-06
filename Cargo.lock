@@ -1134,8 +1134,10 @@ dependencies = [
  "chrono",
  "jf-db",
  "rand 0.8.8",
+ "sha2",
  "sqlx",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 

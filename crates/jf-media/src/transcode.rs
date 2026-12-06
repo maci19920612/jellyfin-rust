@@ -103,6 +103,7 @@ impl Default for HlsParams {
 struct ActiveTranscode {
     dir: PathBuf,
     cancel: Arc<AtomicBool>,
+    owner_user_id: String,
     last_accessed: Instant,
 }
 
@@ -178,9 +179,10 @@ impl TranscodeManager {
         }
     }
 
-    pub async fn ensure_hls_session(
+    pub async fn ensure_hls_session_for_user(
         &self,
         play_session_id: &str,
+        owner_user_id: &str,
         input_path: &Path,
         params: &HlsParams,
     ) -> Result<PathBuf, TranscodeError> {
@@ -207,6 +209,7 @@ impl TranscodeManager {
                 ActiveTranscode {
                     dir: session_dir.clone(),
                     cancel: cancel.clone(),
+                    owner_user_id: owner_user_id.to_string(),
                     last_accessed: Instant::now(),
                 },
             );
@@ -235,6 +238,58 @@ impl TranscodeManager {
         }
 
         Err(TranscodeError::PlaylistTimeout)
+    }
+
+    pub async fn ensure_hls_session(
+        &self,
+        play_session_id: &str,
+        input_path: &Path,
+        params: &HlsParams,
+    ) -> Result<PathBuf, TranscodeError> {
+        self.ensure_hls_session_for_user(play_session_id, "", input_path, params)
+            .await
+    }
+
+    pub async fn is_session_accessible(
+        &self,
+        play_session_id: &str,
+        user_id: &str,
+        is_admin: bool,
+    ) -> bool {
+        if is_admin {
+            return true;
+        }
+        let sessions = self.sessions.lock().await;
+        match sessions.get(play_session_id) {
+            Some(active) => active.owner_user_id.is_empty() || active.owner_user_id == user_id,
+            None => true,
+        }
+    }
+
+    pub async fn stop_session_for_user(
+        &self,
+        play_session_id: &str,
+        user_id: &str,
+        is_admin: bool,
+    ) -> Result<bool, TranscodeError> {
+        if !is_valid_session_id(play_session_id) {
+            return Ok(false);
+        }
+        let mut sessions = self.sessions.lock().await;
+        if let Some(active) = sessions.get(play_session_id)
+            && !is_admin
+            && !active.owner_user_id.is_empty()
+            && active.owner_user_id != user_id
+        {
+            return Err(TranscodeError::SessionNotFound);
+        }
+        if let Some(active) = sessions.remove(play_session_id) {
+            active.cancel.store(true, Ordering::SeqCst);
+            let _ = std::fs::remove_dir_all(&active.dir);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn session_file_path(&self, play_session_id: &str, filename: &str) -> Option<PathBuf> {

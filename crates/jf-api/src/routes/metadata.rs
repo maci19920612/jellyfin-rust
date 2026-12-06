@@ -216,6 +216,9 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(std::net::IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -225,8 +228,9 @@ fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Validates that a remote image URL is HTTP(S) and resolves only to public IPs (SSRF guard).
-async fn validate_public_http_url(raw_url: &str) -> Result<(), ApiError> {
+/// Validates that a remote image URL is HTTP(S) and resolves only to public IPs (SSRF guard),
+/// returning `(host, pinned_addr)` so the caller pins the exact validated IP and disables redirects.
+async fn validate_public_http_url(raw_url: &str) -> Result<(String, std::net::SocketAddr), ApiError> {
     let uri: http::Uri = raw_url
         .parse()
         .map_err(|_| ApiError::BadRequest("Invalid URL".to_string()))?;
@@ -236,24 +240,26 @@ async fn validate_public_http_url(raw_url: &str) -> Result<(), ApiError> {
     }
     let host = uri
         .host()
-        .ok_or_else(|| ApiError::BadRequest("URL host is required".to_string()))?;
+        .ok_or_else(|| ApiError::BadRequest("URL host is required".to_string()))?
+        .to_string();
     let port = uri
         .port_u16()
         .unwrap_or(if scheme == "https" { 443 } else { 80 });
-    let addrs = tokio::net::lookup_host((host, port))
+    let addrs = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|_| ApiError::BadRequest("Unable to resolve URL host".to_string()))?;
-    let mut resolved_any = false;
+    let mut first_public: Option<std::net::SocketAddr> = None;
     for addr in addrs {
-        resolved_any = true;
         if is_forbidden_ip(addr.ip()) {
             return Err(ApiError::Forbidden);
         }
+        if first_public.is_none() {
+            first_public = Some(addr);
+        }
     }
-    if !resolved_any {
-        return Err(ApiError::BadRequest("URL host did not resolve".to_string()));
-    }
-    Ok(())
+    let pinned = first_public
+        .ok_or_else(|| ApiError::BadRequest("URL host did not resolve".to_string()))?;
+    Ok((host, pinned))
 }
 
 pub async fn delete_item_image(
@@ -282,10 +288,8 @@ async fn set_item_image_url(
     let norm = validate_safe_item_id(&item_id)?;
     let safe_type = validate_image_type(&image_type)?;
     let url = body.url.trim();
-    validate_public_http_url(url).await?;
-    let provider = TvMazeProvider::new();
-    let bytes = provider
-        .download_image(url)
+    let (host, pinned_addr) = validate_public_http_url(url).await?;
+    let bytes = TvMazeProvider::download_image_pinned(url, &host, pinned_addr)
         .await
         .ok_or_else(|| ApiError::BadRequest("Failed to download image from URL".to_string()))?;
 

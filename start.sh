@@ -2,11 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOST="${JF_HOST:-127.0.0.1}"
 PORT="${JF_PORT:-8096}"
 APP_DATA_DIR="${JF_APP_DATA_DIR:-${JF_DATA_DIR:-$ROOT_DIR/app_data}}"
 MEDIA_DIR="${JF_MEDIA_DIR:-$HOME/Downloads}"
 HWACCEL="${JF_HWACCEL:-videotoolbox}"
-AUTO_REGISTER_MEDIA="${JF_AUTO_REGISTER_MEDIA:-0}"
+ENABLE_DLNA="${JF_ENABLE_DLNA:-0}"
 
 usage() {
   cat <<EOF
@@ -83,15 +84,19 @@ echo "==> Building Rust WASM frontend (crates/jf-web)..."
 echo "==> Building jf-server (release)..."
 cargo build --release --bin jf-server
 
-echo "==> Starting Jellyfin Rust server on http://127.0.0.1:${PORT} ..."
+echo "==> Starting Jellyfin Rust server on http://${HOST}:${PORT} ..."
+DLNA_ARGS=()
+if [ "$ENABLE_DLNA" = "1" ]; then
+  DLNA_ARGS+=(--enable-dlna)
+fi
 "$ROOT_DIR/target/release/jf-server" \
-  --host 0.0.0.0 \
+  --host "$HOST" \
   --port "$PORT" \
   --data-dir "$APP_DATA_DIR" \
   --media-dir "$MEDIA_DIR" \
   --web-dir "$ROOT_DIR/crates/jf-web/dist" \
   --hwaccel "$HWACCEL" \
-  --enable-dlna &
+  "${DLNA_ARGS[@]}" &
 SERVER_PID=$!
 
 cleanup() {
@@ -110,31 +115,5 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 
-# Auto-complete first-run wizard (admin / admin) on a fresh appData volume
-PUBLIC_INFO="$(curl -sf "http://127.0.0.1:${PORT}/System/Info/Public" || echo '{}')"
-if echo "$PUBLIC_INFO" | grep -q '"StartupWizardCompleted":false'; then
-  echo "==> Completing first-run setup (admin / admin)..."
-  curl -sf -X POST "http://127.0.0.1:${PORT}/Startup/User" \
-    -H "Content-Type: application/json" \
-    -d '{"Name":"admin","Password":"admin"}' >/dev/null
-  curl -sf -X POST "http://127.0.0.1:${PORT}/Startup/Complete" >/dev/null
-
-  if [ "$AUTO_REGISTER_MEDIA" = "1" ]; then
-    TOKEN="$(curl -sf -X POST "http://127.0.0.1:${PORT}/Users/AuthenticateByName" \
-      -H "Content-Type: application/json" \
-      -H 'X-Emby-Authorization: MediaBrowser Client="start.sh", Device="CLI", DeviceId="bootstrap", Version="1.0.0"' \
-      -d '{"Username":"admin","Pw":"admin"}' \
-      | sed -n 's/.*"AccessToken":"\([^"]*\)".*/\1/p')"
-
-    if [ -n "$TOKEN" ]; then
-      LIB_NAME="$(basename "$MEDIA_DIR")"
-      curl -sf -X POST "http://127.0.0.1:${PORT}/Library/VirtualFolders?name=${LIB_NAME}&collectionType=mixed&refreshLibrary=true" \
-        -H "Content-Type: application/json" \
-        -H "X-Emby-Token: $TOKEN" \
-        -d "{\"LibraryOptions\":{\"PathInfos\":[{\"Path\":\"$MEDIA_DIR\"}]}}" >/dev/null
-    fi
-  fi
-fi
-
-echo "==> Jellyfin Rust is ready at http://127.0.0.1:${PORT}/web/index.html"
+echo "==> Jellyfin Rust is ready at http://${HOST}:${PORT}/web/index.html"
 wait "$SERVER_PID"

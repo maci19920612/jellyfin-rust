@@ -102,7 +102,8 @@ async fn require_admin_or_wizard(
     state: &AppState,
     maybe_auth: &MaybeAuthUser,
 ) -> Result<(), ApiError> {
-    if !state.db.is_startup_wizard_completed().await? {
+    let has_admin = state.db.list_users().await?.iter().any(|u| u.is_admin);
+    if !has_admin && !state.db.is_startup_wizard_completed().await? {
         return Ok(());
     }
     match &maybe_auth.0 {

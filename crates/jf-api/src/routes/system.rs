@@ -319,12 +319,44 @@ async fn update_branding_configuration(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn sanitize_css(raw: &str) -> String {
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(n) = chars.next() {
+                if n == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            no_comments.push(' ');
+        } else {
+            no_comments.push(c);
+        }
+    }
+    no_comments
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !lower.contains("@import")
+                && !lower.contains("url(")
+                && !lower.contains("expression(")
+                && !lower.contains("behavior:")
+                && !lower.contains('\\')
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn branding_css(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    let css = state
+    let raw = state
         .db
         .get_config("branding_custom_css")
         .await?
         .unwrap_or_default();
+    let css = sanitize_css(&raw);
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],

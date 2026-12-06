@@ -101,19 +101,21 @@ async fn update_startup_user(
     Json(body): Json<StartupUserDto>,
 ) -> Result<StatusCode, ApiError> {
     ensure_wizard_open(&state).await?;
+    // Prevent overwriting or creating extra admin accounts once the first admin exists
+    if state.db.list_users().await?.iter().any(|u| u.is_admin) {
+        return Err(ApiError::Forbidden);
+    }
     let name = body
         .name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::BadRequest("Username is required".to_string()))?;
     let password = body.password.unwrap_or_default();
-
-    if let Some(existing) = state.db.get_user_by_name(&name).await? {
-        let hash = jf_auth::hash_password(&password).map_err(jf_auth::AuthError::from)?;
-        state.db.update_user_password(&existing.id, &hash).await?;
-    } else {
-        jf_auth::create_user(&state.db, &name, &password, true).await?;
+    if password.is_empty() {
+        return Err(ApiError::BadRequest("Password cannot be empty".to_string()));
     }
+
+    jf_auth::create_user(&state.db, &name, &password, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

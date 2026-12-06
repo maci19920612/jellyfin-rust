@@ -111,7 +111,9 @@ async fn transcode_fmp4(
         .media_streams()
         .iter()
         .any(|s| s.stream_type == "Video" && s.codec.as_deref() == Some("h264"));
-    let start_secs = q.start_time_ticks.map(|t| t as f64 / 10_000_000.0);
+    let start_secs = q
+        .start_time_ticks
+        .map(|t| (t.max(0) as f64) / 10_000_000.0);
 
     let max_height = q.max_height.map(|h| h.clamp(144, 2160));
     let video_bitrate = q.video_bitrate.map(|b| b.clamp(150_000, 40_000_000));
@@ -150,6 +152,9 @@ async fn hls_master_playlist(
         .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
 
     let play_session_id = q.play_session_id.unwrap_or_else(new_id);
+    if !jf_media::transcode::is_valid_session_id(&play_session_id) {
+        return Err(ApiError::BadRequest("Invalid play session ID".to_string()));
+    }
     let playlist = build_master_playlist(
         &item.id,
         &play_session_id,
@@ -169,7 +174,7 @@ async fn hls_master_playlist(
 }
 
 async fn hls_file(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, play_session_id, filename)): Path<(String, String, String)>,
     Query(q): Query<HlsQuery>,
@@ -178,6 +183,13 @@ async fn hls_file(
         || !jf_media::transcode::is_valid_hls_filename(&filename)
     {
         return Err(ApiError::BadRequest("Invalid HLS session or filename".to_string()));
+    }
+    if !state
+        .transcode
+        .is_session_accessible(&play_session_id, &auth.user.id, auth.user.is_admin)
+        .await
+    {
+        return Err(ApiError::Forbidden);
     }
     let item = state
         .db
@@ -196,11 +208,18 @@ async fn hls_file(
             max_height: q.max_height.or(Some(1080)).map(|h| h.clamp(144, 2160)),
             hwaccel: state.transcode.default_hwaccel(),
             segment_seconds: 4,
-            start_time_secs: q.start_time_ticks.map(|t| t as f64 / 10_000_000.0),
+            start_time_secs: q
+                .start_time_ticks
+                .map(|t| (t.max(0) as f64) / 10_000_000.0),
         };
         state
             .transcode
-            .ensure_hls_session(&play_session_id, FsPath::new(&input_path), &params)
+            .ensure_hls_session_for_user(
+                &play_session_id,
+                &auth.user.id,
+                FsPath::new(&input_path),
+                &params,
+            )
             .await
             .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
     }
@@ -232,12 +251,16 @@ async fn hls_file(
 }
 
 async fn stop_active_encoding(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<StopEncodingQuery>,
 ) -> Result<StatusCode, ApiError> {
     if let Some(psid) = q.play_session_id {
-        state.transcode.stop_session(&psid).await;
+        state
+            .transcode
+            .stop_session_for_user(&psid, &auth.user.id, auth.user.is_admin)
+            .await
+            .map_err(|_| ApiError::Forbidden)?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

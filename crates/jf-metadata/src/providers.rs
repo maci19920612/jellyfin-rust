@@ -400,19 +400,51 @@ impl TvMazeProvider {
         })
     }
 
-    pub async fn download_image(&self, url: &str) -> Option<Vec<u8>> {
-        let resp = self.client.get(url).send().await.ok()?;
+    async fn read_bounded_image(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+        const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
         if !resp.status().is_success() {
             return None;
         }
-        if resp.content_length().is_some_and(|n| n > 15 * 1024 * 1024) {
+        if resp
+            .content_length()
+            .is_some_and(|n| n as usize > MAX_IMAGE_BYTES)
+        {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.len() < 128 || bytes.len() > 15 * 1024 * 1024 {
+        let mut out = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            if out.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        if out.len() < 128 {
             return None;
         }
-        Some(bytes.to_vec())
+        Some(out)
+    }
+
+    pub async fn download_image(&self, url: &str) -> Option<Vec<u8>> {
+        let resp = self.client.get(url).send().await.ok()?;
+        Self::read_bounded_image(resp).await
+    }
+
+    /// Downloads a remote image with redirects disabled and DNS pinned to a pre-validated
+    /// public `SocketAddr` (preventing HTTP redirect SSRF and DNS rebinding).
+    pub async fn download_image_pinned(
+        url: &str,
+        host: &str,
+        addr: std::net::SocketAddr,
+    ) -> Option<Vec<u8>> {
+        let client = Client::builder()
+            .user_agent("Jellyfin-Rust/0.1.0")
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(host, addr)
+            .build()
+            .ok()?;
+        let resp = client.get(url).send().await.ok()?;
+        Self::read_bounded_image(resp).await
     }
 }
 

@@ -23,6 +23,7 @@ pub struct AppState {
     pub tasks: TaskManager,
     pub syncplay: SyncPlayManager,
     pub tmdb_api_key: Option<String>,
+    pub dlna_enabled: bool,
     scan_in_progress: Arc<AtomicBool>,
 }
 
@@ -48,8 +49,14 @@ impl AppState {
             tasks: TaskManager::new(),
             syncplay: SyncPlayManager::new(),
             tmdb_api_key,
+            dlna_enabled: false,
             scan_in_progress: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_dlna_enabled(mut self, enabled: bool) -> Self {
+        self.dlna_enabled = enabled;
+        self
     }
 
     pub fn with_media_dir(mut self, media_dir: PathBuf) -> Self {

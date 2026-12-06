@@ -13,6 +13,7 @@ use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
 use crate::error::ApiError;
+use crate::extractors::AuthUser;
 use crate::state::AppState;
 
 #[derive(Debug, Default, Deserialize)]
@@ -128,6 +129,37 @@ fn bucket_quality(q: Option<u8>) -> u8 {
     }
 }
 
+/// Evicts oldest cached resized images if total cache size exceeds `max_bytes`.
+async fn enforce_image_cache_quota(cache_dir: &FsPath, max_bytes: u64) {
+    let Ok(mut rd) = tokio::fs::read_dir(cache_dir).await else {
+        return;
+    };
+    let mut entries: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    while let Ok(Some(e)) = rd.next_entry().await {
+        if let Ok(meta) = e.metadata().await
+            && meta.is_file()
+        {
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            total = total.saturating_add(len);
+            entries.push((e.path(), len, mtime));
+        }
+    }
+    if total <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(_, _, mtime)| *mtime);
+    for (path, len, _) in entries {
+        if total <= max_bytes {
+            break;
+        }
+        if tokio::fs::remove_file(&path).await.is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
 async fn serve_file_with_resize_cache(
     state: &AppState,
     norm_id: &str,
@@ -166,15 +198,18 @@ async fn serve_file_with_resize_cache(
         )
         .await
         .is_some()
-            && let Some(resp) = serve_file_streamed(
+        {
+            enforce_image_cache_quota(&cache_dir, 256 * 1024 * 1024).await;
+            if let Some(resp) = serve_file_streamed(
                 &cache_file,
                 "image/jpeg".to_string(),
                 req_headers,
                 q.tag.as_deref(),
             )
             .await
-        {
-            return Some(resp);
+            {
+                return Some(resp);
+            }
         }
     }
 
@@ -369,6 +404,7 @@ async fn resolve_video_path_for_thumb(
 }
 
 async fn get_image(
+    _auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, image_type)): Path<(String, String)>,
     Query(q): Query<ImageQuery>,
@@ -378,6 +414,7 @@ async fn get_image(
 }
 
 async fn get_image_indexed(
+    _auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, image_type, _index)): Path<(String, String, usize)>,
     Query(q): Query<ImageQuery>,

@@ -561,7 +561,15 @@ async fn item_lyrics(
         .as_deref()
         .ok_or_else(|| ApiError::NotFound("Item has no path".into()))?;
     let lrc_path = FsPath::new(path_str).with_extension("lrc");
-    let content = tokio::fs::read_to_string(&lrc_path)
+    // Reject symlinks and paths outside media_dir before reading lyrics
+    if !std::fs::symlink_metadata(&lrc_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return Err(ApiError::NotFound("No lyrics file found".into()));
+    }
+    let validated = state.validate_path_in_media_dir(&lrc_path.to_string_lossy())?;
+    let content = tokio::fs::read_to_string(&validated)
         .await
         .map_err(|_| ApiError::NotFound("No lyrics file found".into()))?;
     Ok(Json(parse_lrc_str(&content)))

@@ -51,7 +51,8 @@ async fn main() -> anyhow::Result<()> {
         hwaccel,
         cfg.tmdb_api_key.clone(),
     )
-    .with_media_dir(cfg.media_dir.clone());
+    .with_media_dir(cfg.media_dir.clone())
+    .with_dlna_enabled(cfg.enable_dlna);
 
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);
@@ -66,7 +67,8 @@ async fn main() -> anyhow::Result<()> {
             let service = ServeDir::new(web_dir).fallback(ServeFile::new(index));
             app = app
                 .route("/", get(|| async { Redirect::temporary("/web/index.html") }))
-                .nest_service("/web", service);
+                .nest_service("/web", service)
+                .layer(axum::middleware::from_fn(jf_api::security_headers));
         } else {
             warn!(dir = %web_dir.display(), "configured web_dir does not exist");
         }

@@ -8,6 +8,12 @@ pub struct DiscoveredImage {
     pub path: PathBuf,
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 pub fn discover_dir_images(dir: &Path) -> Vec<DiscoveredImage> {
     let mut found = Vec::new();
     let mappings: &[(&str, &[&str])] = &[
@@ -21,7 +27,7 @@ pub fn discover_dir_images(dir: &Path) -> Vec<DiscoveredImage> {
         'outer: for stem in *stems {
             for ext in IMAGE_EXTENSIONS {
                 let candidate = dir.join(format!("{stem}.{ext}"));
-                if candidate.is_file() {
+                if is_regular_non_symlink_file(&candidate) {
                     found.push(DiscoveredImage {
                         image_type: (*image_type).to_string(),
                         path: candidate,
@@ -51,7 +57,7 @@ pub fn discover_file_images(media_file: &Path) -> Vec<DiscoveredImage> {
         'outer: for suffix in *suffixes {
             for ext in IMAGE_EXTENSIONS {
                 let candidate = parent.join(format!("{stem}{suffix}.{ext}"));
-                if candidate.is_file() {
+                if is_regular_non_symlink_file(&candidate) {
                     found.push(DiscoveredImage {
                         image_type: (*image_type).to_string(),
                         path: candidate,

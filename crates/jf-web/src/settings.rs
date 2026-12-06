@@ -367,12 +367,37 @@ pub fn apply_client_preferences(prefs: &UserPreferences) {
     } else {
         "#ffffff"
     };
-    let safe_custom_css: String = prefs
-        .custom_css
-        .lines()
-        .filter(|line| !line.trim_start().to_ascii_lowercase().starts_with("@import"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let sanitize_custom_css = |raw: &str| -> String {
+        let mut no_comments = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                while let Some(n) = chars.next() {
+                    if n == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+                no_comments.push(' ');
+            } else {
+                no_comments.push(c);
+            }
+        }
+        no_comments
+            .lines()
+            .filter(|line| {
+                let lower = line.to_ascii_lowercase();
+                !lower.contains("@import")
+                    && !lower.contains("url(")
+                    && !lower.contains("expression(")
+                    && !lower.contains("behavior:")
+                    && !lower.contains('\\')
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let safe_custom_css = sanitize_custom_css(&prefs.custom_css);
 
     let css = format!(
         ":root {{ --bg: {bg}; --bg-card: {bg_card}; --bg-elevated: {bg_elev}; --text: {text}; --accent: {accent}; --jf-cue-size: {cue_size}; --jf-cue-weight: {cue_weight}; --jf-cue-font: {cue_font}; --jf-cue-color: {safe_cue_color}; --jf-cue-shadow: {cue_shadow}; }}\n{safe_custom_css}",

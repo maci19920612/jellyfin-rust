@@ -328,7 +328,7 @@ async fn users_auth_api_keys_devices_and_display_prefs() {
             Some(json!({ "Username": "alice", "Pw": "pw123" })),
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // API Keys CRUD + auth using API key
     let (st, _) = h
@@ -844,28 +844,35 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(timers["TotalRecordCount"], 1);
 
-    // DLNA
-    let (st, _, xml_bytes) = h
-        .send(
+    // DLNA (disabled by default -> 404; when enabled with real server_id -> 200)
+    let dlna_app = build_router(h.state.clone().with_dlna_enabled(true));
+    let real_sid = h.state.db.get_config("server_id").await.unwrap().unwrap();
+    let resp = dlna_app
+        .clone()
+        .oneshot(
             Request::builder()
-                .uri("/dlna/server-123/description.xml")
+                .uri(format!("/dlna/{real_sid}/description.xml"))
                 .body(Body::empty())
                 .unwrap(),
         )
-        .await;
-    assert_eq!(st, StatusCode::OK);
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let xml_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&xml_bytes).contains("MediaServer:1"));
 
-    let (st, _, soap_bytes) = h
-        .send(
+    let resp = dlna_app
+        .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/dlna/server-123/contentdirectory/control")
+                .uri(format!("/dlna/{real_sid}/contentdirectory/control"))
                 .body(Body::empty())
                 .unwrap(),
         )
-        .await;
-    assert_eq!(st, StatusCode::OK);
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let soap_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&soap_bytes).contains("BrowseResponse"));
 
     // Plugins discovery + lifecycle
@@ -1284,6 +1291,7 @@ async fn image_etag_304_and_invalidation_on_change_e2e() {
     let req = Request::builder()
         .method(Method::GET)
         .uri("/Items/movie1/Images/Primary")
+        .header("X-Emby-Token", &token)
         .body(Body::empty())
         .unwrap();
     let (st, hdrs1, body1) = h.send(req).await;
@@ -1299,6 +1307,7 @@ async fn image_etag_304_and_invalidation_on_change_e2e() {
     let req_304 = Request::builder()
         .method(Method::GET)
         .uri("/Items/movie1/Images/Primary")
+        .header("X-Emby-Token", &token)
         .header(header::IF_NONE_MATCH, &etag1)
         .body(Body::empty())
         .unwrap();
@@ -1311,6 +1320,7 @@ async fn image_etag_304_and_invalidation_on_change_e2e() {
     let req_tagged = Request::builder()
         .method(Method::GET)
         .uri(format!("/Items/movie1/Images/Primary?tag={tag1}"))
+        .header("X-Emby-Token", &token)
         .body(Body::empty())
         .unwrap();
     let (st, hdrs_tagged, _) = h.send(req_tagged).await;
@@ -1329,6 +1339,7 @@ async fn image_etag_304_and_invalidation_on_change_e2e() {
     let req_updated = Request::builder()
         .method(Method::GET)
         .uri("/Items/movie1/Images/Primary")
+        .header("X-Emby-Token", &token)
         .header(header::IF_NONE_MATCH, &etag1)
         .body(Body::empty())
         .unwrap();
@@ -1482,7 +1493,7 @@ fn write_test_bmp(path: &std::path::Path, w: u32, h: u32) {
 #[tokio::test]
 async fn image_resize_and_disk_cache_e2e() {
     let h = TestHarness::new("img_resize").await;
-    let (_, _) = h.complete_setup_and_login().await;
+    let (img_tok, _) = h.complete_setup_and_login().await;
 
     let lib = h
         .state
@@ -1507,6 +1518,7 @@ async fn image_resize_and_disk_cache_e2e() {
     let req1 = Request::builder()
         .method(Method::GET)
         .uri("/Items/movresize1/Images/Primary?maxWidth=300&quality=85")
+        .header("X-Emby-Token", &img_tok)
         .body(Body::empty())
         .unwrap();
     let (st, hdrs1, body1) = h.send(req1).await;
@@ -1536,6 +1548,7 @@ async fn image_resize_and_disk_cache_e2e() {
     let req2 = Request::builder()
         .method(Method::GET)
         .uri("/Items/movresize1/Images/Primary?maxWidth=300&quality=85")
+        .header("X-Emby-Token", &img_tok)
         .header(header::IF_NONE_MATCH, &etag1)
         .body(Body::empty())
         .unwrap();
@@ -1605,7 +1618,7 @@ async fn security_hardening_e2e() {
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 3. C-2: DLNA rejects malicious XML/XSS server_id and adds sandbox CSP
+    // 3. C-2: DLNA disabled by default (404); when enabled, rejects malicious XML/XSS & wrong server_id and adds sandbox CSP
     let (st, _, _) = h
         .send(
             Request::builder()
@@ -1616,17 +1629,21 @@ async fn security_hardening_e2e() {
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    let (st, dlna_hdrs, _) = h
-        .send(
+    let dlna_app = build_router(h.state.clone().with_dlna_enabled(true));
+    let real_sid = h.state.db.get_config("server_id").await.unwrap().unwrap();
+    let dlna_resp = dlna_app
+        .oneshot(
             Request::builder()
-                .uri("/dlna/server-123/description.xml")
+                .uri(format!("/dlna/{real_sid}/description.xml"))
                 .body(Body::empty())
                 .unwrap(),
         )
-        .await;
-    assert_eq!(st, StatusCode::OK);
+        .await
+        .unwrap();
+    assert_eq!(dlna_resp.status(), StatusCode::OK);
     assert_eq!(
-        dlna_hdrs
+        dlna_resp
+            .headers()
             .get(header::CONTENT_SECURITY_POLICY)
             .unwrap()
             .to_str()

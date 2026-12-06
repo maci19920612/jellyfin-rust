@@ -61,10 +61,10 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-async fn device_description(
-    State(state): State<AppState>,
-    Path(server_id): Path<String>,
-) -> Result<Response, ApiError> {
+async fn ensure_dlna_server_id(state: &AppState, server_id: &str) -> Result<String, ApiError> {
+    if !state.dlna_enabled {
+        return Err(ApiError::NotFound("DLNA is disabled".to_string()));
+    }
     if server_id.is_empty()
         || server_id.len() > 64
         || !server_id
@@ -73,6 +73,20 @@ async fn device_description(
     {
         return Err(ApiError::NotFound("Invalid server id".to_string()));
     }
+    if let Some(configured) = state.db.get_config("server_id").await?
+        && !configured.is_empty()
+        && configured != server_id
+    {
+        return Err(ApiError::NotFound("Unknown server id".to_string()));
+    }
+    Ok(xml_escape(server_id))
+}
+
+async fn device_description(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let safe_id = ensure_dlna_server_id(&state, &server_id).await?;
     let server_name = xml_escape(
         &state
             .db
@@ -80,7 +94,6 @@ async fn device_description(
             .await?
             .unwrap_or_else(|| "Jellyfin Rust".to_string()),
     );
-    let safe_id = xml_escape(&server_id);
     let xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0">
@@ -114,21 +127,32 @@ async fn device_description(
         .into_response())
 }
 
-async fn content_directory_scpd() -> Response {
+async fn content_directory_scpd(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = ensure_dlna_server_id(&state, &server_id).await?;
     let xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <scpd xmlns="urn:schemas-upnp-org:service-1-0">
   <specVersion><major>1</major><minor>0</minor></specVersion>
   <actionList><action><name>Browse</name></action></actionList>
 </scpd>"#;
-    (
+    Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/xml; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
+        ],
         xml,
     )
-        .into_response()
+        .into_response())
 }
 
-async fn content_directory_control(State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn content_directory_control(
+    State(state): State<AppState>,
+    Path(server_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _ = ensure_dlna_server_id(&state, &server_id).await?;
     let (items, total) = state
         .db
         .query_items(&ItemQuery {
@@ -145,17 +169,15 @@ async fn content_directory_control(State(state): State<AppState>) -> Result<Resp
         } else {
             "object.item.videoItem.movie"
         };
-        let escaped = item
-            .name
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        // Double-escape: once for inner DIDL-Lite XML, once for outer SOAP <Result> text
+        let escaped_name = xml_escape(&xml_escape(&item.name));
+        let escaped_id = xml_escape(&xml_escape(&item.id));
         didl_items.push_str(&format!(
             "&lt;item id=&quot;{}&quot; parentID=&quot;0&quot; restricted=&quot;1&quot;&gt;\
              &lt;dc:title&gt;{}&lt;/dc:title&gt;\
              &lt;upnp:class&gt;{}&lt;/upnp:class&gt;\
              &lt;/item&gt;",
-            item.id, escaped, upnp_class
+            escaped_id, escaped_name, upnp_class
         ));
     }
 
@@ -176,7 +198,10 @@ async fn content_directory_control(State(state): State<AppState>) -> Result<Resp
 
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/xml; charset=utf-8"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
+        ],
         soap,
     )
         .into_response())

@@ -85,7 +85,10 @@ async fn report_playing_start(
         )
         .await?;
     if let Some(ref psid) = body.play_session_id {
-        state.transcode.stop_session(psid).await;
+        let _ = state
+            .transcode
+            .stop_session_for_user(psid, &auth.user.id, auth.user.is_admin)
+            .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -116,7 +119,10 @@ async fn report_playing_progress(
             .await?;
     }
     if let Some(ref psid) = body.play_session_id {
-        state.transcode.stop_session(psid).await;
+        let _ = state
+            .transcode
+            .stop_session_for_user(psid, &auth.user.id, auth.user.is_admin)
+            .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -142,7 +148,10 @@ async fn report_playing_stopped(
             .await?;
     }
     if let Some(ref psid) = body.play_session_id {
-        state.transcode.stop_session(psid).await;
+        let _ = state
+            .transcode
+            .stop_session_for_user(psid, &auth.user.id, auth.user.is_admin)
+            .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

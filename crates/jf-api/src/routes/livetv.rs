@@ -224,10 +224,14 @@ async fn add_epg_provider(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    let trimmed_path = body.path.trim();
+    if !(trimmed_path.starts_with("http://") || trimmed_path.starts_with("https://")) {
+        let _ = state.validate_path_in_media_dir(trimmed_path)?;
+    }
     Ok(Json(
         state
             .db
-            .create_epg_provider(&body.provider_type, &body.path)
+            .create_epg_provider(&body.provider_type, trimmed_path)
             .await?,
     ))
 }
@@ -291,10 +295,13 @@ async fn list_timers(
 }
 
 async fn create_timer(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Json(body): Json<CreateTimerBody>,
 ) -> Result<Json<LiveTvTimerRow>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let timer = state
         .db
         .create_live_tv_timer(
@@ -309,10 +316,13 @@ async fn create_timer(
 }
 
 async fn delete_timer(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(timer_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     state.db.delete_live_tv_timer(&timer_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

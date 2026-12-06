@@ -102,14 +102,26 @@ struct DeviceInfoDto {
     date_last_activity: String,
 }
 
-async fn public_users(State(state): State<AppState>) -> Result<Json<Vec<UserDto>>, ApiError> {
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct PublicUserDto {
+    id: String,
+    name: String,
+    server_id: String,
+}
+
+async fn public_users(State(state): State<AppState>) -> Result<Json<Vec<PublicUserDto>>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let users = state.db.list_users().await?;
     Ok(Json(
         users
             .iter()
             .filter(|u| !u.is_disabled)
-            .map(|u| UserDto::from_row(u, &server_id))
+            .map(|u| PublicUserDto {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                server_id: server_id.clone(),
+            })
             .collect(),
     ))
 }
@@ -228,21 +240,15 @@ async fn update_user_password(
         return Err(ApiError::Forbidden);
     }
 
-    if !body.reset_password
-        && !auth.user.is_admin
-        && !jf_auth::verify_password(&body.current_pw, &target.password_hash)
-    {
-        return Err(ApiError::BadRequest("Current password is incorrect".into()));
-    }
+    // Require current password verification whenever changing one's own password (including admins)
     if !body.reset_password
         && auth.user.id == user_id
-        && !body.current_pw.is_empty()
-        && !jf_auth::verify_password(&body.current_pw, &target.password_hash)
+        && !jf_auth::verify_password_async(body.current_pw.clone(), target.password_hash.clone()).await
     {
         return Err(ApiError::BadRequest("Current password is incorrect".into()));
     }
     let next_pw = if body.reset_password { "" } else { &body.new_pw };
-    let hash = jf_auth::hash_password(next_pw).map_err(jf_auth::AuthError::from)?;
+    let hash = jf_auth::hash_password_async(next_pw.to_string()).await?;
     state.db.update_user_password(&user_id, &hash).await?;
     // Revoke other active sessions for this user upon password change/reset
     let keep = if auth.user.id == user_id {

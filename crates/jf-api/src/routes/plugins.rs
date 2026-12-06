@@ -85,7 +85,7 @@ pub async fn discover_plugins(db: &Db, plugins_dir: &FsPath) -> anyhow::Result<u
             {
                 return None;
             }
-            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            let canon = std::fs::canonicalize(&p).ok()?;
             canon
                 .starts_with(&plugin_dir_canon)
                 .then(|| canon.to_string_lossy().to_string())
