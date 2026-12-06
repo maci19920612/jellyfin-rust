@@ -2,6 +2,7 @@
 /data
 /app_data
 /media
+/release-*
 /crates/jf-web/dist
 /crates/jf-web/target
 .DS_Store
