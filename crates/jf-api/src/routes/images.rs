@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path as FsPath;
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -8,7 +10,7 @@ use axum::routing::get;
 use axum::Router;
 use http::{header, HeaderMap, StatusCode};
 use jf_db::ItemQuery;
-use jf_metadata::TvMazeProvider;
+use jf_metadata::{TmdbProvider, TvMazeProvider};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
@@ -249,12 +251,13 @@ async fn serve_image(
         }
     }
 
-    // For Series and Season Primary covers, fetch official 2:3 poster artwork (and backfill
-    // overview/genres/rating/year) via TVMaze before falling back to video frame thumbnails.
-    if image_type.eq_ignore_ascii_case("Primary")
-        && let Some(poster_path) = try_fetch_series_or_season_poster(state, &norm_id).await
+    // For Movie, Series, and Season Primary / Backdrop artwork, fetch official artwork
+    // (and backfill metadata) via TheMovieDb (same primary data source as upstream Jellyfin),
+    // with TVMaze fallback for Series / Season before falling back to video frame thumbnails.
+    if (image_type.eq_ignore_ascii_case("Primary") || image_type.eq_ignore_ascii_case("Backdrop"))
+        && let Some(art_path) = try_fetch_remote_artwork(state, &norm_id, image_type).await
         && let Some(resp) =
-            serve_file_with_resize_cache(state, &norm_id, image_type, &poster_path, req_headers, q)
+            serve_file_with_resize_cache(state, &norm_id, image_type, &art_path, req_headers, q)
                 .await
     {
         return Ok(resp);
@@ -288,81 +291,205 @@ async fn serve_image(
     )))
 }
 
-async fn try_fetch_series_or_season_poster(
+fn remote_art_negative_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_negatively_cached(key: &str) -> bool {
+    let Ok(map) = remote_art_negative_cache().lock() else {
+        return false;
+    };
+    map.get(key)
+        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(600))
+}
+
+fn mark_negatively_cached(key: String) {
+    if let Ok(mut map) = remote_art_negative_cache().lock() {
+        if map.len() > 2048 {
+            map.retain(|_, ts| ts.elapsed() < Duration::from_secs(600));
+        }
+        map.insert(key, Instant::now());
+    }
+}
+
+async fn save_remote_art(
     state: &AppState,
     norm_id: &str,
+    image_type: &str,
+    bytes: &[u8],
+) -> Option<std::path::PathBuf> {
+    let subdir = if image_type.eq_ignore_ascii_case("Backdrop") {
+        "backdrops"
+    } else {
+        "posters"
+    };
+    let dir = state.data_dir.join(subdir);
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let out_path = dir.join(format!("{norm_id}.jpg"));
+    if tokio::fs::write(&out_path, bytes).await.is_ok() {
+        let canonical_type = if image_type.eq_ignore_ascii_case("Backdrop") {
+            "Backdrop"
+        } else {
+            "Primary"
+        };
+        let _ = state
+            .db
+            .upsert_item_image(norm_id, canonical_type, &out_path.to_string_lossy())
+            .await;
+        return Some(out_path);
+    }
+    None
+}
+
+async fn try_fetch_remote_artwork(
+    state: &AppState,
+    norm_id: &str,
+    image_type: &str,
 ) -> Option<std::path::PathBuf> {
     let mut item = state.db.get_item_by_id(norm_id).await.ok()??;
-    if item.item_type != "Series" && item.item_type != "Season" {
+    if !matches!(item.item_type.as_str(), "Movie" | "Series" | "Season") {
         return None;
     }
 
-    let poster_dir = state.data_dir.join("posters");
-    let poster_path = poster_dir.join(format!("{norm_id}.jpg"));
-    if poster_path.is_file() {
-        return Some(poster_path);
+    let is_backdrop = image_type.eq_ignore_ascii_case("Backdrop");
+    let subdir = if is_backdrop { "backdrops" } else { "posters" };
+    let cached_path = state.data_dir.join(subdir).join(format!("{norm_id}.jpg"));
+    if cached_path.is_file() {
+        return Some(cached_path);
     }
 
-    let series_name = if item.item_type == "Series" {
-        item.name.clone()
-    } else {
-        item.series_name.clone().unwrap_or_else(|| item.name.clone())
+    let neg_key = format!("{norm_id}:{subdir}");
+    if is_negatively_cached(&neg_key) {
+        return None;
+    }
+
+    // 1. Primary provider: TheMovieDb (same default data source as upstream Jellyfin)
+    let tmdb = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
+    let tmdb_meta = match item.item_type.as_str() {
+        "Movie" => tmdb.fetch_movie(&item.name, item.production_year).await,
+        "Series" => tmdb.fetch_series(&item.name, item.production_year).await,
+        "Season" => {
+            let series_name = item.series_name.clone().unwrap_or_else(|| item.name.clone());
+            tmdb.fetch_series(&series_name, None).await
+        }
+        _ => None,
     };
 
-    let provider = TvMazeProvider::new();
-    let show = provider.fetch_show(&series_name).await?;
+    if let Some(meta) = tmdb_meta {
+        if matches!(item.item_type.as_str(), "Movie" | "Series") {
+            let mut changed = false;
+            if item.overview.is_none() && meta.overview.is_some() {
+                item.overview = meta.overview.clone();
+                changed = true;
+            }
+            if item.production_year.is_none() && meta.production_year.is_some() {
+                item.production_year = meta.production_year;
+                changed = true;
+            }
+            if item.community_rating.is_none() && meta.rating.is_some() {
+                item.community_rating = meta.rating;
+                changed = true;
+            }
+            if item.genres_json == "[]" && !meta.genres.is_empty() {
+                item.genres_json =
+                    serde_json::to_string(&meta.genres).unwrap_or_else(|_| "[]".into());
+                changed = true;
+            }
+            if item.studios_json == "[]" && !meta.studios.is_empty() {
+                item.studios_json =
+                    serde_json::to_string(&meta.studios).unwrap_or_else(|_| "[]".into());
+                changed = true;
+            }
+            if item.people_json == "[]" && !meta.cast.is_empty() {
+                item.people_json =
+                    serde_json::to_string(&meta.cast).unwrap_or_else(|_| "[]".into());
+                changed = true;
+            }
+            if changed {
+                let _ = state.db.upsert_item(&item).await;
+            }
+        }
 
-    // Backfill Series metadata if missing
-    if item.item_type == "Series" {
-        let mut changed = false;
-        if item.overview.is_none() && show.overview.is_some() {
-            item.overview = show.overview.clone();
-            changed = true;
-        }
-        if item.production_year.is_none() && show.premiered_year.is_some() {
-            item.production_year = show.premiered_year;
-            changed = true;
-        }
-        if item.community_rating.is_none() && show.rating.is_some() {
-            item.community_rating = show.rating;
-            changed = true;
-        }
-        if item.genres_json == "[]" && !show.genres.is_empty() {
-            item.genres_json = serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
-            changed = true;
-        }
-        if item.studios_json == "[]"
-            && let Some(ref st) = show.studio
+        let url = if is_backdrop {
+            meta.backdrop_url.as_ref().or(meta.poster_url.as_ref())
+        } else if item.item_type == "Season" {
+            item.index_number
+                .and_then(|n| meta.season_posters.get(&n))
+                .or(meta.poster_url.as_ref())
+        } else {
+            meta.poster_url.as_ref()
+        };
+
+        if let Some(u) = url
+            && let Some(bytes) = tmdb.download_image(u).await
+            && let Some(saved) = save_remote_art(state, norm_id, image_type, &bytes).await
         {
-            item.studios_json = serde_json::to_string(&vec![st]).unwrap_or_else(|_| "[]".into());
-            changed = true;
-        }
-        if item.people_json == "[]" && !show.cast.is_empty() {
-            item.people_json = serde_json::to_string(&show.cast).unwrap_or_else(|_| "[]".into());
-            changed = true;
-        }
-        if changed {
-            let _ = state.db.upsert_item(&item).await;
+            return Some(saved);
         }
     }
 
-    let url = if item.item_type == "Season" {
-        item.index_number
-            .and_then(|n| show.season_posters.get(&n))
-            .or(show.poster_url.as_ref())
-    } else {
-        show.poster_url.as_ref()
-    }?;
-
-    let bytes = provider.download_image(url).await?;
-    let _ = tokio::fs::create_dir_all(&poster_dir).await;
-    if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
-        let _ = state
-            .db
-            .upsert_item_image(norm_id, "Primary", &poster_path.to_string_lossy())
-            .await;
-        return Some(poster_path);
+    // 2. Fallback for Series & Season Primary covers: TVMaze
+    if !is_backdrop && matches!(item.item_type.as_str(), "Series" | "Season") {
+        let series_name = if item.item_type == "Series" {
+            item.name.clone()
+        } else {
+            item.series_name.clone().unwrap_or_else(|| item.name.clone())
+        };
+        let provider = TvMazeProvider::new();
+        if let Some(show) = provider.fetch_show(&series_name).await {
+            if item.item_type == "Series" {
+                let mut changed = false;
+                if item.overview.is_none() && show.overview.is_some() {
+                    item.overview = show.overview.clone();
+                    changed = true;
+                }
+                if item.production_year.is_none() && show.premiered_year.is_some() {
+                    item.production_year = show.premiered_year;
+                    changed = true;
+                }
+                if item.community_rating.is_none() && show.rating.is_some() {
+                    item.community_rating = show.rating;
+                    changed = true;
+                }
+                if item.genres_json == "[]" && !show.genres.is_empty() {
+                    item.genres_json =
+                        serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
+                    changed = true;
+                }
+                if item.studios_json == "[]"
+                    && let Some(ref st) = show.studio
+                {
+                    item.studios_json =
+                        serde_json::to_string(&vec![st]).unwrap_or_else(|_| "[]".into());
+                    changed = true;
+                }
+                if item.people_json == "[]" && !show.cast.is_empty() {
+                    item.people_json =
+                        serde_json::to_string(&show.cast).unwrap_or_else(|_| "[]".into());
+                    changed = true;
+                }
+                if changed {
+                    let _ = state.db.upsert_item(&item).await;
+                }
+            }
+            let url = if item.item_type == "Season" {
+                item.index_number
+                    .and_then(|n| show.season_posters.get(&n))
+                    .or(show.poster_url.as_ref())
+            } else {
+                show.poster_url.as_ref()
+            };
+            if let Some(u) = url
+                && let Some(bytes) = provider.download_image(u).await
+                && let Some(saved) = save_remote_art(state, norm_id, image_type, &bytes).await
+            {
+                return Some(saved);
+            }
+        }
     }
+
+    mark_negatively_cached(neg_key);
     None
 }
 

@@ -59,7 +59,7 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(vtt.contains("WEBVTT") && vtt.contains("Native libav subtitle"));
 
     // 5. Native fMP4 remux (H.264 copy + EAC3 -> AAC stereo)
-    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None);
+    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, None);
     let mut remux_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         remux_bytes.extend_from_slice(&chunk.unwrap());
@@ -71,7 +71,15 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(pr.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
 
     // 6. Native fMP4 transcode (720p -> 480p) with VideoToolbox fallback + seek
-    let mut rx2 = start_fmp4_stream(&mkv_path, false, HwAccel::VideoToolbox, Some(1.0), Some(480), Some(1_500_000));
+    let mut rx2 = start_fmp4_stream(
+        &mkv_path,
+        false,
+        HwAccel::VideoToolbox,
+        Some(1.0),
+        Some(480),
+        Some(1_500_000),
+        None,
+    );
     let mut trans_bytes = Vec::new();
     while let Some(chunk) = rx2.recv().await {
         trans_bytes.extend_from_slice(&chunk.unwrap());
@@ -90,6 +98,91 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
         .expect("native HLS session failed");
     assert!(session_dir.join("main.m3u8").is_file());
     mgr.cleanup_all().await;
+
+    let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
+}
+
+#[tokio::test]
+async fn fmp4_selects_requested_audio_stream_index() {
+    let dir = std::env::temp_dir().join(format!("jf-audio-sel-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mkv_path = dir.join("dual_audio.mkv");
+
+    // Stream 0: H.264 video
+    // Stream 1: Japanese audio (440 Hz tone)
+    // Stream 2: English audio (silence -> dramatically smaller AAC payload)
+    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=320x240:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2:sample_rate=48000",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-t",
+            "2",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-metadata:s:a:0",
+            "language=jpn",
+            "-metadata:s:a:1",
+            "language=eng",
+        ])
+        .arg(&mkv_path)
+        .status()
+        .expect("failed to generate dual-audio fixture");
+    assert!(status.success());
+
+    let probed = probe_file(&mkv_path).await.expect("probe dual_audio.mkv");
+    let audio_streams: Vec<_> = probed
+        .streams
+        .iter()
+        .filter(|s| s.stream_type == "Audio")
+        .collect();
+    assert_eq!(audio_streams.len(), 2);
+    let idx_jpn = audio_streams[0].index as usize;
+    let idx_eng = audio_streams[1].index as usize;
+    assert_ne!(idx_jpn, idx_eng);
+
+    let mut rx_jpn = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, Some(idx_jpn));
+    let mut bytes_jpn = Vec::new();
+    while let Some(chunk) = rx_jpn.recv().await {
+        bytes_jpn.extend_from_slice(&chunk.unwrap());
+    }
+
+    let mut rx_eng = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, Some(idx_eng));
+    let mut bytes_eng = Vec::new();
+    while let Some(chunk) = rx_eng.recv().await {
+        bytes_eng.extend_from_slice(&chunk.unwrap());
+    }
+
+    assert!(!bytes_jpn.is_empty() && !bytes_eng.is_empty());
+    // 440Hz sine AAC track encodes to noticeably more bytes than pure digital silence
+    assert!(
+        bytes_jpn.len() > bytes_eng.len() + 2000,
+        "expected distinct audio tracks to be muxed (jpn={} bytes vs eng={} bytes)",
+        bytes_jpn.len(),
+        bytes_eng.len()
+    );
 
     let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
 }

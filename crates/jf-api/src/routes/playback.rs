@@ -59,6 +59,8 @@ struct HlsQuery {
     max_height: Option<u32>,
     #[serde(alias = "StartTimeTicks")]
     start_time_ticks: Option<i64>,
+    #[serde(alias = "AudioStreamIndex")]
+    audio_stream_index: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -124,6 +126,7 @@ async fn transcode_fmp4(
         start_secs,
         max_height,
         video_bitrate,
+        q.audio_stream_index,
     );
 
     let stream = ReceiverStream::new(rx);
@@ -211,6 +214,7 @@ async fn hls_file(
             start_time_secs: q
                 .start_time_ticks
                 .map(|t| (t.max(0) as f64) / 10_000_000.0),
+            audio_stream_index: q.audio_stream_index,
         };
         state
             .transcode

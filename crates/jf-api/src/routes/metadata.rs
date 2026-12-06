@@ -86,10 +86,7 @@ async fn search_movie(
     State(state): State<AppState>,
     Json(body): Json<RemoteSearchQueryBody>,
 ) -> Result<Json<Vec<RemoteSearchResult>>, ApiError> {
-    let Some(ref api_key) = state.tmdb_api_key else {
-        return Ok(Json(vec![]));
-    };
-    let provider = TmdbProvider::new(api_key);
+    let provider = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
     let results = provider
         .search_movie(&body.search_info.name, body.search_info.year)
         .await
@@ -102,10 +99,7 @@ async fn search_series(
     State(state): State<AppState>,
     Json(body): Json<RemoteSearchQueryBody>,
 ) -> Result<Json<Vec<RemoteSearchResult>>, ApiError> {
-    let Some(ref api_key) = state.tmdb_api_key else {
-        return Ok(Json(vec![]));
-    };
-    let provider = TmdbProvider::new(api_key);
+    let provider = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
     let results = provider
         .search_series(&body.search_info.name, body.search_info.year)
         .await
@@ -309,6 +303,7 @@ async fn set_item_image_url(
 async fn clear_cached_visuals(state: &AppState, norm_id: &str, image_type: Option<&str>) {
     let _ = state.db.delete_item_images(norm_id, image_type).await;
     let _ = tokio::fs::remove_file(state.data_dir.join("posters").join(format!("{norm_id}.jpg"))).await;
+    let _ = tokio::fs::remove_file(state.data_dir.join("backdrops").join(format!("{norm_id}.jpg"))).await;
     let _ = tokio::fs::remove_file(state.data_dir.join("thumbs").join(format!("{norm_id}.jpg"))).await;
     if let Some(kind) = image_type {
         let _ = tokio::fs::remove_file(
@@ -418,49 +413,49 @@ async fn refresh_item(
         }
     }
 
-    // Online metadata + official cover refresh for Series & Season (via TVMaze)
+    // Online metadata + official artwork refresh via TheMovieDb (matching upstream Jellyfin),
+    // with TVMaze fallback for Series & Season.
+    let tmdb = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
+
     if item.item_type == "Series" || item.item_type == "Season" {
         let series_name = if item.item_type == "Series" {
             item.name.clone()
         } else {
             item.series_name.clone().unwrap_or_else(|| item.name.clone())
         };
-        let provider = TvMazeProvider::new();
-        if let Some(show) = provider.fetch_show(&series_name).await {
+        if let Some(meta) = tmdb.fetch_series(&series_name, item.production_year).await {
             if item.item_type == "Series" {
                 if full_refresh || item.overview.is_none() {
-                    item.overview = show.overview.clone().or(item.overview);
+                    item.overview = meta.overview.clone().or(item.overview);
                 }
                 if full_refresh || item.production_year.is_none() {
-                    item.production_year = show.premiered_year.or(item.production_year);
+                    item.production_year = meta.production_year.or(item.production_year);
                 }
                 if full_refresh || item.community_rating.is_none() {
-                    item.community_rating = show.rating.or(item.community_rating);
+                    item.community_rating = meta.rating.or(item.community_rating);
                 }
-                if !show.genres.is_empty() && (full_refresh || item.genres_json == "[]") {
+                if !meta.genres.is_empty() && (full_refresh || item.genres_json == "[]") {
                     item.genres_json =
-                        serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
+                        serde_json::to_string(&meta.genres).unwrap_or_else(|_| "[]".into());
                 }
-                if let Some(ref st) = show.studio
-                    && (full_refresh || item.studios_json == "[]")
-                {
+                if !meta.studios.is_empty() && (full_refresh || item.studios_json == "[]") {
                     item.studios_json =
-                        serde_json::to_string(&vec![st]).unwrap_or_else(|_| "[]".into());
+                        serde_json::to_string(&meta.studios).unwrap_or_else(|_| "[]".into());
                 }
-                if !show.cast.is_empty() && (full_refresh || item.people_json == "[]") {
+                if !meta.cast.is_empty() && (full_refresh || item.people_json == "[]") {
                     item.people_json =
-                        serde_json::to_string(&show.cast).unwrap_or_else(|_| "[]".into());
+                        serde_json::to_string(&meta.cast).unwrap_or_else(|_| "[]".into());
                 }
             }
             let poster_url = if item.item_type == "Season" {
                 item.index_number
-                    .and_then(|n| show.season_posters.get(&n))
-                    .or(show.poster_url.as_ref())
+                    .and_then(|n| meta.season_posters.get(&n))
+                    .or(meta.poster_url.as_ref())
             } else {
-                show.poster_url.as_ref()
+                meta.poster_url.as_ref()
             };
             if let Some(url) = poster_url
-                && let Some(bytes) = provider.download_image(url).await
+                && let Some(bytes) = tmdb.download_image(url).await
             {
                 let poster_dir = state.data_dir.join("posters");
                 let _ = tokio::fs::create_dir_all(&poster_dir).await;
@@ -469,6 +464,19 @@ async fn refresh_item(
                     let _ = state
                         .db
                         .upsert_item_image(&item.id, "Primary", &poster_path.to_string_lossy())
+                        .await;
+                }
+            }
+            if let Some(ref url) = meta.backdrop_url
+                && let Some(bytes) = tmdb.download_image(url).await
+            {
+                let backdrop_dir = state.data_dir.join("backdrops");
+                let _ = tokio::fs::create_dir_all(&backdrop_dir).await;
+                let backdrop_path = backdrop_dir.join(format!("{}.jpg", item.id));
+                if tokio::fs::write(&backdrop_path, &bytes).await.is_ok() {
+                    let _ = state
+                        .db
+                        .upsert_item_image(&item.id, "Backdrop", &backdrop_path.to_string_lossy())
                         .await;
                 }
             }
@@ -487,9 +495,9 @@ async fn refresh_item(
                     clear_cached_visuals(&state, &sea.id, None).await;
                     if let Some(url) = sea
                         .index_number
-                        .and_then(|n| show.season_posters.get(&n))
-                        .or(show.poster_url.as_ref())
-                        && let Some(bytes) = provider.download_image(url).await
+                        .and_then(|n| meta.season_posters.get(&n))
+                        .or(meta.poster_url.as_ref())
+                        && let Some(bytes) = tmdb.download_image(url).await
                     {
                         let poster_dir = state.data_dir.join("posters");
                         let _ = tokio::fs::create_dir_all(&poster_dir).await;
@@ -503,35 +511,107 @@ async fn refresh_item(
                     }
                 }
             }
+        } else {
+            // Fallback to TVMaze when TMDB has no match
+            let provider = TvMazeProvider::new();
+            if let Some(show) = provider.fetch_show(&series_name).await {
+                if item.item_type == "Series" {
+                    if full_refresh || item.overview.is_none() {
+                        item.overview = show.overview.clone().or(item.overview);
+                    }
+                    if full_refresh || item.production_year.is_none() {
+                        item.production_year = show.premiered_year.or(item.production_year);
+                    }
+                    if full_refresh || item.community_rating.is_none() {
+                        item.community_rating = show.rating.or(item.community_rating);
+                    }
+                    if !show.genres.is_empty() && (full_refresh || item.genres_json == "[]") {
+                        item.genres_json =
+                            serde_json::to_string(&show.genres).unwrap_or_else(|_| "[]".into());
+                    }
+                    if let Some(ref st) = show.studio
+                        && (full_refresh || item.studios_json == "[]")
+                    {
+                        item.studios_json =
+                            serde_json::to_string(&vec![st]).unwrap_or_else(|_| "[]".into());
+                    }
+                    if !show.cast.is_empty() && (full_refresh || item.people_json == "[]") {
+                        item.people_json =
+                            serde_json::to_string(&show.cast).unwrap_or_else(|_| "[]".into());
+                    }
+                }
+                let poster_url = if item.item_type == "Season" {
+                    item.index_number
+                        .and_then(|n| show.season_posters.get(&n))
+                        .or(show.poster_url.as_ref())
+                } else {
+                    show.poster_url.as_ref()
+                };
+                if let Some(url) = poster_url
+                    && let Some(bytes) = provider.download_image(url).await
+                {
+                    let poster_dir = state.data_dir.join("posters");
+                    let _ = tokio::fs::create_dir_all(&poster_dir).await;
+                    let poster_path = poster_dir.join(format!("{}.jpg", item.id));
+                    if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
+                        let _ = state
+                            .db
+                            .upsert_item_image(&item.id, "Primary", &poster_path.to_string_lossy())
+                            .await;
+                    }
+                }
+            }
         }
     }
 
-    // Online metadata + official cover refresh for Movies (via TMDB if configured)
     if item.item_type == "Movie"
-        && let Some(ref api_key) = state.tmdb_api_key
+        && let Some(meta) = tmdb.fetch_movie(&item.name, item.production_year).await
     {
-        let provider = TmdbProvider::new(api_key);
-        if let Ok(results) = provider.search_movie(&item.name, item.production_year).await
-            && let Some(first) = results.first()
+        if full_refresh || item.overview.is_none() {
+            item.overview = meta.overview.clone().or(item.overview);
+        }
+        if full_refresh || item.production_year.is_none() {
+            item.production_year = meta.production_year.or(item.production_year);
+        }
+        if full_refresh || item.community_rating.is_none() {
+            item.community_rating = meta.rating.or(item.community_rating);
+        }
+        if !meta.genres.is_empty() && (full_refresh || item.genres_json == "[]") {
+            item.genres_json =
+                serde_json::to_string(&meta.genres).unwrap_or_else(|_| "[]".into());
+        }
+        if !meta.studios.is_empty() && (full_refresh || item.studios_json == "[]") {
+            item.studios_json =
+                serde_json::to_string(&meta.studios).unwrap_or_else(|_| "[]".into());
+        }
+        if !meta.cast.is_empty() && (full_refresh || item.people_json == "[]") {
+            item.people_json =
+                serde_json::to_string(&meta.cast).unwrap_or_else(|_| "[]".into());
+        }
+        if let Some(ref url) = meta.poster_url
+            && let Some(bytes) = tmdb.download_image(url).await
         {
-            if full_refresh || item.overview.is_none() {
-                item.overview = first.overview.clone().or(item.overview);
+            let poster_dir = state.data_dir.join("posters");
+            let _ = tokio::fs::create_dir_all(&poster_dir).await;
+            let poster_path = poster_dir.join(format!("{}.jpg", item.id));
+            if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
+                let _ = state
+                    .db
+                    .upsert_item_image(&item.id, "Primary", &poster_path.to_string_lossy())
+                    .await;
             }
-            if full_refresh || item.production_year.is_none() {
-                item.production_year = first.production_year.or(item.production_year);
-            }
-            if let Some(ref url) = first.image_url
-                && let Some(bytes) = TvMazeProvider::new().download_image(url).await
-            {
-                let poster_dir = state.data_dir.join("posters");
-                let _ = tokio::fs::create_dir_all(&poster_dir).await;
-                let poster_path = poster_dir.join(format!("{}.jpg", item.id));
-                if tokio::fs::write(&poster_path, &bytes).await.is_ok() {
-                    let _ = state
-                        .db
-                        .upsert_item_image(&item.id, "Primary", &poster_path.to_string_lossy())
-                        .await;
-                }
+        }
+        if let Some(ref url) = meta.backdrop_url
+            && let Some(bytes) = tmdb.download_image(url).await
+        {
+            let backdrop_dir = state.data_dir.join("backdrops");
+            let _ = tokio::fs::create_dir_all(&backdrop_dir).await;
+            let backdrop_path = backdrop_dir.join(format!("{}.jpg", item.id));
+            if tokio::fs::write(&backdrop_path, &bytes).await.is_ok() {
+                let _ = state
+                    .db
+                    .upsert_item_image(&item.id, "Backdrop", &backdrop_path.to_string_lossy())
+                    .await;
             }
         }
     }

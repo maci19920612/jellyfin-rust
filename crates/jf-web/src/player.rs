@@ -325,7 +325,27 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let osd_hovered = use_state(|| false);
     let activity_tick = use_state(|| 0u32);
 
-    let is_direct = !needs_remux(&props.item, &streams) && *quality == QualityPreset::Auto;
+    let subtitle_streams: Vec<MediaStreamDto> = streams
+        .iter()
+        .filter(|s| s.stream_type == "Subtitle")
+        .cloned()
+        .collect();
+    let audio_streams: Vec<MediaStreamDto> = streams
+        .iter()
+        .filter(|s| s.stream_type == "Audio")
+        .cloned()
+        .collect();
+    let video_stream = streams.iter().find(|s| s.stream_type == "Video").cloned();
+
+    let default_audio_idx = audio_streams
+        .iter()
+        .find(|s| s.is_default)
+        .or_else(|| audio_streams.first())
+        .map(|s| s.index);
+    let audio_switched = audio_idx.is_some()
+        && (*audio_idx != default_audio_idx || *base_offset > 0.5);
+    let is_direct =
+        !needs_remux(&props.item, &streams) && *quality == QualityPreset::Auto && !audio_switched;
 
     // Focus root on mount for keyboard shortcuts & abort active video HTTP stream on unmount
     {
@@ -441,18 +461,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
             || ()
         });
     }
-
-    let subtitle_streams: Vec<MediaStreamDto> = streams
-        .iter()
-        .filter(|s| s.stream_type == "Subtitle")
-        .cloned()
-        .collect();
-    let audio_streams: Vec<MediaStreamDto> = streams
-        .iter()
-        .filter(|s| s.stream_type == "Audio")
-        .cloned()
-        .collect();
-    let video_stream = streams.iter().find(|s| s.stream_type == "Video").cloned();
 
     let active_subtitle = (*subtitle_idx).and_then(|idx| {
         subtitle_streams
@@ -1131,17 +1139,27 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 for audio_streams.iter().map(|a| {
                                     let idx = a.index;
                                     let selected = *audio_idx == Some(idx)
-                                        || (audio_idx.is_none() && audio_streams.first().map(|f| f.index) == Some(idx));
+                                        || (audio_idx.is_none() && default_audio_idx == Some(idx));
                                     let audio_idx = audio_idx.clone();
+                                    let video_ref = video_ref.clone();
                                     let base_offset = base_offset.clone();
+                                    let seek_generation = seek_generation.clone();
+                                    let is_buffering = is_buffering.clone();
                                     let cur = *current_time;
                                     let open_menu = open_menu.clone();
                                     html! {
                                         <button
                                             class="jf-check-item"
                                             onclick={Callback::from(move |_| {
+                                                if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                                                    let _ = v.pause();
+                                                    let _ = v.remove_attribute("src");
+                                                    v.load();
+                                                }
+                                                is_buffering.set(true);
                                                 audio_idx.set(Some(idx));
                                                 base_offset.set(cur);
+                                                seek_generation.set(*seek_generation + 1);
                                                 open_menu.set(OpenMenu::None);
                                             })}
                                         >
@@ -1297,15 +1315,25 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     for presets.iter().map(|&q| {
                                         let selected = *quality == q;
                                         let quality_st = quality.clone();
+                                        let video_ref = video_ref.clone();
                                         let base_offset = base_offset.clone();
+                                        let seek_generation = seek_generation.clone();
+                                        let is_buffering = is_buffering.clone();
                                         let cur = *current_time;
                                         let open_menu = open_menu.clone();
                                         html! {
                                             <button
                                                 class="jf-check-item"
                                                 onclick={Callback::from(move |_| {
+                                                    if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                                                        let _ = v.pause();
+                                                        let _ = v.remove_attribute("src");
+                                                        v.load();
+                                                    }
+                                                    is_buffering.set(true);
                                                     quality_st.set(q);
                                                     base_offset.set(cur);
+                                                    seek_generation.set(*seek_generation + 1);
                                                     open_menu.set(OpenMenu::None);
                                                 })}
                                             >

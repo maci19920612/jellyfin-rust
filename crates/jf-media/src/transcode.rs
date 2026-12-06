@@ -84,6 +84,7 @@ pub struct HlsParams {
     pub hwaccel: HwAccel,
     pub segment_seconds: u32,
     pub start_time_secs: Option<f64>,
+    pub audio_stream_index: Option<usize>,
 }
 
 impl Default for HlsParams {
@@ -96,6 +97,7 @@ impl Default for HlsParams {
             hwaccel: HwAccel::None,
             segment_seconds: 4,
             start_time_secs: None,
+            audio_stream_index: None,
         }
     }
 }
@@ -346,6 +348,7 @@ pub fn start_fmp4_stream(
     start_secs: Option<f64>,
     max_height: Option<u32>,
     video_bitrate: Option<u32>,
+    audio_stream_index: Option<usize>,
 ) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let in_path = input_path.to_path_buf();
@@ -364,6 +367,7 @@ pub fn start_fmp4_stream(
                 start_secs,
                 max_height,
                 video_bitrate,
+                audio_stream_index,
                 tx.clone(),
             ) {
                 warn!(error = %e, "native libav fMP4 stream ended with error");
@@ -1191,6 +1195,21 @@ fn packet_ts_seconds(ts: Option<i64>, tb: ffmpeg::Rational) -> Option<f64> {
     }
 }
 
+fn select_audio_stream<'a>(
+    ictx: &'a ffmpeg::format::context::Input,
+    requested_index: Option<usize>,
+) -> Option<ffmpeg::Stream<'a>> {
+    if let Some(idx) = requested_index
+        && let Some(s) = ictx
+            .streams()
+            .find(|s| s.index() == idx && s.parameters().medium() == ffmpeg::media::Type::Audio)
+    {
+        return Some(s);
+    }
+    ictx.streams().best(ffmpeg::media::Type::Audio)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_fmp4_stream_sync(
     input_path: &Path,
     copy_video: bool,
@@ -1198,6 +1217,7 @@ fn run_fmp4_stream_sync(
     start_secs: Option<f64>,
     max_height: Option<u32>,
     video_bitrate: Option<u32>,
+    audio_stream_index: Option<usize>,
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
 ) -> Result<(), TranscodeError> {
     ensure_ffmpeg_init();
@@ -1222,9 +1242,7 @@ fn run_fmp4_stream_sync(
         unsafe { (*video_stream.as_ptr()).sample_aspect_ratio.into() };
     let in_vid_params = video_stream.parameters();
 
-    let audio_info = ictx
-        .streams()
-        .best(ffmpeg::media::Type::Audio)
+    let audio_info = select_audio_stream(&ictx, audio_stream_index)
         .map(|s| (s.index(), s.time_base(), s.parameters()));
 
     let target_bitrate = video_bitrate.unwrap_or(4_000_000).clamp(150_000, 40_000_000) as usize;
@@ -1504,9 +1522,7 @@ fn run_hls_transcode_sync(
         unsafe { (*video_stream.as_ptr()).sample_aspect_ratio.into() };
     let in_vid_params = video_stream.parameters();
 
-    let audio_info = ictx
-        .streams()
-        .best(ffmpeg::media::Type::Audio)
+    let audio_info = select_audio_stream(&ictx, params.audio_stream_index)
         .map(|s| (s.index(), s.parameters()));
 
     let is_h264 = in_vid_params.id() == ffmpeg::codec::Id::H264;
