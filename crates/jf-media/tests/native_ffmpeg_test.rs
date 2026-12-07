@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use jf_media::{
@@ -381,4 +381,149 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
 
     mgr.cleanup_all().await;
     let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
+}
+
+/// Returns `(codec_name, channels, duration_secs)` of the first audio stream as reported by
+/// ffprobe. The duration is the sum of the audio packet durations, which is also reliable for
+/// fragmented MP4 (whose header carries no duration).
+fn ffprobe_audio(path: &Path) -> (String, u32, f64) {
+    let stream = Command::new("/opt/homebrew/bin/ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=codec_name,channels",
+            "-of", "default=noprint_wrappers=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("run ffprobe (stream)");
+    assert!(stream.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&stream.stderr));
+    let stream = String::from_utf8_lossy(&stream.stdout).into_owned();
+    let field = |key: &str| {
+        stream
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("ffprobe reported no audio {key} for {}: {stream}", path.display()))
+            .trim()
+            .to_string()
+    };
+    let codec = field("codec_name");
+    let channels = field("channels").parse().expect("channels is a number");
+
+    let packets = Command::new("/opt/homebrew/bin/ffprobe")
+        .args([
+            "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "packet=duration_time",
+            "-of", "csv=print_section=0",
+        ])
+        .arg(path)
+        .output()
+        .expect("run ffprobe (packets)");
+    assert!(packets.status.success());
+    let duration = String::from_utf8_lossy(&packets.stdout)
+        .lines()
+        .filter_map(|l| l.trim().trim_end_matches(',').parse::<f64>().ok())
+        .sum();
+    (codec, channels, duration)
+}
+
+#[tokio::test]
+async fn fmp4_survives_ac3_layout_change_mid_stream() {
+    let dir = std::env::temp_dir().join(format!("jf-layout-change-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // a.ts: 3 s H.264 + AC-3 5.1, b.ts: 3 s H.264 + AC-3 stereo. Both use the default MPEG-TS
+    // PIDs, so their concatenation is one stream whose audio layout drops from 5.1 to 2.0 mid-way
+    // (as broadcast AC-3 does between programmes).
+    for (name, channels) in [("a.ts", "6"), ("b.ts", "2")] {
+        let status = Command::new("/opt/homebrew/bin/ffmpeg")
+            .args([
+                "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+                "-map", "0:v", "-map", "1:a",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "ac3", "-ac", channels,
+            ])
+            .arg(dir.join(name))
+            .status()
+            .expect("generate AC-3 TS fixture");
+        assert!(status.success());
+    }
+    let mut joined = std::fs::read(dir.join("a.ts")).unwrap();
+    joined.extend_from_slice(&std::fs::read(dir.join("b.ts")).unwrap());
+    let ts_path = dir.join("layout-change.ts");
+    std::fs::write(&ts_path, &joined).unwrap();
+
+    let mut rx = start_fmp4_stream(&ts_path, true, HwAccel::None, None, None, None, None);
+    let mut out_bytes = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        out_bytes.extend_from_slice(&chunk.expect("fMP4 stream yielded an error item"));
+    }
+    assert!(!out_bytes.is_empty(), "fMP4 stream produced no bytes");
+
+    let out_mp4 = dir.join("layout-change.mp4");
+    std::fs::write(&out_mp4, &out_bytes).unwrap();
+    let (codec, channels, duration) = ffprobe_audio(&out_mp4);
+    assert_eq!(codec, "aac");
+    assert_eq!(channels, 2);
+    assert!(duration >= 5.5, "expected >= 5.5 s of audio across the layout change, got {duration} s");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn hls_transcodes_ten_channel_opus() {
+    let dir = std::env::temp_dir().join(format!("jf-ten-channel-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mkv_path = dir.join("ten-channel.mkv");
+
+    // Opus mapping family 255 carries 10 discrete channels with no defined layout. Planar audio
+    // with more than 8 channels keeps the extra planes only in `extended_data`.
+    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+            "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "libopus", "-ac", "10", "-mapping_family", "255",
+        ])
+        .arg(&mkv_path)
+        .status()
+        .expect("generate 10-channel Opus fixture");
+    assert!(status.success());
+    let (src_codec, src_channels, _) = ffprobe_audio(&mkv_path);
+    assert_eq!((src_codec.as_str(), src_channels), ("opus", 10), "fixture is not 10-channel Opus");
+
+    let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+    let params = HlsParams {
+        max_height: None,
+        segment_seconds: 2,
+        ..HlsParams::default()
+    };
+    let session_dir = mgr
+        .ensure_hls_session("ten-channel-opus", &mkv_path, &params)
+        .await
+        .expect("HLS session for 10-channel Opus failed");
+    let mut m3u8 = String::new();
+    for _ in 0..200 {
+        m3u8 = std::fs::read_to_string(session_dir.join("main.m3u8")).unwrap_or_default();
+        if m3u8.contains("#EXT-X-ENDLIST") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(m3u8.contains("#EXT-X-ENDLIST"), "HLS transcode did not finish: {m3u8}");
+
+    let first_seg = m3u8
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.starts_with('#') && l.ends_with(".ts"))
+        .expect("playlist lists no segment");
+    let (codec, channels, _) = ffprobe_audio(&session_dir.join(first_seg));
+    assert_eq!(codec, "aac");
+    assert_eq!(channels, 2);
+
+    mgr.cleanup_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -13,7 +13,7 @@ use ffmpeg_next::packet::Mut as PacketMut;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, Mutex, Semaphore};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::probe::ensure_ffmpeg_init;
 
@@ -735,11 +735,18 @@ unsafe extern "C" fn avio_write_packet(
 struct AudioTranscoder {
     decoder: ffmpeg::decoder::Audio,
     encoder: ffmpeg::encoder::Audio,
+    /// Built from the first decoded frame and rebuilt whenever a frame's layout, format or rate
+    /// differs from the `swr_in_*` config it was built for. Null until then, or after a failed
+    /// rebuild (the next frame retries).
     swr: *mut ffi::SwrContext,
+    swr_in_layout: ffi::AVChannelLayout,
+    swr_in_format: c_int,
+    swr_in_rate: c_int,
     fifo: *mut ffi::AVAudioFifo,
     decoded: ffmpeg::frame::Audio,
+    /// Output shell for `swr_convert_frame`: libswresample allocates its buffers on each call and
+    /// they are unreferenced once the samples are in the FIFO.
     resampled: *mut ffi::AVFrame,
-    resampled_cap: c_int,
     enc_frame: ffmpeg::frame::Audio,
     out_pkt: ffmpeg::Packet,
     next_pts: i64,
@@ -758,6 +765,7 @@ impl Drop for AudioTranscoder {
             if !self.fifo.is_null() {
                 ffi::av_audio_fifo_free(self.fifo);
             }
+            ffi::av_channel_layout_uninit(&mut self.swr_in_layout);
         }
     }
 }
@@ -794,40 +802,6 @@ impl AudioTranscoder {
             .map_err(|e| TranscodeError::Ffmpeg(format!("open AAC encoder: {e}")))?;
 
         let frame_size = encoder.frame_size().max(1024) as usize;
-        let (swr, fifo) = unsafe {
-            let dec_ptr = decoder.as_ptr();
-            let enc_ptr = encoder.as_ptr();
-            let mut swr_ptr: *mut ffi::SwrContext = ptr::null_mut();
-            let ret = ffi::swr_alloc_set_opts2(
-                &mut swr_ptr,
-                &(*enc_ptr).ch_layout,
-                (*enc_ptr).sample_fmt,
-                (*enc_ptr).sample_rate,
-                &(*dec_ptr).ch_layout,
-                (*dec_ptr).sample_fmt,
-                (*dec_ptr).sample_rate,
-                0,
-                ptr::null_mut(),
-            );
-            if ret < 0 || swr_ptr.is_null() {
-                return Err(TranscodeError::Ffmpeg("swr_alloc_set_opts2 failed".into()));
-            }
-            if ffi::swr_init(swr_ptr) < 0 {
-                ffi::swr_free(&mut swr_ptr);
-                return Err(TranscodeError::Ffmpeg("swr_init failed".into()));
-            }
-            let fifo_ptr = ffi::av_audio_fifo_alloc(
-                ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP,
-                2,
-                frame_size as c_int * 2,
-            );
-            if fifo_ptr.is_null() {
-                ffi::swr_free(&mut swr_ptr);
-                return Err(TranscodeError::Ffmpeg("av_audio_fifo_alloc failed".into()));
-            }
-            (swr_ptr, fifo_ptr)
-        };
-
         let mut enc_frame = ffmpeg::frame::Audio::new(
             ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar),
             frame_size,
@@ -835,19 +809,38 @@ impl AudioTranscoder {
         );
         enc_frame.set_rate(48_000);
 
-        Ok(Self {
+        // The resampler is built from the first decoded frame (see `resample_and_queue`). From
+        // here on `Drop` frees whatever has been allocated if a later step fails.
+        let mut this = Self {
             decoder,
             encoder,
-            swr,
-            fifo,
+            swr: ptr::null_mut(),
+            swr_in_layout: unsafe { std::mem::zeroed() },
+            swr_in_format: -1,
+            swr_in_rate: 0,
+            fifo: ptr::null_mut(),
             decoded: ffmpeg::frame::Audio::empty(),
             resampled: ptr::null_mut(),
-            resampled_cap: 0,
             enc_frame,
             out_pkt: ffmpeg::Packet::empty(),
             next_pts: 0,
             frame_size,
-        })
+        };
+        unsafe {
+            this.fifo = ffi::av_audio_fifo_alloc(
+                ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP,
+                2,
+                frame_size as c_int * 2,
+            );
+            if this.fifo.is_null() {
+                return Err(TranscodeError::Ffmpeg("av_audio_fifo_alloc failed".into()));
+            }
+            this.resampled = ffi::av_frame_alloc();
+            if this.resampled.is_null() {
+                return Err(TranscodeError::Ffmpeg("av_frame_alloc failed".into()));
+            }
+        }
+        Ok(this)
     }
 
     fn process_packet(
@@ -869,6 +862,15 @@ impl AudioTranscoder {
         }
 
         if pkt.is_none() {
+            if !self.swr.is_null() {
+                let ret = unsafe { self.convert_into_fifo(ptr::null()) };
+                if ret < 0 {
+                    return Err(TranscodeError::Ffmpeg(format!(
+                        "swr_convert_frame flush failed: {}",
+                        ffmpeg::Error::from(ret)
+                    )));
+                }
+            }
             self.drain_fifo(true, &mut on_encoded)?;
             let _ = self.encoder.send_eof();
             while self.encoder.receive_packet(&mut self.out_pkt).is_ok() {
@@ -884,55 +886,132 @@ impl AudioTranscoder {
 
     fn resample_and_queue(&mut self) -> Result<(), TranscodeError> {
         unsafe {
-            let in_ptr = self.decoded.as_ptr();
-            let in_samples = (*in_ptr).nb_samples;
-            if in_samples <= 0 {
+            let in_ptr = self.decoded.as_mut_ptr();
+            if (*in_ptr).nb_samples <= 0 {
                 return Ok(());
             }
-            let out_samples = ffi::swr_get_out_samples(self.swr, in_samples).max(in_samples);
-            if self.resampled.is_null() || out_samples > self.resampled_cap {
-                if !self.resampled.is_null() {
-                    ffi::av_frame_free(&mut self.resampled);
-                }
-                let out_frame = ffi::av_frame_alloc();
-                if out_frame.is_null() {
-                    return Err(TranscodeError::Ffmpeg("av_frame_alloc failed".into()));
-                }
-                (*out_frame).format = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as c_int;
-                (*out_frame).sample_rate = 48_000;
-                (*out_frame).nb_samples = out_samples;
-                ffi::av_channel_layout_default(&mut (*out_frame).ch_layout, 2);
+            // Discrete layouts (e.g. Opus mapping family 255) carry only a channel count, which
+            // gives libswresample no basis for a downmix matrix.
+            if (*in_ptr).ch_layout.order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
+                let nb_channels = (*in_ptr).ch_layout.nb_channels;
+                ffi::av_channel_layout_uninit(&mut (*in_ptr).ch_layout);
+                ffi::av_channel_layout_default(&mut (*in_ptr).ch_layout, nb_channels);
+            }
+            // Broadcast streams change layout mid-stream (e.g. AC-3 5.1 <-> 2.0), so the
+            // resampler must always match the frame it is given.
+            if self.swr.is_null()
+                || ffi::av_channel_layout_compare(&self.swr_in_layout, &(*in_ptr).ch_layout) != 0
+                || self.swr_in_format != (*in_ptr).format
+                || self.swr_in_rate != (*in_ptr).sample_rate
+            {
+                self.rebuild_resampler()?;
+            }
+            let mut ret = self.convert_into_fifo(in_ptr);
+            if ret == ffi::AVERROR_INPUT_CHANGED {
+                self.rebuild_resampler()?;
+                ret = self.convert_into_fifo(in_ptr);
+            }
+            if ret < 0 {
+                return Err(TranscodeError::Ffmpeg(format!(
+                    "swr_convert_frame failed: {}",
+                    ffmpeg::Error::from(ret)
+                )));
+            }
+        }
+        Ok(())
+    }
 
-                if ffi::av_frame_get_buffer(out_frame, 0) < 0 {
-                    let mut tmp = out_frame;
-                    ffi::av_frame_free(&mut tmp);
-                    return Err(TranscodeError::Ffmpeg("av_frame_get_buffer failed".into()));
-                }
-                self.resampled = out_frame;
-                self.resampled_cap = out_samples;
-            } else {
-                ffi::av_frame_make_writable(self.resampled);
+    /// Replaces the resampler with one converting the current decoded frame's layout, format
+    /// and rate to FLTP / 48 kHz / stereo. Samples still buffered in the old one are dropped.
+    fn rebuild_resampler(&mut self) -> Result<(), TranscodeError> {
+        unsafe {
+            let in_ptr = self.decoded.as_ptr();
+            if !self.swr.is_null() {
+                debug!(
+                    from_channels = self.swr_in_layout.nb_channels,
+                    to_channels = (*in_ptr).ch_layout.nb_channels,
+                    from_format = self.swr_in_format,
+                    to_format = (*in_ptr).format,
+                    from_rate = self.swr_in_rate,
+                    to_rate = (*in_ptr).sample_rate,
+                    "audio input changed, rebuilding resampler"
+                );
+                // Leaves `self.swr` null, so a failure below makes the next frame retry.
+                ffi::swr_free(&mut self.swr);
             }
 
-            let converted = ffi::swr_convert(
-                self.swr,
-                (*self.resampled).data.as_mut_ptr(),
-                self.resampled_cap,
-                (*in_ptr).data.as_ptr() as *mut *const u8,
-                in_samples,
+            let mut out_layout: ffi::AVChannelLayout = std::mem::zeroed();
+            ffi::av_channel_layout_default(&mut out_layout, 2);
+            let mut swr: *mut ffi::SwrContext = ptr::null_mut();
+            let ret = ffi::swr_alloc_set_opts2(
+                &mut swr,
+                &out_layout,
+                ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP,
+                48_000,
+                &(*in_ptr).ch_layout,
+                self.decoded.format().into(),
+                (*in_ptr).sample_rate,
+                0,
+                ptr::null_mut(),
             );
-            if converted > 0 {
+            ffi::av_channel_layout_uninit(&mut out_layout);
+            if ret < 0 || swr.is_null() {
+                // swr_alloc_set_opts2 frees the context itself on failure.
+                return Err(TranscodeError::Ffmpeg(format!(
+                    "swr_alloc_set_opts2 failed: {}",
+                    ffmpeg::Error::from(ret)
+                )));
+            }
+            let ret = ffi::swr_init(swr);
+            if ret < 0 {
+                ffi::swr_free(&mut swr);
+                return Err(TranscodeError::Ffmpeg(format!(
+                    "swr_init failed for {} channels: {}",
+                    (*in_ptr).ch_layout.nb_channels,
+                    ffmpeg::Error::from(ret)
+                )));
+            }
+            let ret = ffi::av_channel_layout_copy(&mut self.swr_in_layout, &(*in_ptr).ch_layout);
+            if ret < 0 {
+                ffi::swr_free(&mut swr);
+                return Err(TranscodeError::Ffmpeg(format!(
+                    "av_channel_layout_copy failed: {}",
+                    ffmpeg::Error::from(ret)
+                )));
+            }
+            self.swr_in_format = (*in_ptr).format;
+            self.swr_in_rate = (*in_ptr).sample_rate;
+            self.swr = swr;
+        }
+        Ok(())
+    }
+
+    /// Converts `input` (null flushes the resampler) through `swr_convert_frame`, which reads
+    /// every plane via `extended_data`, and appends the output to the FIFO. Returns the libav
+    /// status. `self.swr` must be non-null.
+    unsafe fn convert_into_fifo(&mut self, input: *const ffi::AVFrame) -> c_int {
+        unsafe {
+            let out = self.resampled;
+            // With nb_samples = 0 and no buffers, libswresample sizes and allocates the frame.
+            (*out).format = ffi::AVSampleFormat::AV_SAMPLE_FMT_FLTP as c_int;
+            (*out).sample_rate = 48_000;
+            ffi::av_channel_layout_default(&mut (*out).ch_layout, 2);
+            (*out).nb_samples = 0;
+            let ret = ffi::swr_convert_frame(self.swr, out, input);
+            let converted = (*out).nb_samples;
+            if ret >= 0 && converted > 0 {
                 let new_size = ffi::av_audio_fifo_size(self.fifo) + converted;
                 if ffi::av_audio_fifo_realloc(self.fifo, new_size) >= 0 {
                     ffi::av_audio_fifo_write(
                         self.fifo,
-                        (*self.resampled).data.as_mut_ptr() as *mut *mut c_void,
+                        (*out).extended_data as *mut *mut c_void,
                         converted,
                     );
                 }
             }
+            ffi::av_frame_unref(out);
+            ret
         }
-        Ok(())
     }
 
     fn drain_fifo(
