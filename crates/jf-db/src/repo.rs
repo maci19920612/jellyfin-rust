@@ -131,6 +131,13 @@ impl Db {
             .await
     }
 
+    /// Number of accounts whose stored password is empty (legacy accounts).
+    pub async fn count_users_without_password(&self) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE password_hash = ''")
+            .fetch_one(&self.pool)
+            .await
+    }
+
     pub async fn update_user_password(
         &self,
         user_id: &str,
@@ -149,10 +156,12 @@ impl Db {
         user_id: &str,
         is_admin: bool,
         is_disabled: bool,
+        is_hidden: bool,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE users SET is_admin = ?, is_disabled = ? WHERE id = ?")
+        sqlx::query("UPDATE users SET is_admin = ?, is_disabled = ?, is_hidden = ? WHERE id = ?")
             .bind(is_admin)
             .bind(is_disabled)
+            .bind(is_hidden)
             .bind(normalize_id(user_id))
             .execute(&self.pool)
             .await?;

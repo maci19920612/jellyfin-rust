@@ -122,7 +122,7 @@ impl UserDto {
             },
             policy: UserPolicyDto {
                 is_administrator: row.is_admin,
-                is_hidden: false,
+                is_hidden: row.is_hidden,
                 is_disabled: row.is_disabled,
                 enable_all_folders: true,
                 enable_media_playback: true,

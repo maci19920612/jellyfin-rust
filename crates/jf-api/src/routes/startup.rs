@@ -166,6 +166,7 @@ async fn update_startup_user(
         password_hash,
         is_admin: true,
         is_disabled: false,
+        is_hidden: false,
         created_at: chrono::Utc::now().to_rfc3339(),
         last_login_date: None,
         last_activity_date: None,

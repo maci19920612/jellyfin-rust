@@ -24,6 +24,8 @@ pub struct UserPolicy {
     pub is_administrator: bool,
     #[serde(default)]
     pub is_disabled: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
