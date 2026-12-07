@@ -1,0 +1,134 @@
+mod common;
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use http::{header, Method, Request, StatusCode};
+use jf_api::build_router;
+use jf_media::TranscodeLimits;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use common::{mk_item_row, TestHarness};
+
+/// Writes a 4 s H.264 + AAC clip with a keyframe on every frame. Remuxed to fMP4 that is one
+/// fragment per frame, more than the stream channel buffers, so a stream nobody reads keeps
+/// its transcode slot.
+fn make_blocking_clip(path: &std::path::Path) {
+    let status = std::process::Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "1",
+            "-c:a", "aac", "-shortest",
+        ])
+        .arg(path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+}
+
+fn get(uri: &str, token: &str) -> Request<Body> {
+    Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("X-Emby-Token", token)
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], what: &str) {
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+    assert_eq!(
+        headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("10"),
+        "{what}"
+    );
+    let v: Value = serde_json::from_slice(body).expect("JSON error body");
+    assert_eq!(
+        v["error"],
+        json!("All transcode slots are busy, try again shortly"),
+        "{what}"
+    );
+}
+
+#[tokio::test]
+async fn busy_returns_503_with_retry_after() {
+    let mut h = TestHarness::new("transcode_busy").await;
+    h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
+        global: 1,
+        slot_wait: Duration::from_millis(200),
+        ..Default::default()
+    });
+    h.app = build_router(h.state.clone());
+    let (admin_tok, _) = h.complete_setup_and_login().await;
+
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            "/Users/New",
+            Some(&admin_tok),
+            Some(json!({ "Name": "bob", "Password": "good-pw" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, auth) = h
+        .json_req(
+            Method::POST,
+            "/Users/AuthenticateByName",
+            None,
+            Some(json!({ "Username": "bob", "Pw": "good-pw" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_tok = auth["AccessToken"].as_str().unwrap().to_string();
+
+    let media = h.tmp_dir.join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    let clip = media.join("clip.mkv");
+    make_blocking_clip(&clip);
+    let lib = h
+        .state
+        .db
+        .create_library("Movies", "movies", &[media.to_string_lossy().to_string()])
+        .await
+        .unwrap();
+    let probed = jf_media::probe_file(&clip).await.unwrap();
+    let mut item = mk_item_row("clip1", &lib.id, "Movie", "Clip");
+    item.path = Some(clip.to_string_lossy().to_string());
+    item.container = probed.container;
+    item.media_streams_json = serde_json::to_string(&probed.streams).unwrap();
+    h.state.db.upsert_item(&item).await.unwrap();
+
+    // The admin takes the only slot and keeps the stream open without reading it.
+    let held = h
+        .app
+        .clone()
+        .oneshot(get("/Videos/clip1/transcode.mp4", &admin_tok))
+        .await
+        .unwrap();
+    assert_eq!(held.status(), StatusCode::OK);
+
+    // Bob waits for a slot, then gets a clean 503.
+    let started = Instant::now();
+    let (st, headers, body) = h.send(get("/Videos/clip1/transcode.mp4", &bob_tok)).await;
+    assert_busy(st, &headers, &body, "fMP4");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let (st, headers, body) = h
+        .send(get("/Videos/clip1/hls/bobsession1/main.m3u8", &bob_tok))
+        .await;
+    assert_busy(st, &headers, &body, "HLS");
+
+    // Direct play is not a transcode and is not limited.
+    let (st, _, _) = h.send(get("/Videos/clip1/stream", &bob_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    drop(held);
+}

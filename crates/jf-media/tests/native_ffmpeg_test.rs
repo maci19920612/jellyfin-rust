@@ -3,7 +3,7 @@ use std::process::Command;
 
 use jf_media::{
     extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg, probe_file,
-    start_fmp4_stream, HlsParams, HwAccel, TranscodeManager,
+    HlsParams, HwAccel, TranscodeManager,
 };
 
 #[tokio::test]
@@ -59,7 +59,11 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(vtt.contains("WEBVTT") && vtt.contains("Native libav subtitle"));
 
     // 5. Native fMP4 remux (H.264 copy + EAC3 -> AAC stereo)
-    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, None);
+    let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+    let mut rx = mgr
+        .start_fmp4_stream("", &mkv_path, true, HwAccel::None, None, None, None, None)
+        .await
+        .unwrap();
     let mut remux_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         remux_bytes.extend_from_slice(&chunk.unwrap());
@@ -71,15 +75,19 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(pr.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
 
     // 6. Native fMP4 transcode (720p -> 480p) with VideoToolbox fallback + seek
-    let mut rx2 = start_fmp4_stream(
-        &mkv_path,
-        false,
-        HwAccel::VideoToolbox,
-        Some(1.0),
-        Some(480),
-        Some(1_500_000),
-        None,
-    );
+    let mut rx2 = mgr
+        .start_fmp4_stream(
+            "",
+            &mkv_path,
+            false,
+            HwAccel::VideoToolbox,
+            Some(1.0),
+            Some(480),
+            Some(1_500_000),
+            None,
+        )
+        .await
+        .unwrap();
     let mut trans_bytes = Vec::new();
     while let Some(chunk) = rx2.recv().await {
         trans_bytes.extend_from_slice(&chunk.unwrap());
@@ -91,7 +99,6 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(pt.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
 
     // 7. Native HLS muxer
-    let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
     let session_dir = mgr
         .ensure_hls_session("sess1", &mkv_path, &HlsParams::default())
         .await
@@ -163,13 +170,38 @@ async fn fmp4_selects_requested_audio_stream_index() {
     let idx_eng = audio_streams[1].index as usize;
     assert_ne!(idx_jpn, idx_eng);
 
-    let mut rx_jpn = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, Some(idx_jpn));
+    let mgr = TranscodeManager::new(dir.join("transcodes"), HwAccel::None);
+    let mut rx_jpn = mgr
+        .start_fmp4_stream(
+            "",
+            &mkv_path,
+            true,
+            HwAccel::None,
+            None,
+            None,
+            None,
+            Some(idx_jpn),
+        )
+        .await
+        .unwrap();
     let mut bytes_jpn = Vec::new();
     while let Some(chunk) = rx_jpn.recv().await {
         bytes_jpn.extend_from_slice(&chunk.unwrap());
     }
 
-    let mut rx_eng = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, Some(idx_eng));
+    let mut rx_eng = mgr
+        .start_fmp4_stream(
+            "",
+            &mkv_path,
+            true,
+            HwAccel::None,
+            None,
+            None,
+            None,
+            Some(idx_eng),
+        )
+        .await
+        .unwrap();
     let mut bytes_eng = Vec::new();
     while let Some(chunk) = rx_eng.recv().await {
         bytes_eng.extend_from_slice(&chunk.unwrap());
@@ -225,7 +257,11 @@ async fn fmp4_remuxes_hevc_with_hvc1_tag() {
     assert!(status.success());
 
     // Remux HEVC video directly (copy_video = true) + transcode EAC3 -> AAC
-    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, None);
+    let mgr = TranscodeManager::new(dir.join("transcodes"), HwAccel::None);
+    let mut rx = mgr
+        .start_fmp4_stream("", &mkv_path, true, HwAccel::None, None, None, None, None)
+        .await
+        .unwrap();
     let mut out_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         out_bytes.extend_from_slice(&chunk.unwrap());
@@ -454,7 +490,11 @@ async fn fmp4_survives_ac3_layout_change_mid_stream() {
     let ts_path = dir.join("layout-change.ts");
     std::fs::write(&ts_path, &joined).unwrap();
 
-    let mut rx = start_fmp4_stream(&ts_path, true, HwAccel::None, None, None, None, None);
+    let mgr = TranscodeManager::new(dir.join("transcodes"), HwAccel::None);
+    let mut rx = mgr
+        .start_fmp4_stream("", &ts_path, true, HwAccel::None, None, None, None, None)
+        .await
+        .unwrap();
     let mut out_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         out_bytes.extend_from_slice(&chunk.expect("fMP4 stream yielded an error item"));

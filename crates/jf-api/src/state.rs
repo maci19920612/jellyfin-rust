@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use jf_db::{Db, ItemAccess, ItemRow, UserRow};
-use jf_media::{HwAccel, TranscodeManager};
+use jf_media::{HwAccel, TranscodeLimits, TranscodeManager};
 use serde_json::json;
 use tracing::{error, info};
 
@@ -77,6 +77,15 @@ impl AppState {
 
     pub fn with_trusted_proxies(mut self, trusted: crate::client_ip::TrustedProxies) -> Self {
         self.trusted_proxies = trusted;
+        self
+    }
+
+    pub fn with_transcode_limits(mut self, limits: TranscodeLimits) -> Self {
+        self.transcode = TranscodeManager::with_limits(
+            self.transcode.base_dir().to_path_buf(),
+            self.transcode.default_hwaccel(),
+            limits,
+        );
         self
     }
 
