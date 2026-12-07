@@ -85,6 +85,8 @@ pub struct HlsParams {
     pub segment_seconds: u32,
     pub start_time_secs: Option<f64>,
     pub audio_stream_index: Option<usize>,
+    /// Forces video re-encoding even when source is already 8-bit H.264 (e.g. user selected a bitrate cap).
+    pub force_video_transcode: bool,
 }
 
 impl Default for HlsParams {
@@ -98,6 +100,7 @@ impl Default for HlsParams {
             segment_seconds: 4,
             start_time_secs: None,
             audio_stream_index: None,
+            force_video_transcode: false,
         }
     }
 }
@@ -105,8 +108,20 @@ impl Default for HlsParams {
 struct ActiveTranscode {
     dir: PathBuf,
     cancel: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     owner_user_id: String,
     last_accessed: Instant,
+}
+
+fn playlist_has_segment(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|s| {
+            s.lines().any(|l| {
+                let t = l.trim();
+                !t.starts_with('#') && t.ends_with(".ts")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Validates that `play_session_id` is a safe single-segment identifier
@@ -195,46 +210,79 @@ impl TranscodeManager {
         let session_dir = self.base_dir.join(play_session_id);
         let playlist_path = session_dir.join("main.m3u8");
 
-        let cancel = {
+        let (should_spawn, cancel, failed) = {
             let mut sessions = self.sessions.lock().await;
             if let Some(existing) = sessions.get_mut(play_session_id) {
                 existing.last_accessed = Instant::now();
-                if playlist_path.exists() {
+                if playlist_has_segment(&playlist_path) {
                     return Ok(session_dir);
                 }
-                existing.cancel.store(true, Ordering::SeqCst);
+                if !existing.failed.load(Ordering::SeqCst)
+                    && !existing.cancel.load(Ordering::SeqCst)
+                {
+                    // Another request already started this HLS session; wait for the same job
+                    (false, existing.cancel.clone(), existing.failed.clone())
+                } else {
+                    existing.cancel.store(true, Ordering::SeqCst);
+                    std::fs::create_dir_all(&session_dir)?;
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let failed = Arc::new(AtomicBool::new(false));
+                    sessions.insert(
+                        play_session_id.to_string(),
+                        ActiveTranscode {
+                            dir: session_dir.clone(),
+                            cancel: cancel.clone(),
+                            failed: failed.clone(),
+                            owner_user_id: owner_user_id.to_string(),
+                            last_accessed: Instant::now(),
+                        },
+                    );
+                    (true, cancel, failed)
+                }
+            } else {
+                std::fs::create_dir_all(&session_dir)?;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let failed = Arc::new(AtomicBool::new(false));
+                sessions.insert(
+                    play_session_id.to_string(),
+                    ActiveTranscode {
+                        dir: session_dir.clone(),
+                        cancel: cancel.clone(),
+                        failed: failed.clone(),
+                        owner_user_id: owner_user_id.to_string(),
+                        last_accessed: Instant::now(),
+                    },
+                );
+                (true, cancel, failed)
             }
-            std::fs::create_dir_all(&session_dir)?;
-            let cancel = Arc::new(AtomicBool::new(false));
-            sessions.insert(
-                play_session_id.to_string(),
-                ActiveTranscode {
-                    dir: session_dir.clone(),
-                    cancel: cancel.clone(),
-                    owner_user_id: owner_user_id.to_string(),
-                    last_accessed: Instant::now(),
-                },
-            );
-            cancel
         };
 
-        let permit = transcode_job_semaphore().clone().acquire_owned().await.ok();
-        let in_path = input_path.to_path_buf();
-        let out_dir = session_dir.clone();
-        let hls_params = params.clone();
-        let sid = play_session_id.to_string();
-        info!(session = %sid, hwaccel = ?hls_params.hwaccel, "starting native libav HLS transcode");
+        if should_spawn {
+            let permit = transcode_job_semaphore().clone().acquire_owned().await.ok();
+            let in_path = input_path.to_path_buf();
+            let out_dir = session_dir.clone();
+            let hls_params = params.clone();
+            let sid = play_session_id.to_string();
+            let failed_flag = failed.clone();
+            info!(session = %sid, hwaccel = ?hls_params.hwaccel, "starting native libav HLS transcode");
 
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if let Err(e) = run_hls_transcode_sync(&in_path, &out_dir, &hls_params, &cancel) {
-                error!(session = %sid, error = %e, "native libav HLS transcode failed");
-            }
-        });
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if let Err(e) = run_hls_transcode_sync(&in_path, &out_dir, &hls_params, &cancel) {
+                    failed_flag.store(true, Ordering::SeqCst);
+                    error!(session = %sid, error = %e, "native libav HLS transcode failed");
+                }
+            });
+        }
 
-        for _ in 0..80 {
-            if playlist_path.exists() {
+        for _ in 0..200 {
+            if playlist_has_segment(&playlist_path) {
                 return Ok(session_dir);
+            }
+            if failed.load(Ordering::SeqCst) {
+                return Err(TranscodeError::Ffmpeg(
+                    "HLS transcode failed before first segment".into(),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -333,10 +381,33 @@ pub fn build_master_playlist(
     width: u32,
     height: u32,
 ) -> String {
+    build_master_playlist_with_codecs(item_id, play_session_id, bandwidth, width, height, true)
+}
+
+pub fn build_master_playlist_with_codecs(
+    item_id: &str,
+    play_session_id: &str,
+    bandwidth: u32,
+    width: u32,
+    height: u32,
+    has_audio: bool,
+) -> String {
+    // Use H.264 High Level 5.1 for >1080p streams and Level 4.1 for <=1080p
+    let video_codec = if height > 1080 || width > 1920 {
+        "avc1.640033"
+    } else {
+        "avc1.640029"
+    };
+    let codecs = if has_audio {
+        format!("{video_codec},mp4a.40.2")
+    } else {
+        video_codec.to_string()
+    };
     format!(
         "#EXTM3U\n\
          #EXT-X-VERSION:3\n\
-         #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={width}x{height},CODECS=\"avc1.640028,mp4a.40.2\"\n\
+         #EXT-X-INDEPENDENT-SEGMENTS\n\
+         #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},RESOLUTION={width}x{height},CODECS=\"{codecs}\"\n\
          /Videos/{item_id}/hls/{play_session_id}/main.m3u8\n"
     )
 }
@@ -948,6 +1019,7 @@ impl VideoTranscoder {
         dst_h: u32,
         fps: ffmpeg::Rational,
         bitrate: usize,
+        global_header: bool,
     ) -> Result<ffmpeg::encoder::Video, TranscodeError> {
         let codec = ffmpeg::encoder::find_by_name(codec_name)
             .or_else(|| ffmpeg::encoder::find(ffmpeg::codec::Id::H264))
@@ -965,9 +1037,12 @@ impl VideoTranscoder {
         enc_v.set_bit_rate(bitrate);
         enc_v.set_time_base(fps.invert());
         enc_v.set_frame_rate(Some(fps));
-        enc_v.set_gop((fps.numerator() / fps.denominator().max(1)).clamp(24, 60) as u32 * 2);
-        unsafe {
-            (*enc_v.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
+        let gop = (fps.numerator() / fps.denominator().max(1)).clamp(24, 60) as u32 * 2;
+        enc_v.set_gop(gop);
+        if global_header {
+            unsafe {
+                (*enc_v.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
+            }
         }
 
         let threads = std::thread::available_parallelism()
@@ -979,6 +1054,11 @@ impl VideoTranscoder {
             opts.set("preset", preset);
             opts.set("tune", "zerolatency");
             opts.set("threads", &threads.to_string());
+            if !global_header {
+                // MPEG-TS / HLS requires inline SPS/PPS on every IDR keyframe and AUD NALUs for Apple AVPlayer
+                let params = format!("repeat-headers=1:aud=1:scenecut=0:keyint={gop}:min-keyint={gop}");
+                opts.set("x264-params", &params);
+            }
         } else if codec.name() == "h264_videotoolbox" {
             opts.set("allow_sw", "1");
             opts.set("realtime", "1");
@@ -996,6 +1076,7 @@ impl VideoTranscoder {
         hwaccel: HwAccel,
         max_height: Option<u32>,
         bitrate: usize,
+        global_header: bool,
     ) -> Result<Self, TranscodeError> {
         let mut dec_ctx = ffmpeg::codec::context::Context::from_parameters(in_params)
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
@@ -1025,14 +1106,15 @@ impl VideoTranscoder {
         };
 
         let primary = hwaccel.video_encoder();
-        let encoder = match Self::open_h264_encoder(primary, dst_w, dst_h, fps, bitrate) {
-            Ok(enc) => enc,
-            Err(err) if primary != "libx264" => {
-                warn!(encoder = primary, error = %err, "hardware encoder unavailable, falling back to libx264");
-                Self::open_h264_encoder("libx264", dst_w, dst_h, fps, bitrate)?
-            }
-            Err(err) => return Err(err),
-        };
+        let encoder =
+            match Self::open_h264_encoder(primary, dst_w, dst_h, fps, bitrate, global_header) {
+                Ok(enc) => enc,
+                Err(err) if primary != "libx264" => {
+                    warn!(encoder = primary, error = %err, "hardware encoder unavailable, falling back to libx264");
+                    Self::open_h264_encoder("libx264", dst_w, dst_h, fps, bitrate, global_header)?
+                }
+                Err(err) => return Err(err),
+            };
 
         Ok(Self {
             decoder,
@@ -1263,6 +1345,7 @@ fn run_fmp4_stream_sync(
             hwaccel,
             max_height,
             target_bitrate,
+            true,
         )?)
     };
 
@@ -1506,6 +1589,152 @@ unsafe fn cleanup_custom_octx(
     }
 }
 
+fn is_8bit_h264_yuv420p(params: &ffmpeg::codec::Parameters) -> bool {
+    if params.id() != ffmpeg::codec::Id::H264 {
+        return false;
+    }
+    let fmt = unsafe { (*params.as_ptr()).format };
+    fmt == ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as c_int
+        || fmt == ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P as c_int
+}
+
+/// Pure-Rust converter from ISO/IEC 14496-15 AVCC length-prefixed H.264 packets
+/// (used in MP4/MKV) into Annex-B start-code NALUs with AUD + inline SPS/PPS on
+/// every IDR keyframe, as required by MPEG-TS / Apple HLS (AVPlayer).
+struct H264AnnexBConverter {
+    nal_length_size: usize,
+    sps_pps_annexb: Vec<u8>,
+}
+
+impl H264AnnexBConverter {
+    fn from_avcc_extradata(extradata: &[u8]) -> Option<Self> {
+        if extradata.len() < 7 || extradata[0] != 1 {
+            return None;
+        }
+        let nal_length_size = ((extradata[4] & 0x03) + 1) as usize;
+        let num_sps = (extradata[5] & 0x1f) as usize;
+        let mut pos = 6usize;
+        let mut sps_pps = Vec::new();
+        for _ in 0..num_sps {
+            if pos + 2 > extradata.len() {
+                return None;
+            }
+            let len = u16::from_be_bytes([extradata[pos], extradata[pos + 1]]) as usize;
+            pos += 2;
+            if pos + len > extradata.len() {
+                return None;
+            }
+            sps_pps.extend_from_slice(&[0, 0, 0, 1]);
+            sps_pps.extend_from_slice(&extradata[pos..pos + len]);
+            pos += len;
+        }
+        if pos >= extradata.len() {
+            return None;
+        }
+        let num_pps = extradata[pos] as usize;
+        pos += 1;
+        for _ in 0..num_pps {
+            if pos + 2 > extradata.len() {
+                return None;
+            }
+            let len = u16::from_be_bytes([extradata[pos], extradata[pos + 1]]) as usize;
+            pos += 2;
+            if pos + len > extradata.len() {
+                return None;
+            }
+            sps_pps.extend_from_slice(&[0, 0, 0, 1]);
+            sps_pps.extend_from_slice(&extradata[pos..pos + len]);
+            pos += len;
+        }
+        if sps_pps.is_empty() {
+            return None;
+        }
+        Some(Self {
+            nal_length_size,
+            sps_pps_annexb: sps_pps,
+        })
+    }
+
+    unsafe fn from_codecpar(in_par: *const ffi::AVCodecParameters) -> Option<Self> {
+        unsafe {
+            if in_par.is_null() {
+                return None;
+            }
+            let ptr = (*in_par).extradata;
+            let len = (*in_par).extradata_size;
+            if ptr.is_null() || len < 7 {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len as usize);
+            Self::from_avcc_extradata(slice)
+        }
+    }
+
+    fn convert_avcc_packet(&self, data: &[u8], is_key: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + self.sps_pps_annexb.len() + 32);
+        let mut pos = 0usize;
+        let mut has_aud = false;
+        let mut emitted_sps_pps = false;
+        let mut first_nalu = true;
+
+        while pos + self.nal_length_size <= data.len() {
+            let mut nalu_len = 0usize;
+            for b in &data[pos..pos + self.nal_length_size] {
+                nalu_len = (nalu_len << 8) | (*b as usize);
+            }
+            pos += self.nal_length_size;
+            if nalu_len == 0 || pos + nalu_len > data.len() {
+                break;
+            }
+            let nalu = &data[pos..pos + nalu_len];
+            pos += nalu_len;
+
+            let nalu_type = nalu[0] & 0x1f;
+            if first_nalu {
+                first_nalu = false;
+                if nalu_type == 9 {
+                    has_aud = true;
+                } else {
+                    // Emit H.264 Access Unit Delimiter (AUD) for Apple HLS / MPEG-TS compliance
+                    out.extend_from_slice(&[0, 0, 0, 1, 0x09, 0xF0]);
+                    has_aud = true;
+                }
+            }
+            if nalu_type == 7 || nalu_type == 8 {
+                emitted_sps_pps = true;
+            }
+            if (nalu_type == 5 || is_key) && !emitted_sps_pps && nalu_type != 9 && nalu_type != 6 {
+                out.extend_from_slice(&self.sps_pps_annexb);
+                emitted_sps_pps = true;
+            }
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nalu);
+        }
+        let _ = has_aud;
+        out
+    }
+
+    unsafe fn apply_annexb_extradata(&self, dst_par: *mut ffi::AVCodecParameters) {
+        unsafe {
+            if dst_par.is_null() {
+                return;
+            }
+            if !(*dst_par).extradata.is_null() {
+                ffi::av_freep(&mut (*dst_par).extradata as *mut _ as *mut c_void);
+                (*dst_par).extradata_size = 0;
+            }
+            let sz = self.sps_pps_annexb.len();
+            let buf = ffi::av_mallocz(sz + ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize) as *mut u8;
+            if !buf.is_null() {
+                ptr::copy_nonoverlapping(self.sps_pps_annexb.as_ptr(), buf, sz);
+                (*dst_par).extradata = buf;
+                (*dst_par).extradata_size = sz as c_int;
+            }
+            (*dst_par).codec_tag = 0;
+        }
+    }
+}
+
 fn run_hls_transcode_sync(
     input_path: &Path,
     output_dir: &Path,
@@ -1535,10 +1764,12 @@ fn run_hls_transcode_sync(
     let in_vid_params = video_stream.parameters();
 
     let audio_info = select_audio_stream(&ictx, params.audio_stream_index)
-        .map(|s| (s.index(), s.parameters()));
+        .map(|s| (s.index(), s.time_base(), s.parameters()));
 
-    let is_h264 = in_vid_params.id() == ffmpeg::codec::Id::H264;
-    let mut video_tx = if is_h264 && params.max_height.is_none() {
+    let can_copy_h264 = is_8bit_h264_yuv420p(&in_vid_params)
+        && params.max_height.is_none()
+        && !params.force_video_transcode;
+    let mut video_tx = if can_copy_h264 {
         None
     } else {
         Some(VideoTranscoder::new(
@@ -1548,10 +1779,16 @@ fn run_hls_transcode_sync(
             params.hwaccel,
             params.max_height,
             params.video_bitrate as usize,
+            false,
         )?)
     };
+    let annexb_conv = if video_tx.is_none() {
+        unsafe { H264AnnexBConverter::from_codecpar(in_vid_params.as_ptr()) }
+    } else {
+        None
+    };
     let mut audio_tx = match &audio_info {
-        Some((_, p)) => Some(AudioTranscoder::new(p.clone(), params.audio_bitrate as usize)?),
+        Some((_, _, p)) => Some(AudioTranscoder::new(p.clone(), params.audio_bitrate as usize)?),
         None => None,
     };
 
@@ -1567,8 +1804,22 @@ fn run_hls_transcode_sync(
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
         if let Some(ref vtx) = video_tx {
             s.set_parameters(&vtx.encoder);
+            unsafe {
+                (*s.as_mut_ptr()).sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
+                (*(*s.as_mut_ptr()).codecpar).sample_aspect_ratio =
+                    ffi::AVRational { num: 1, den: 1 };
+                (*(*s.as_mut_ptr()).codecpar).codec_tag = 0;
+            }
+        } else if let Some(ref conv) = annexb_conv {
+            s.set_parameters(in_vid_params);
+            unsafe {
+                conv.apply_annexb_extradata((*s.as_mut_ptr()).codecpar);
+            }
         } else {
             s.set_parameters(in_vid_params);
+            unsafe {
+                (*(*s.as_mut_ptr()).codecpar).codec_tag = 0;
+            }
         }
         s.index()
     };
@@ -1578,6 +1829,9 @@ fn run_hls_transcode_sync(
             .add_stream(ffmpeg::encoder::find(ffmpeg::codec::Id::AAC))
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
         s.set_parameters(&atx.encoder);
+        unsafe {
+            (*(*s.as_mut_ptr()).codecpar).codec_tag = 0;
+        }
         Some(s.index())
     } else {
         None
@@ -1586,9 +1840,11 @@ fn run_hls_transcode_sync(
     let mut opts = ffmpeg::Dictionary::new();
     let seg_secs = params.segment_seconds.to_string();
     let seg_pat_str = seg_pattern.to_string_lossy().to_string();
+    opts.set("hls_init_time", "2");
     opts.set("hls_time", &seg_secs);
     opts.set("hls_list_size", "0");
     opts.set("hls_playlist_type", "event");
+    opts.set("hls_flags", "temp_file+independent_segments");
     opts.set("hls_segment_filename", &seg_pat_str);
 
     octx.write_header_with(opts)
@@ -1597,12 +1853,67 @@ fn run_hls_transcode_sync(
     let out_vid_tb = octx.stream(out_vid_idx).unwrap().time_base();
     let out_aud_tb = out_aud_idx.map(|i| octx.stream(i).unwrap().time_base());
 
-    for (stream, mut packet) in ictx.packets() {
+    let frame_dur = estimate_frame_duration(in_vid_fps, in_vid_tb);
+    let mut vid_ts = RemuxVideoTimestampState::new(frame_dur);
+    let mut pending_vid: Vec<ffmpeg::Packet> = Vec::new();
+    let mut waiting_keyframe = true;
+    let mut first_vid_pts_sec: Option<f64> = None;
+    let mut audio_started = false;
+
+    let write_remux_vid = |mut pkt: ffmpeg::Packet,
+                           raw_dts: Option<i64>,
+                           vid_ts: &mut RemuxVideoTimestampState,
+                           annexb: Option<&H264AnnexBConverter>,
+                           octx: &mut ffmpeg::format::context::Output| {
+        let raw_pts = pkt.pts();
+        let (dts, pts) = vid_ts.rebase_packet(raw_dts, raw_pts);
+        if let Some(conv) = annexb
+            && let Some(data) = pkt.data()
+        {
+            let is_key = pkt.is_key();
+            let converted = conv.convert_avcc_packet(data, is_key);
+            if converted.is_empty() {
+                return;
+            }
+            let mut out_pkt = ffmpeg::Packet::copy(&converted);
+            unsafe {
+                let src_p = pkt.as_mut_ptr();
+                let dst_p = out_pkt.as_mut_ptr();
+                (*dst_p).dts = dts;
+                (*dst_p).pts = pts;
+                (*dst_p).duration = (*src_p).duration;
+                (*dst_p).flags = (*src_p).flags;
+                (*dst_p).pos = -1;
+            }
+            out_pkt.set_stream(out_vid_idx);
+            out_pkt.rescale_ts(in_vid_tb, out_vid_tb);
+            let _ = out_pkt.write_interleaved(octx);
+            return;
+        }
+        unsafe {
+            let p = pkt.as_mut_ptr();
+            (*p).dts = dts;
+            (*p).pts = pts;
+            (*p).pos = -1;
+        }
+        pkt.set_stream(out_vid_idx);
+        pkt.rescale_ts(in_vid_tb, out_vid_tb);
+        let _ = pkt.write_interleaved(octx);
+    };
+
+    for (stream, packet) in ictx.packets() {
         if cancel.load(Ordering::SeqCst) {
             break;
         }
         let s_idx = stream.index();
         if s_idx == in_vid_idx {
+            if waiting_keyframe {
+                if !packet.is_key() {
+                    continue;
+                }
+                waiting_keyframe = false;
+                first_vid_pts_sec = packet_ts_seconds(packet.pts().or(packet.dts()), in_vid_tb);
+            }
             if let Some(ref mut vtx) = video_tx {
                 let enc_tb = vtx.encoder.time_base();
                 let _ = vtx.process_packet(Some(&packet), |out_pkt| {
@@ -1611,16 +1922,61 @@ fn run_hls_transcode_sync(
                     let _ = out_pkt.write_interleaved(&mut octx);
                     Ok(())
                 });
+            } else if vid_ts.base_dts.is_none() {
+                if let Some(anchor_dts) = packet.dts() {
+                    let synth = vid_ts.backfill_leading_dts(pending_vid.len(), anchor_dts);
+                    for (p_pkt, s_dts) in pending_vid.drain(..).zip(synth) {
+                        write_remux_vid(
+                            p_pkt,
+                            Some(s_dts),
+                            &mut vid_ts,
+                            annexb_conv.as_ref(),
+                            &mut octx,
+                        );
+                    }
+                    write_remux_vid(
+                        packet,
+                        Some(anchor_dts),
+                        &mut vid_ts,
+                        annexb_conv.as_ref(),
+                        &mut octx,
+                    );
+                } else {
+                    pending_vid.push(packet);
+                    if pending_vid.len() >= 16 {
+                        for p_pkt in pending_vid.drain(..) {
+                            let d = p_pkt.dts();
+                            write_remux_vid(p_pkt, d, &mut vid_ts, annexb_conv.as_ref(), &mut octx);
+                        }
+                    }
+                }
             } else {
-                packet.set_stream(out_vid_idx);
-                packet.rescale_ts(in_vid_tb, out_vid_tb);
-                let _ = packet.write_interleaved(&mut octx);
+                let d = packet.dts();
+                write_remux_vid(packet, d, &mut vid_ts, annexb_conv.as_ref(), &mut octx);
             }
-        } else if let Some((in_aud_idx, _)) = audio_info
+        } else if let Some((in_aud_idx, in_aud_tb, _)) = audio_info
             && s_idx == in_aud_idx
+            && !waiting_keyframe
             && let (Some(atx), Some(aud_idx), Some(aud_tb)) =
                 (audio_tx.as_mut(), out_aud_idx, out_aud_tb)
         {
+            if let (Some(vid_start), Some(aud_ts)) = (
+                first_vid_pts_sec,
+                packet_ts_seconds(packet.pts().or(packet.dts()), in_aud_tb),
+            ) {
+                if !audio_started && aud_ts < vid_start - 0.04 {
+                    continue;
+                }
+                if !audio_started {
+                    let delta = aud_ts - vid_start;
+                    if delta > 0.04 && delta < 5.0 {
+                        atx.next_pts = (delta * 48_000.0).round() as i64;
+                    }
+                    audio_started = true;
+                }
+            } else {
+                audio_started = true;
+            }
             let enc_tb = atx.encoder.time_base();
             let _ = atx.process_packet(Some(&packet), |out_pkt| {
                 out_pkt.set_stream(aud_idx);
@@ -1631,7 +1987,33 @@ fn run_hls_transcode_sync(
         }
     }
 
-    let _ = octx.write_trailer();
+    if !cancel.load(Ordering::SeqCst) {
+        for p_pkt in pending_vid.drain(..) {
+            let d = p_pkt.dts();
+            write_remux_vid(p_pkt, d, &mut vid_ts, annexb_conv.as_ref(), &mut octx);
+        }
+        if let Some(ref mut vtx) = video_tx {
+            let enc_tb = vtx.encoder.time_base();
+            let _ = vtx.process_packet(None, |out_pkt| {
+                out_pkt.set_stream(out_vid_idx);
+                out_pkt.rescale_ts(enc_tb, out_vid_tb);
+                let _ = out_pkt.write_interleaved(&mut octx);
+                Ok(())
+            });
+        }
+        if let (Some(atx), Some(aud_idx), Some(aud_tb)) =
+            (audio_tx.as_mut(), out_aud_idx, out_aud_tb)
+        {
+            let enc_tb = atx.encoder.time_base();
+            let _ = atx.process_packet(None, |out_pkt| {
+                out_pkt.set_stream(aud_idx);
+                out_pkt.rescale_ts(enc_tb, aud_tb);
+                let _ = out_pkt.write_interleaved(&mut octx);
+                Ok(())
+            });
+        }
+        let _ = octx.write_trailer();
+    }
     Ok(())
 }
 
@@ -1650,7 +2032,48 @@ mod tests {
     fn builds_valid_master_playlist() {
         let m3u8 = build_master_playlist("abc123", "sess1", 4_000_000, 1920, 1080);
         assert!(m3u8.starts_with("#EXTM3U"));
+        assert!(m3u8.contains("#EXT-X-INDEPENDENT-SEGMENTS"));
+        assert!(m3u8.contains("CODECS=\"avc1.640029,mp4a.40.2\""));
         assert!(m3u8.contains("/Videos/abc123/hls/sess1/main.m3u8"));
+
+        let m3u8_4k = build_master_playlist_with_codecs("abc123", "sess2", 12_000_000, 3840, 2160, false);
+        assert!(m3u8_4k.contains("RESOLUTION=3840x2160"));
+        assert!(m3u8_4k.contains("CODECS=\"avc1.640033\""));
+        assert!(!m3u8_4k.contains("mp4a.40.2"));
+    }
+
+    #[test]
+    fn avcc_to_annexb_injects_aud_and_sps_pps_on_keyframes() {
+        // Minimal valid avcC box: version=1, 4-byte length, 1 SPS (0x67, 0x42, 0x00), 1 PPS (0x68, 0xCE)
+        let avcc = [
+            0x01, 0x64, 0x00, 0x29, 0xFF, 0xE1, 0x00, 0x03, 0x67, 0x42, 0x00, 0x01, 0x00, 0x02,
+            0x68, 0xCE,
+        ];
+        let conv = H264AnnexBConverter::from_avcc_extradata(&avcc).expect("valid avcC");
+
+        // Keyframe IDR NALU (type 5 = 0x65)
+        let idr_avcc = [0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x99];
+        let idr_annexb = conv.convert_avcc_packet(&idr_avcc, true);
+        assert_eq!(
+            idr_annexb,
+            vec![
+                0, 0, 0, 1, 0x09, 0xF0, // AUD
+                0, 0, 0, 1, 0x67, 0x42, 0x00, // SPS
+                0, 0, 0, 1, 0x68, 0xCE, // PPS
+                0, 0, 0, 1, 0x65, 0x88, 0x99, // IDR slice
+            ]
+        );
+
+        // Non-keyframe P-slice (type 1 = 0x41) gets AUD + start code, no duplicate SPS/PPS
+        let p_avcc = [0x00, 0x00, 0x00, 0x02, 0x41, 0xAA];
+        let p_annexb = conv.convert_avcc_packet(&p_avcc, false);
+        assert_eq!(
+            p_annexb,
+            vec![
+                0, 0, 0, 1, 0x09, 0xF0, // AUD
+                0, 0, 0, 1, 0x41, 0xAA, // P-slice
+            ]
+        );
     }
 
     #[test]

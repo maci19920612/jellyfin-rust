@@ -96,6 +96,19 @@ impl QualityPreset {
             QualityPreset::Kbps420 => Some((Some(240), 420_000)),
         }
     }
+
+    fn id_tag(self) -> &'static str {
+        match self {
+            QualityPreset::Auto => "auto",
+            QualityPreset::Mbps8 => "8m",
+            QualityPreset::Mbps6 => "6m",
+            QualityPreset::Mbps4 => "4m",
+            QualityPreset::Mbps3 => "3m",
+            QualityPreset::Mbps1_5 => "1500k",
+            QualityPreset::Kbps720 => "720k",
+            QualityPreset::Kbps420 => "420k",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,26 +219,60 @@ fn resolve_episode_neighbors(
     (prev, next, first)
 }
 
-fn needs_remux(item: &BaseItemDto, streams: &[MediaStreamDto]) -> bool {
+fn needs_remux_for_platform(
+    item: &BaseItemDto,
+    streams: &[MediaStreamDto],
+    native_hls: bool,
+) -> bool {
     let container = item
         .container
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let web_container = matches!(container.as_str(), "mp4" | "m4v" | "webm" | "mov");
+    let web_container = if native_hls {
+        // Safari (macOS & iOS) / iPhone Chrome (WKWebView) do not reliably direct-play WebM
+        matches!(container.as_str(), "mp4" | "m4v" | "mov")
+    } else {
+        matches!(container.as_str(), "mp4" | "m4v" | "webm" | "mov")
+    };
     if !web_container {
         return true;
     }
-    let audio_ok = streams
+
+    // Verify video codec is directly playable by the target browser
+    if let Some(vid) = streams.iter().find(|s| s.stream_type == "Video") {
+        let vc = vid.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+        let video_ok = if native_hls {
+            // Avoid hev1-tagged HEVC / VP9 / AV1 / MPEG4 failing silently on Safari/iOS
+            vc == "h264"
+        } else {
+            matches!(vc.as_str(), "h264" | "vp8" | "vp9" | "av1")
+                || (matches!(vc.as_str(), "hevc" | "h265") && browser_supports_hevc())
+        };
+        if !video_ok {
+            return true;
+        }
+    }
+
+    // Check the default (or first) audio stream; silent videos (0 audio tracks) are direct-playable
+    let default_audio = streams
         .iter()
         .filter(|s| s.stream_type == "Audio")
-        .any(|s| {
-            matches!(
-                s.codec.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
-                "aac" | "mp3" | "opus" | "vorbis" | "flac"
-            )
-        });
-    !audio_ok
+        .find(|s| s.is_default)
+        .or_else(|| streams.iter().find(|s| s.stream_type == "Audio"));
+    if let Some(aud) = default_audio {
+        let ac = aud.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+        let audio_ok = if native_hls {
+            matches!(ac.as_str(), "aac" | "mp3" | "ac3" | "eac3")
+        } else {
+            matches!(ac.as_str(), "aac" | "mp3" | "opus" | "vorbis" | "flac")
+        };
+        if !audio_ok {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -247,39 +294,21 @@ fn browser_supports_hevc() -> bool {
     false
 }
 
+/// Returns true on browsers with native Apple HLS (`application/vnd.apple.mpegurl`)
+/// playback (macOS Safari, iOS Safari, iPhone/iPad Chrome & Firefox via WKWebView).
+/// Desktop Chrome, Edge, and Firefox return `""` and continue using progressive fMP4.
 #[cfg(target_arch = "wasm32")]
-fn is_ios_native_hls() -> bool {
-    let Some(win) = web_sys::window() else {
-        return false;
-    };
-    let win_js: wasm_bindgen::JsValue = win.into();
-    let nav = js_sys::Reflect::get(&win_js, &wasm_bindgen::JsValue::from_str("navigator"))
-        .unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
-    let ua = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("userAgent"))
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_default();
-    let touch_points = js_sys::Reflect::get(&nav, &wasm_bindgen::JsValue::from_str("maxTouchPoints"))
-        .ok()
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    let is_ios_ua = ua.contains("iPhone")
-        || ua.contains("iPad")
-        || ua.contains("iPod")
-        || (ua.contains("Macintosh") && touch_points > 1.0);
-    if !is_ios_ua {
-        return false;
-    }
+fn browser_supports_native_hls() -> bool {
     gloo_utils::document()
         .create_element("video")
         .ok()
         .and_then(|el| el.dyn_into::<HtmlVideoElement>().ok())
         .map(|v| !v.can_play_type("application/vnd.apple.mpegurl").is_empty())
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_ios_native_hls() -> bool {
+fn browser_supports_native_hls() -> bool {
     false
 }
 
@@ -411,6 +440,24 @@ fn parse_vtt_cues(raw: &str) -> Vec<VttCue> {
     cues
 }
 
+fn should_show_buffering_on_stall(ready_state: u16, paused: bool) -> bool {
+    // Safari/WebKit fires `stalled` when network downloads pause (e.g. HLS segment buffered ahead)
+    // even while the video is actively playing (readyState >= HAVE_FUTURE_DATA = 3).
+    !paused && ready_state < 3
+}
+
+fn should_clear_buffering_on_timeupdate(
+    ready_state: u16,
+    paused: bool,
+    current_time: f64,
+    prev_time: f64,
+) -> bool {
+    if !paused && current_time > prev_time + 0.01 {
+        return true;
+    }
+    ready_state >= 3 && (current_time > 0.05 || !paused)
+}
+
 fn resolve_displayed_time(current_time: f64, scrubbing_time: Option<f64>) -> f64 {
     scrubbing_time.unwrap_or(current_time).max(0.0)
 }
@@ -471,6 +518,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
     });
     let is_paused = use_state(|| false);
     let is_buffering = use_state(|| true);
+    let last_video_time = use_mut_ref(|| 0.0_f64);
+    let autoplay_blocked = use_state(|| false);
+    let playback_error = use_state(|| Option::<String>::None);
+    let mount_nonce = use_state(|| (js_sys::Date::now() as u64) & 0xFFFF_FFFF);
     let volume = use_state(|| 1.0_f64);
     let muted = use_state(|| false);
     let playback_rate = use_state(|| 1.0_f64);
@@ -499,6 +550,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         .collect();
     let video_stream = streams.iter().find(|s| s.stream_type == "Video").cloned();
 
+    let use_native_hls = browser_supports_native_hls();
     let default_audio_idx = audio_streams
         .iter()
         .find(|s| s.is_default)
@@ -506,8 +558,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         .map(|s| s.index);
     let audio_switched = audio_idx.is_some()
         && (*audio_idx != default_audio_idx || *base_offset > 0.5);
-    let is_direct =
-        !needs_remux(&props.item, &streams) && *quality == QualityPreset::Auto && !audio_switched;
+    let is_direct = !needs_remux_for_platform(&props.item, &streams, use_native_hls)
+        && *quality == QualityPreset::Auto
+        && !audio_switched;
 
     // Focus root on mount for keyboard shortcuts & abort active video HTTP stream on unmount
     {
@@ -627,12 +680,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
-    let use_ios_hls = is_ios_native_hls();
     let hls_session_id = format!(
-        "ios-{}-{}-{}",
-        props.item.id.chars().take(12).collect::<String>(),
+        "hls-{}-{}-{}-{}-{}",
+        props.item.id.chars().take(10).collect::<String>(),
+        *mount_nonce,
         *seek_generation,
-        (*audio_idx).unwrap_or(0)
+        (*audio_idx).unwrap_or(0),
+        quality.id_tag()
     );
     let stream_url = build_stream_url_for_platform(
         &props.item.id,
@@ -641,15 +695,39 @@ pub fn video_player(props: &PlayerProps) -> Html {
         *quality,
         *base_offset,
         *audio_idx,
-        use_ios_hls,
+        use_native_hls,
         &hls_session_id,
     );
 
-    // Show loading spinner whenever a new stream URL or seek generation begins loading
+    // Stop superseded or abandoned HLS transcode sessions on seek, quality change, or unmount
+    {
+        let token = props.auth.token.clone();
+        let active_hls = use_native_hls && !is_direct;
+        use_effect_with((active_hls, hls_session_id.clone()), move |(is_hls, sid)| {
+            let is_hls = *is_hls;
+            let sid = sid.clone();
+            move || {
+                if is_hls {
+                    let url = format!("/Videos/ActiveEncodings?playSessionId={sid}");
+                    spawn_local(async move {
+                        let _ = api::delete_empty(&url, Some(&token)).await;
+                    });
+                }
+            }
+        });
+    }
+
+    // Show loading spinner and clear stale errors whenever a new stream URL or seek generation loads
     {
         let is_buffering = is_buffering.clone();
+        let playback_error = playback_error.clone();
+        let autoplay_blocked = autoplay_blocked.clone();
+        let last_video_time = last_video_time.clone();
         use_effect_with((stream_url.clone(), *seek_generation), move |_| {
+            *last_video_time.borrow_mut() = 0.0;
             is_buffering.set(true);
+            playback_error.set(None);
+            autoplay_blocked.set(false);
             || ()
         });
     }
@@ -702,15 +780,30 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let video_ref = video_ref.clone();
         let current_time = current_time.clone();
         let duration_secs = duration_secs.clone();
+        let is_buffering = is_buffering.clone();
+        let is_paused = is_paused.clone();
+        let autoplay_blocked = autoplay_blocked.clone();
+        let last_video_time = last_video_time.clone();
         let scrubbing_active = scrubbing_time.is_some();
         let buffering = *is_buffering;
         let base = *base_offset;
         Callback::from(move |_| {
-            if scrubbing_active {
-                return;
-            }
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 let t = v.current_time();
+                let prev_t = *last_video_time.borrow();
+                let paused = v.paused();
+                let rs = v.ready_state();
+                if buffering && should_clear_buffering_on_timeupdate(rs, paused, t, prev_t) {
+                    is_buffering.set(false);
+                }
+                if !paused && t > prev_t + 0.01 {
+                    is_paused.set(false);
+                    autoplay_blocked.set(false);
+                }
+                *last_video_time.borrow_mut() = t;
+                if scrubbing_active {
+                    return;
+                }
                 if !is_direct && buffering && t < 0.05 {
                     return;
                 }
@@ -731,11 +824,24 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let toggle_play = {
         let video_ref = video_ref.clone();
         let is_paused = is_paused.clone();
+        let autoplay_blocked = autoplay_blocked.clone();
+        let playback_error = playback_error.clone();
         Callback::from(move |_| {
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 if v.paused() {
-                    let _ = v.play();
+                    autoplay_blocked.set(false);
+                    playback_error.set(None);
                     is_paused.set(false);
+                    if let Ok(promise) = v.play() {
+                        let is_paused = is_paused.clone();
+                        let autoplay_blocked = autoplay_blocked.clone();
+                        spawn_local(async move {
+                            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
+                                is_paused.set(true);
+                                autoplay_blocked.set(true);
+                            }
+                        });
+                    }
                 } else {
                     let _ = v.pause();
                     is_paused.set(true);
@@ -1305,29 +1411,102 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 class="jf-player-video"
                 style={format!("object-fit:{};", aspect.css_object_fit())}
                 src={stream_url}
+                preload="auto"
                 autoplay=true
                 playsinline=true
                 ontimeupdate={on_timeupdate}
                 onended={on_ended}
+                onloadedmetadata={Callback::from({
+                    let video_ref = video_ref.clone();
+                    let duration_secs = duration_secs.clone();
+                    let base = *base_offset;
+                    move |_| {
+                        if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && is_direct
+                        {
+                            let d = v.duration();
+                            if d.is_finite() && d > 0.0 {
+                                duration_secs.set(d);
+                            }
+                            if base > 0.5 && v.current_time() < 0.5 {
+                                v.set_current_time(base);
+                            }
+                        }
+                    }
+                })}
                 onplay={Callback::from({
                     let is_paused = is_paused.clone();
-                    move |_| is_paused.set(false)
+                    let is_buffering = is_buffering.clone();
+                    let autoplay_blocked = autoplay_blocked.clone();
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        is_paused.set(false);
+                        autoplay_blocked.set(false);
+                        if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && v.ready_state() >= 2
+                        {
+                            is_buffering.set(false);
+                        }
+                    }
                 })}
                 onpause={Callback::from({
                     let is_paused = is_paused.clone();
-                    move |_| is_paused.set(true)
+                    let is_buffering = is_buffering.clone();
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        is_paused.set(true);
+                        if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && v.ready_state() >= 2
+                        {
+                            is_buffering.set(false);
+                        }
+                    }
                 })}
                 onloadstart={Callback::from({
                     let is_buffering = is_buffering.clone();
-                    move |_| is_buffering.set(true)
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        let ready = video_ref
+                            .cast::<HtmlVideoElement>()
+                            .map(|v| v.ready_state())
+                            .unwrap_or(0);
+                        if ready < 3 {
+                            is_buffering.set(true);
+                        }
+                    }
+                })}
+                onloadeddata={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && v.ready_state() >= 2
+                        {
+                            is_buffering.set(false);
+                        }
+                    }
                 })}
                 onwaiting={Callback::from({
                     let is_buffering = is_buffering.clone();
-                    move |_| is_buffering.set(true)
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && v.ready_state() < 3
+                        {
+                            is_buffering.set(true);
+                        }
+                    }
                 })}
                 onstalled={Callback::from({
                     let is_buffering = is_buffering.clone();
-                    move |_| is_buffering.set(true)
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                            && should_show_buffering_on_stall(v.ready_state(), v.paused())
+                        {
+                            is_buffering.set(true);
+                        }
+                    }
                 })}
                 onseeking={Callback::from({
                     let is_buffering = is_buffering.clone();
@@ -1336,20 +1515,45 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 oncanplay={Callback::from({
                     let is_buffering = is_buffering.clone();
                     let is_paused = is_paused.clone();
+                    let autoplay_blocked = autoplay_blocked.clone();
+                    let osd_visible = osd_visible.clone();
                     let video_ref = video_ref.clone();
                     move |_| {
                         is_buffering.set(false);
                         if !*is_paused
                             && let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.paused()
+                            && let Ok(promise) = v.play()
                         {
-                            let _ = v.play();
+                            let is_paused = is_paused.clone();
+                            let autoplay_blocked = autoplay_blocked.clone();
+                            let osd_visible = osd_visible.clone();
+                            spawn_local(async move {
+                                if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
+                                    // Safari / iOS blocked unmuted autoplay; surface center Play button
+                                    is_paused.set(true);
+                                    autoplay_blocked.set(true);
+                                    osd_visible.set(true);
+                                }
+                            });
                         }
                     }
                 })}
-                onplaying={Callback::from({
+                oncanplaythrough={Callback::from({
                     let is_buffering = is_buffering.clone();
                     move |_| is_buffering.set(false)
+                })}
+                onplaying={Callback::from({
+                    let is_buffering = is_buffering.clone();
+                    let is_paused = is_paused.clone();
+                    let autoplay_blocked = autoplay_blocked.clone();
+                    let playback_error = playback_error.clone();
+                    move |_| {
+                        is_buffering.set(false);
+                        is_paused.set(false);
+                        autoplay_blocked.set(false);
+                        playback_error.set(None);
+                    }
                 })}
                 onseeked={Callback::from({
                     let is_buffering = is_buffering.clone();
@@ -1364,7 +1568,35 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 })}
                 onerror={Callback::from({
                     let is_buffering = is_buffering.clone();
-                    move |_| is_buffering.set(false)
+                    let is_paused = is_paused.clone();
+                    let osd_visible = osd_visible.clone();
+                    let playback_error = playback_error.clone();
+                    let video_ref = video_ref.clone();
+                    move |_| {
+                        is_buffering.set(false);
+                        is_paused.set(true);
+                        osd_visible.set(true);
+                        let msg = video_ref
+                            .cast::<HtmlVideoElement>()
+                            .and_then(|v| v.error())
+                            .map(|e| {
+                                let label = match e.code() {
+                                    1 => "Playback aborted",
+                                    2 => "Network error while loading video",
+                                    3 => "Video decode error",
+                                    4 => "Video format or stream not supported",
+                                    _ => "Playback error",
+                                };
+                                let detail = e.message();
+                                if detail.is_empty() {
+                                    label.to_string()
+                                } else {
+                                    format!("{label}: {detail}")
+                                }
+                            })
+                            .unwrap_or_else(|| "Unable to play this video stream".to_string());
+                        playback_error.set(Some(msg));
+                    }
                 })}
                 onclick={Callback::from({
                     let toggle_play = toggle_play.clone();
@@ -1546,7 +1778,46 @@ pub fn video_player(props: &PlayerProps) -> Html {
             }
 
             {
-                if *is_buffering {
+                if let Some(err_msg) = (*playback_error).clone() {
+                    let seek_generation = seek_generation.clone();
+                    let playback_error = playback_error.clone();
+                    let is_buffering = is_buffering.clone();
+                    html! {
+                        <div class="jf-player-error-wrap" role="alert">
+                            <div class="jf-player-error-card">
+                                <div class="jf-player-error-title">{"Playback failed"}</div>
+                                <div class="jf-player-error-msg">{err_msg}</div>
+                                <button
+                                    type="button"
+                                    class="jf-player-error-retry"
+                                    onclick={Callback::from(move |e: MouseEvent| {
+                                        e.stop_propagation();
+                                        playback_error.set(None);
+                                        is_buffering.set(true);
+                                        seek_generation.set(*seek_generation + 1);
+                                    })}
+                                >{"Retry"}</button>
+                            </div>
+                        </div>
+                    }
+                } else if *autoplay_blocked && *is_paused && !*is_buffering {
+                    let toggle_play = toggle_play.clone();
+                    html! {
+                        <div class="jf-player-center-play-wrap">
+                            <button
+                                type="button"
+                                class="jf-player-center-play-btn"
+                                aria-label="Tap to Play"
+                                onclick={Callback::from(move |e: MouseEvent| {
+                                    e.stop_propagation();
+                                    toggle_play.emit(());
+                                })}
+                            >
+                                {icons::play_arrow(44)}
+                            </button>
+                        </div>
+                    }
+                } else if *is_buffering {
                     html! {
                         <div class="jf-player-spinner-wrap" role="status" aria-label="Loading stream">
                             <div class="jf-player-spinner" />
@@ -1624,7 +1895,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     } else {
                         "Transcoding"
                     };
-                    let stream_type = if is_direct { "Direct (http)" } else { "fMP4 (http)" };
+                    let stream_type = if is_direct {
+                        "Direct (http)"
+                    } else if use_native_hls {
+                        "HLS (m3u8)"
+                    } else {
+                        "fMP4 (http)"
+                    };
                     let vid_res = video_stream
                         .as_ref()
                         .and_then(|v| match (v.width, v.height) {
@@ -2253,5 +2530,74 @@ mod tests {
         assert!(!url_zero.contains("startTimeTicks"));
         let url_one = build_stream_url("abc", "tok", false, QualityPreset::Auto, 1.0, None);
         assert!(url_one.contains("&startTimeTicks=10000000"));
+    }
+
+    #[test]
+    fn safari_and_ios_direct_play_and_hls_url_selection() {
+        let mk_stream = |stype: &str, codec: &str, is_default: bool| MediaStreamDto {
+            stream_type: stype.to_string(),
+            codec: Some(codec.to_string()),
+            is_default,
+            ..Default::default()
+        };
+        let mut item = BaseItemDto {
+            id: "vid1".to_string(),
+            container: Some("mp4".to_string()),
+            ..Default::default()
+        };
+
+        // MP4 H.264 + AAC direct-plays on Safari/iOS and Chrome
+        let h264_aac = vec![mk_stream("Video", "h264", true), mk_stream("Audio", "aac", true)];
+        assert!(!needs_remux_for_platform(&item, &h264_aac, true));
+        assert!(!needs_remux_for_platform(&item, &h264_aac, false));
+
+        // Silent MP4 H.264 (0 audio tracks) direct-plays on Safari/iOS
+        let silent = vec![mk_stream("Video", "h264", true)];
+        assert!(!needs_remux_for_platform(&item, &silent, true));
+
+        // MP4 with HEVC or Opus audio forces HLS remux/transcode on Safari/iOS
+        let hevc_aac = vec![mk_stream("Video", "hevc", true), mk_stream("Audio", "aac", true)];
+        assert!(needs_remux_for_platform(&item, &hevc_aac, true));
+        let h264_opus = vec![mk_stream("Video", "h264", true), mk_stream("Audio", "opus", true)];
+        assert!(needs_remux_for_platform(&item, &h264_opus, true));
+
+        // WebM direct-plays on Chrome/Firefox but remuxes to HLS on Safari/iOS
+        item.container = Some("webm".to_string());
+        let vp9_opus = vec![mk_stream("Video", "vp9", true), mk_stream("Audio", "opus", true)];
+        assert!(needs_remux_for_platform(&item, &vp9_opus, true));
+        assert!(!needs_remux_for_platform(&item, &vp9_opus, false));
+
+        // HLS URL builder emits master.m3u8 with api_key, playSessionId, and seek/quality params
+        let hls_url = build_stream_url_for_platform(
+            "vid1",
+            "tok123",
+            false,
+            QualityPreset::Mbps4,
+            12.0,
+            Some(1),
+            true,
+            "hls-vid1-123-0-1-4m",
+        );
+        assert_eq!(
+            hls_url,
+            "/Videos/vid1/master.m3u8?api_key=tok123&playSessionId=hls-vid1-123-0-1-4m&startTimeTicks=120000000&audioStreamIndex=1&maxHeight=720&videoBitrate=4000000"
+        );
+    }
+
+    #[test]
+    fn safari_stalled_event_does_not_stick_loading_spinner_while_playing() {
+        // Safari HLS fires `stalled` when buffer is full (readyState 3 or 4) — must NOT show spinner
+        assert!(!should_show_buffering_on_stall(4, false));
+        assert!(!should_show_buffering_on_stall(3, false));
+        // Paused video must not show stall spinner
+        assert!(!should_show_buffering_on_stall(2, true));
+        // Genuine underrun while playing (readyState < 3) DOES show spinner
+        assert!(should_show_buffering_on_stall(2, false));
+        assert!(should_show_buffering_on_stall(1, false));
+
+        // Advancing timeupdate always clears stuck spinner even if Safari skipped `playing`
+        assert!(should_clear_buffering_on_timeupdate(2, false, 1.25, 1.0));
+        assert!(should_clear_buffering_on_timeupdate(4, false, 0.0, 0.0));
+        assert!(!should_clear_buffering_on_timeupdate(1, true, 0.0, 0.0));
     }
 }

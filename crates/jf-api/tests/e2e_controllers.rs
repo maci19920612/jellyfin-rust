@@ -1771,3 +1771,114 @@ async fn security_hardening_e2e() {
 
     let _ = std::fs::remove_dir_all(&media_dir);
 }
+
+#[tokio::test]
+async fn safari_and_ios_hls_api_key_chain_and_byte_ranges_e2e() {
+    let h = TestHarness::new("safari_hls_chain").await;
+    let (token, _) = h.complete_setup_and_login().await;
+
+    let media_dir = h.tmp_dir.join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let mkv_path = media_dir.join("Safari Test (2024).mkv");
+    let st = std::process::Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=3:size=640x360:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+            "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "eac3",
+        ])
+        .arg(&mkv_path)
+        .status()
+        .expect("generate mkv");
+    assert!(st.success());
+
+    let lib = h
+        .state
+        .db
+        .create_library("Movies", "movies", &[media_dir.to_string_lossy().to_string()])
+        .await
+        .unwrap();
+    let probed = jf_media::probe_file(&mkv_path).await.unwrap();
+    let mut item = mk_item_row("safari1", &lib.id, "Movie", "Safari Test");
+    item.path = Some(mkv_path.to_string_lossy().to_string());
+    item.container = probed.container;
+    item.runtime_ticks = probed.runtime_ticks;
+    item.media_streams_json = serde_json::to_string(&probed.streams).unwrap();
+    h.state.db.upsert_item(&item).await.unwrap();
+
+    // 1. AVPlayer requests master.m3u8 with ?api_key=... and NO Authorization header
+    let req_master = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/Videos/safari1/master.m3u8?api_key={token}&playSessionId=hls-safari-1"))
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs, body) = h.send(req_master).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("application/vnd.apple.mpegurl"));
+    let master_text = String::from_utf8(body).unwrap();
+    assert!(master_text.contains("#EXT-X-INDEPENDENT-SEGMENTS"));
+    assert!(master_text.contains("RESOLUTION=640x360"));
+    let child_url = master_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .expect("child playlist URI missing")
+        .to_string();
+    assert!(
+        child_url.contains(&format!("api_key={token}")),
+        "master.m3u8 must forward api_key to main.m3u8, got: {child_url}"
+    );
+
+    // 2. AVPlayer follows child playlist URI with NO Authorization header
+    let req_main = Request::builder()
+        .method(Method::GET)
+        .uri(&child_url)
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, body) = h.send(req_main).await;
+    assert_eq!(st, StatusCode::OK);
+    let main_text = String::from_utf8(body).unwrap();
+    let seg_uri = main_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .expect("segment URI missing")
+        .to_string();
+    assert!(
+        seg_uri.contains(&format!("?api_key={token}")),
+        "main.m3u8 must append api_key to every .ts segment, got: {seg_uri}"
+    );
+
+    // 3. AVPlayer fetches .ts segment with Range header and NO Authorization header
+    let seg_path = format!("/Videos/safari1/hls/hls-safari-1/{seg_uri}");
+    let req_seg = Request::builder()
+        .method(Method::GET)
+        .uri(&seg_path)
+        .header(header::RANGE, "bytes=0-187")
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs, body) = h.send(req_seg).await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(hdrs.get(header::CONTENT_TYPE).unwrap(), "video/mp2t");
+    assert_eq!(hdrs.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(hdrs.get(header::CONTENT_LENGTH).unwrap(), "188");
+    assert_eq!(hdrs.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).unwrap(), "*");
+    assert_eq!(body.len(), 188);
+    assert_eq!(body[0], 0x47, "first byte of MPEG-TS packet must be 0x47 sync byte");
+
+    // 4. Active encoding cleanup endpoint succeeds
+    let req_stop = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/Videos/ActiveEncodings?playSessionId=hls-safari-1&api_key={token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, _) = h.send(req_stop).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}

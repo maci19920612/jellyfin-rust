@@ -15,6 +15,7 @@ pub use subtitles::{
     SubtitleError,
 };
 pub use transcode::{
-    build_master_playlist, compute_image_resize_dimensions, extract_thumbnail_jpeg,
-    resize_image_jpeg, start_fmp4_stream, HlsParams, HwAccel, TranscodeError, TranscodeManager,
+    build_master_playlist, build_master_playlist_with_codecs, compute_image_resize_dimensions,
+    extract_thumbnail_jpeg, resize_image_jpeg, start_fmp4_stream, HlsParams, HwAccel,
+    TranscodeError, TranscodeManager,
 };

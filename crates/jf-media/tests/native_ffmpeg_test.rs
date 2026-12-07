@@ -244,3 +244,141 @@ async fn fmp4_remuxes_hevc_with_hvc1_tag() {
 
     let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
 }
+
+#[tokio::test]
+async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transcode() {
+    let dir = std::env::temp_dir().join(format!("jf-hls-safari-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let h264_mkv = dir.join("h264_eac3.mkv");
+    let hevc_mkv = dir.join("hevc_eac3.mkv");
+
+    // 1. Generate 7s H.264 + EAC3 MKV (so HLS creates multiple segments + supports seeking)
+    let st1 = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=7:size=640x360:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=7:sample_rate=48000",
+            "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+            "-c:a", "eac3", "-ac", "6",
+        ])
+        .arg(&h264_mkv)
+        .status()
+        .expect("generate h264 fixture");
+    assert!(st1.success());
+
+    // 2. Generate 7s HEVC + EAC3 MKV (forces libx264 transcode in HLS)
+    let st2 = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args([
+            "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=7:size=640x360:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=660:duration=7:sample_rate=48000",
+            "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "eac3",
+        ])
+        .arg(&hevc_mkv)
+        .status()
+        .expect("generate hevc fixture");
+    assert!(st2.success());
+
+    let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+
+    // Case A: H.264 MKV remuxed to HLS with seek to 2.0s (exercises AVCC->Annex-B + A/V rebasing)
+    let remux_params = HlsParams {
+        max_height: None,
+        start_time_secs: Some(2.0),
+        segment_seconds: 2,
+        ..HlsParams::default()
+    };
+    let remux_dir = mgr
+        .ensure_hls_session("safari-h264-remux", &h264_mkv, &remux_params)
+        .await
+        .expect("HLS H.264 remux failed");
+    // Wait briefly for full short clip to finish writing #EXT-X-ENDLIST
+    for _ in 0..50 {
+        let m3u8 = std::fs::read_to_string(remux_dir.join("main.m3u8")).unwrap_or_default();
+        if m3u8.contains("#EXT-X-ENDLIST") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let remux_m3u8 = std::fs::read_to_string(remux_dir.join("main.m3u8")).unwrap();
+    assert!(remux_m3u8.contains("#EXT-X-INDEPENDENT-SEGMENTS"));
+    assert!(remux_m3u8.contains("seg_00000.ts"));
+
+    // Independently decode every generated .ts segment with ffmpeg -v error (verifies Annex-B SPS/PPS + ADTS AAC)
+    let remux_segs: Vec<String> = remux_m3u8
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && l.ends_with(".ts"))
+        .map(str::to_string)
+        .collect();
+    assert!(!remux_segs.is_empty());
+    for seg in &remux_segs {
+        let seg_path = remux_dir.join(seg);
+        let probe = probe_file(&seg_path).await.expect("probe remux segment");
+        assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("h264")));
+        assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
+        let out = Command::new("/opt/homebrew/bin/ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&seg_path)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("decode remux segment");
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "remux segment {seg} decode errors: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Case B: HEVC MKV transcoded to H.264 HLS (verifies global_header=false repeats SPS/PPS on every segment!)
+    let trans_params = HlsParams {
+        max_height: None,
+        segment_seconds: 2,
+        ..HlsParams::default()
+    };
+    let trans_dir = mgr
+        .ensure_hls_session("safari-hevc-transcode", &hevc_mkv, &trans_params)
+        .await
+        .expect("HLS HEVC transcode failed");
+    for _ in 0..80 {
+        let m3u8 = std::fs::read_to_string(trans_dir.join("main.m3u8")).unwrap_or_default();
+        if m3u8.contains("#EXT-X-ENDLIST") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let trans_m3u8 = std::fs::read_to_string(trans_dir.join("main.m3u8")).unwrap();
+    let trans_segs: Vec<String> = trans_m3u8
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#') && l.ends_with(".ts"))
+        .map(str::to_string)
+        .collect();
+    assert!(
+        trans_segs.len() >= 2,
+        "expected >=2 HLS segments for 7s HEVC clip, got: {trans_m3u8}"
+    );
+    for seg in &trans_segs {
+        let seg_path = trans_dir.join(seg);
+        let probe = probe_file(&seg_path).await.expect("probe transcode segment");
+        assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("h264")));
+        assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
+        let out = Command::new("/opt/homebrew/bin/ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&seg_path)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("decode transcode segment");
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "transcode segment {seg} decode errors: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    mgr.cleanup_all().await;
+    let _ = std::fs::remove_dir_all(PathBuf::from(&dir));
+}

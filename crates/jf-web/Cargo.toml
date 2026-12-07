@@ -30,6 +30,7 @@ web-sys = { version = "0.3", features = [
     "HtmlVideoElement",
     "KeyboardEvent",
     "Location",
+    "MediaError",
     "MouseEvent",
     "TextTrack",
     "TextTrackList",

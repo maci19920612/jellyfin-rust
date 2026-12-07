@@ -8,7 +8,7 @@ use axum::{Json, Router};
 use http::{header, HeaderMap, StatusCode};
 use jf_db::new_id;
 use jf_media::{
-    apply_vtt_position, build_master_playlist, discover_external_subtitles,
+    apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
     shift_vtt_timestamps, start_fmp4_stream, HlsParams,
 };
@@ -63,7 +63,7 @@ struct HlsQuery {
     audio_stream_index: Option<usize>,
     #[serde(default, alias = "AllowHevc")]
     allow_hevc: bool,
-    #[serde(alias = "apiKey", alias = "ApiKey", alias = "token")]
+    #[serde(alias = "api_key", alias = "ApiKey", alias = "token")]
     api_key: Option<String>,
 }
 
@@ -148,7 +148,7 @@ async fn transcode_fmp4(
 }
 
 async fn hls_master_playlist(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     Query(q): Query<HlsQuery>,
@@ -167,11 +167,14 @@ async fn hls_master_playlist(
     if !jf_media::transcode::is_valid_session_id(&play_session_id) {
         return Err(ApiError::BadRequest("Invalid play session ID".to_string()));
     }
+    let effective_token = q
+        .api_key
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&auth.session.token);
     let mut query_parts: Vec<String> = Vec::new();
-    if let Some(ref key) = q.api_key
-        && !key.is_empty()
-    {
-        query_parts.push(format!("api_key={key}"));
+    if !effective_token.is_empty() {
+        query_parts.push(format!("api_key={effective_token}"));
     }
     if let Some(vb) = q.video_bitrate {
         query_parts.push(format!("videoBitrate={vb}"));
@@ -191,12 +194,37 @@ async fn hls_master_playlist(
     if let Some(ai) = q.audio_stream_index {
         query_parts.push(format!("audioStreamIndex={ai}"));
     }
-    let base_playlist = build_master_playlist(
+    let streams = item.media_streams();
+    let video_stream = streams.iter().find(|s| s.stream_type == "Video");
+    let has_audio = streams.iter().any(|s| s.stream_type == "Audio");
+    let src_w = video_stream
+        .and_then(|s| s.width)
+        .filter(|&w| w > 0)
+        .map(|w| w as u32)
+        .unwrap_or(1920);
+    let src_h = video_stream
+        .and_then(|s| s.height)
+        .filter(|&h| h > 0)
+        .map(|h| h as u32)
+        .unwrap_or(1080);
+    let out_h = q.max_height.map(|mh| src_h.min(mh)).unwrap_or(src_h);
+    let out_w = q
+        .max_width
+        .map(|mw| src_w.min(mw))
+        .unwrap_or_else(|| {
+            if out_h < src_h {
+                (((src_w as u64 * out_h as u64) / src_h.max(1) as u64) as u32 & !1).max(2)
+            } else {
+                src_w
+            }
+        });
+    let base_playlist = build_master_playlist_with_codecs(
         &item.id,
         &play_session_id,
         q.video_bitrate.unwrap_or(4_000_000),
-        q.max_width.unwrap_or(1920),
-        q.max_height.unwrap_or(1080),
+        out_w,
+        out_h,
+        has_audio,
     );
     let playlist = if query_parts.is_empty() {
         base_playlist
@@ -224,6 +252,7 @@ async fn hls_file(
     State(state): State<AppState>,
     Path((item_id, play_session_id, filename)): Path<(String, String, String)>,
     Query(q): Query<HlsQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     if !jf_media::transcode::is_valid_session_id(&play_session_id)
         || !jf_media::transcode::is_valid_hls_filename(&filename)
@@ -258,6 +287,7 @@ async fn hls_file(
                 .start_time_ticks
                 .map(|t| (t.max(0) as f64) / 10_000_000.0),
             audio_stream_index: q.audio_stream_index,
+            force_video_transcode: q.video_bitrate.is_some(),
         };
         state
             .transcode
@@ -281,15 +311,18 @@ async fn hls_file(
         let raw = tokio::fs::read_to_string(&file_path)
             .await
             .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
-        // Append api_key to segment URIs so iOS AVPlayer authenticates every .ts request
-        let body = if let Some(ref key) = q.api_key
-            && !key.is_empty()
-        {
+        let effective_token = q
+            .api_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&auth.session.token);
+        // Append api_key to segment URIs so Safari/iOS AVPlayer authenticates every .ts request
+        let body = if !effective_token.is_empty() {
             raw.lines()
                 .map(|line| {
                     let trimmed = line.trim();
                     if trimmed.ends_with(".ts") && !trimmed.starts_with('#') {
-                        format!("{trimmed}?api_key={key}")
+                        format!("{trimmed}?api_key={effective_token}")
                     } else {
                         line.to_string()
                     }
@@ -312,23 +345,19 @@ async fn hls_file(
             .unwrap());
     }
 
-    let content_type = if filename.ends_with(".ts") {
-        "video/mp2t"
-    } else {
-        "application/octet-stream"
-    };
-
-    let file = tokio::fs::File::open(&file_path)
+    // Serve .ts segments with Content-Length, Accept-Ranges, and 206 Partial Content for AVPlayer
+    let mut resp = jf_media::stream_file(&file_path, &headers)
         .await
         .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
-    let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(Body::from_stream(stream))
-        .unwrap())
+    resp.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        http::HeaderValue::from_static("*"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        http::HeaderValue::from_static("private, max-age=3600"),
+    );
+    Ok(resp)
 }
 
 async fn stop_active_encoding(

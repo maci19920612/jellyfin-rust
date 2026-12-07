@@ -1209,6 +1209,78 @@ input, select { font: inherit; color: var(--text); }
   box-shadow: 0 0 24px rgba(0, 0, 0, 0.5);
 }
 
+.jf-player-center-play-wrap,
+.jf-player-error-wrap {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 560;
+  pointer-events: none;
+}
+
+.jf-player-center-play-btn {
+  pointer-events: auto;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+  transition: transform 0.15s ease, background 0.15s ease;
+  touch-action: manipulation;
+}
+
+.jf-player-center-play-btn:hover,
+.jf-player-center-play-btn:active {
+  background: rgba(0, 164, 220, 0.85);
+  transform: scale(1.06);
+}
+
+.jf-player-error-card {
+  pointer-events: auto;
+  max-width: min(420px, 88vw);
+  padding: 20px 24px;
+  border-radius: 12px;
+  background: rgba(16, 16, 20, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  text-align: center;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6);
+}
+
+.jf-player-error-title {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.jf-player-error-msg {
+  font-size: 0.9rem;
+  color: rgba(255, 255, 255, 0.78);
+  margin-bottom: 14px;
+  word-break: break-word;
+}
+
+.jf-player-error-retry {
+  padding: 8px 20px;
+  border-radius: 6px;
+  border: none;
+  background: var(--accent, #00a4dc);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
 .jf-page-spinner-wrap {
   position: fixed;
   inset: 0;
