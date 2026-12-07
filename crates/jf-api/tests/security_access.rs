@@ -230,6 +230,55 @@ async fn policy_rejects_unknown_library() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn deleting_library_removes_it_from_user_policies() {
+    let h = TestHarness::new("access_delete_lib").await;
+    let (tok, _) = h.complete_setup_and_login().await;
+    let a = h
+        .state
+        .db
+        .create_library("Alpha", "movies", &["/media/alpha".to_string()])
+        .await
+        .unwrap();
+    let b = h
+        .state
+        .db
+        .create_library("Beta", "movies", &["/media/beta".to_string()])
+        .await
+        .unwrap();
+    let uid = make_user(&h, &tok, "carol").await;
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/Users/{uid}/Policy"),
+            Some(&tok),
+            Some(json!({ "EnableAllFolders": false, "EnabledFolders": [a.id, b.id] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _) = h
+        .json_req(Method::DELETE, "/Library/VirtualFolders?name=Alpha", Some(&tok), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let policy = get_policy(&h, &tok, &uid).await;
+    assert_eq!(policy["EnabledFolders"], json!([b.id]));
+    let (st, _) = h
+        .json_req(
+            Method::POST,
+            &format!("/Users/{uid}/Policy"),
+            Some(&tok),
+            Some(json!({
+                "EnableAllFolders": policy["EnableAllFolders"],
+                "EnabledFolders": policy["EnabledFolders"],
+                "MaxParentalRating": policy["MaxParentalRating"],
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}
+
 // ---- Enforcement of library access and parental ratings ----
 
 const MOVIE: &str = "accmovier";

@@ -118,6 +118,7 @@ Open **http://127.0.0.1:8096/web/index.html** in your browser:
 1. Complete the **Startup Wizard** to create your initial administrator account (username + non-empty password).
 2. Sign in and open **Dashboard → Libraries → Add Media Library**.
 3. Choose a content type (`Movies`, `Shows`, `Music`, `Books`, `Home Videos and Photos`, `Music Videos`, or `Mixed Movies and Shows`) and pick any subfolder inside your configured `media` volume using the **Directory Chooser**.
+4. Optionally, in **Dashboard → Users**, limit a user to some libraries (**Access** tab) or set a maximum parental rating (**Parental Control** tab); administrators always see everything. Ratings come from `<mpaa>` in NFO files. Items without a rating stay visible under any rating limit, so use library access to keep content strictly apart.
 
 ---
 

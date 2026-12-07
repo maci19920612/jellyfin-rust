@@ -404,11 +404,37 @@ impl Db {
     }
 
     pub async fn delete_library_by_name(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let res = sqlx::query("DELETE FROM libraries WHERE name = ? COLLATE NOCASE")
-            .bind(name)
-            .execute(&self.pool)
+        let mut tx = self.pool.begin().await?;
+        let id: Option<(String,)> =
+            sqlx::query_as("SELECT id FROM libraries WHERE name = ? COLLATE NOCASE")
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((id,)) = id else {
+            return Ok(false);
+        };
+        sqlx::query("DELETE FROM libraries WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
             .await?;
-        Ok(res.rows_affected() > 0)
+        // Drop the deleted library from every user's allowed-library list.
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, enabled_folders FROM users")
+            .fetch_all(&mut *tx)
+            .await?;
+        for (uid, json) in rows {
+            let mut ids: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+            let before = ids.len();
+            ids.retain(|f| crate::normalize_id(f) != id);
+            if ids.len() != before {
+                sqlx::query("UPDATE users SET enabled_folders = ? WHERE id = ?")
+                    .bind(serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()))
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     // ---- Items ----

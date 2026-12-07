@@ -26,6 +26,38 @@ pub struct UserPolicy {
     pub is_disabled: bool,
     #[serde(default)]
     pub is_hidden: bool,
+    #[serde(default)]
+    pub enable_all_folders: bool,
+    #[serde(default)]
+    pub enabled_folders: Vec<String>,
+    #[serde(default)]
+    pub max_parental_rating: Option<i32>,
+}
+
+/// Body for `POST /Users/{id}/Policy` carrying only the library access and
+/// parental rating fields. `None` rating is sent as JSON null (unrestricted).
+pub fn policy_update_body(p: &UserPolicy) -> serde_json::Value {
+    serde_json::json!({
+        "EnableAllFolders": p.enable_all_folders,
+        "EnabledFolders": p.enabled_folders,
+        "MaxParentalRating": p.max_parental_rating,
+    })
+}
+
+/// Keep only `enabled` ids that match a current library (normalized compare),
+/// so ids of deleted libraries are not sent back to the server.
+pub fn retain_known_folders(enabled: &[String], library_ids: &[String]) -> Vec<String> {
+    let known: Vec<String> = library_ids.iter().map(|i| normalize_library_id(i)).collect();
+    enabled
+        .iter()
+        .map(|i| normalize_library_id(i))
+        .filter(|i| known.contains(i))
+        .collect()
+}
+
+/// Library ids are stored lowercase without dashes; compare them that way.
+pub fn normalize_library_id(id: &str) -> String {
+    id.chars().filter(|c| *c != '-').collect::<String>().to_lowercase()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
@@ -387,6 +419,56 @@ pub struct SessionAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_policy_parses_access_fields() {
+        let p: UserPolicy = serde_json::from_str(
+            r#"{"EnableAllFolders":false,"EnabledFolders":["a"],"MaxParentalRating":13}"#,
+        )
+        .unwrap();
+        assert!(!p.enable_all_folders);
+        assert_eq!(p.enabled_folders, vec!["a".to_string()]);
+        assert_eq!(p.max_parental_rating, Some(13));
+        let p: UserPolicy = serde_json::from_str(r#"{"MaxParentalRating":null}"#).unwrap();
+        assert_eq!(p.max_parental_rating, None);
+    }
+
+    #[test]
+    fn policy_update_body_has_exactly_the_access_keys() {
+        let p = UserPolicy {
+            enable_all_folders: false,
+            enabled_folders: vec!["a".into(), "b".into()],
+            max_parental_rating: Some(13),
+            ..Default::default()
+        };
+        let v = policy_update_body(&p);
+        assert_eq!(
+            v,
+            serde_json::json!({"EnableAllFolders":false,"EnabledFolders":["a","b"],"MaxParentalRating":13})
+        );
+        assert_eq!(v.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn policy_update_body_sends_null_when_unrestricted() {
+        let v = policy_update_body(&UserPolicy { enable_all_folders: true, ..Default::default() });
+        assert!(v.as_object().unwrap().contains_key("MaxParentalRating"));
+        assert!(v["MaxParentalRating"].is_null());
+        assert_eq!(v["EnableAllFolders"], true);
+    }
+
+    #[test]
+    fn retain_known_folders_drops_deleted_libraries() {
+        let enabled = vec!["AA-bb".to_string(), "gone".to_string(), "cc".to_string()];
+        let libs = vec!["aabb".to_string(), "CC".to_string()];
+        assert_eq!(retain_known_folders(&enabled, &libs), vec!["aabb", "cc"]);
+        assert!(retain_known_folders(&enabled, &[]).is_empty());
+    }
+
+    #[test]
+    fn library_ids_normalize_like_the_server() {
+        assert_eq!(normalize_library_id("AB-cd-12"), "abcd12");
+    }
 
     #[test]
     fn media_stream_label_and_item_helpers() {

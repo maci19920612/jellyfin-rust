@@ -592,15 +592,23 @@ struct VideoRouteProps {
 #[function_component(VideoRouteView)]
 fn video_route_view(props: &VideoRouteProps) -> Html {
     let item = use_state(|| Option::<BaseItemDto>::None);
+    let not_found = use_state(|| false);
 
     {
         let auth = props.auth.clone();
         let item_id = props.item_id.clone();
         let item = item.clone();
+        let not_found = not_found.clone();
         use_effect_with(item_id.clone(), move |_| {
+            not_found.set(false);
             spawn_local(async move {
-                if let Ok(fetched) = api::fetch_item(&auth, &item_id).await {
-                    item.set(Some(fetched));
+                match api::fetch_item(&auth, &item_id).await {
+                    Ok(fetched) => item.set(Some(fetched)),
+                    Err(e) if api::is_not_found(&e) => {
+                        item.set(None);
+                        not_found.set(true);
+                    }
+                    Err(_) => {}
                 }
             });
             || ()
@@ -638,9 +646,15 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
                         <span>{"Back"}</span>
                     </button>
                 </div>
-                <div class="jf-player-spinner-wrap" role="status" aria-label="Loading media">
-                    <div class="jf-player-spinner" />
-                </div>
+                if *not_found {
+                    <div class="jf-player-spinner-wrap" role="alert">
+                        <div class="jf-error-banner">{"Item not found"}</div>
+                    </div>
+                } else {
+                    <div class="jf-player-spinner-wrap" role="status" aria-label="Loading media">
+                        <div class="jf-player-spinner" />
+                    </div>
+                }
             </div>
         },
     }
@@ -1649,6 +1663,7 @@ struct ItemDetailProps {
 #[function_component(ItemDetailView)]
 fn item_detail_view(props: &ItemDetailProps) -> Html {
     let item = use_state(|| Option::<BaseItemDto>::None);
+    let not_found = use_state(|| false);
     let seasons = use_state(Vec::<BaseItemDto>::new);
     let episodes = use_state(Vec::<BaseItemDto>::new);
     let series_first_ep = use_state(|| Option::<String>::None);
@@ -1695,9 +1710,18 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
         let similar_st = similar.clone();
         let selected_audio = selected_audio.clone();
         let selected_sub = selected_sub.clone();
+        let not_found = not_found.clone();
         use_effect_with((item_id.clone(), *reload_tick), move |_| {
+            not_found.set(false);
             spawn_local(async move {
-                if let Ok(fetched) = api::fetch_item(&auth, &item_id).await {
+                let fetched = api::fetch_item(&auth, &item_id).await;
+                if let Err(e) = &fetched
+                    && api::is_not_found(e)
+                {
+                    item_st.set(None);
+                    not_found.set(true);
+                }
+                if let Ok(fetched) = fetched {
                     let first_audio = fetched
                         .media_streams
                         .iter()
@@ -1789,6 +1813,18 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     }
 
     let Some(cur) = (*item).clone() else {
+        if *not_found {
+            return html! {
+                <main class="jf-main">
+                    <div class="jf-error-banner" role="alert">{"Item not found"}</div>
+                    <button
+                        type="button"
+                        class="jf-btn jf-btn-secondary"
+                        onclick={Callback::from(|_| router::navigate_back_or(Route::Home))}
+                    >{"Back"}</button>
+                </main>
+            };
+        }
         return html! {
             <main class="jf-main">
                 {icons::page_spinner("Loading item details")}
