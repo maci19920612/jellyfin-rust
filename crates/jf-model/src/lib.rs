@@ -1,3 +1,6 @@
+mod rating;
+pub use rating::parental_rating_value;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

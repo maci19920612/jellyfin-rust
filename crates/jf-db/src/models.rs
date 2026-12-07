@@ -10,9 +10,20 @@ pub struct UserRow {
     pub is_admin: bool,
     pub is_disabled: bool,
     pub is_hidden: bool,
+    pub enable_all_folders: bool,
+    /// JSON array of library ids (only meaningful when `enable_all_folders` is false).
+    pub enabled_folders: String,
+    pub max_parental_rating: Option<i32>,
     pub created_at: String,
     pub last_login_date: Option<String>,
     pub last_activity_date: Option<String>,
+}
+
+impl UserRow {
+    /// Library ids this user may access; empty for malformed JSON.
+    pub fn enabled_folder_ids(&self) -> Vec<String> {
+        serde_json::from_str(&self.enabled_folders).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

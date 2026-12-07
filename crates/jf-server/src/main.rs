@@ -54,6 +54,12 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "could not check for accounts without a password"),
     }
 
+    match db.backfill_parental_rating_values().await {
+        Ok(n) if n > 0 => info!(count = n, "backfilled parental rating values"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "parental rating backfill failed"),
+    }
+
     let setup_token = if db.is_startup_wizard_completed().await? {
         None
     } else {

@@ -151,21 +151,39 @@ impl Db {
         Ok(())
     }
 
+    /// Writes the user's policy. Writes nothing and returns false if the user does not exist
+    /// or the change would leave no enabled administrator; the check and the write are one
+    /// statement, so concurrent updates cannot both remove the last one.
     pub async fn update_user_policy(
         &self,
         user_id: &str,
         is_admin: bool,
         is_disabled: bool,
         is_hidden: bool,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE users SET is_admin = ?, is_disabled = ?, is_hidden = ? WHERE id = ?")
-            .bind(is_admin)
-            .bind(is_disabled)
-            .bind(is_hidden)
-            .bind(normalize_id(user_id))
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        enable_all_folders: bool,
+        enabled_folders: &[String],
+        max_parental_rating: Option<i32>,
+    ) -> Result<bool, sqlx::Error> {
+        let folders_json = serde_json::to_string(enabled_folders).unwrap_or_else(|_| "[]".into());
+        let res = sqlx::query(
+            "UPDATE users SET is_admin = ?, is_disabled = ?, is_hidden = ?,
+                enable_all_folders = ?, enabled_folders = ?, max_parental_rating = ?
+             WHERE id = ?
+               AND (? OR is_admin = 0 OR is_disabled = 1
+                    OR EXISTS (SELECT 1 FROM users AS other WHERE other.id <> users.id
+                               AND other.is_admin = 1 AND other.is_disabled = 0))",
+        )
+        .bind(is_admin)
+        .bind(is_disabled)
+        .bind(is_hidden)
+        .bind(enable_all_folders)
+        .bind(folders_json)
+        .bind(max_parental_rating)
+        .bind(normalize_id(user_id))
+        .bind(is_admin && !is_disabled)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
     }
 
     pub async fn update_user_login(&self, user_id: &str) -> Result<(), sqlx::Error> {
@@ -179,11 +197,19 @@ impl Db {
         Ok(())
     }
 
+    /// Deletes the user. Deletes nothing and returns false if the user does not exist or is the
+    /// last enabled administrator; the check and the delete are one statement, like in
+    /// `update_user_policy`.
     pub async fn delete_user(&self, user_id: &str) -> Result<bool, sqlx::Error> {
-        let res = sqlx::query("DELETE FROM users WHERE id = ?")
-            .bind(normalize_id(user_id))
-            .execute(&self.pool)
-            .await?;
+        let res = sqlx::query(
+            "DELETE FROM users WHERE id = ?
+               AND (is_admin = 0 OR is_disabled = 1
+                    OR EXISTS (SELECT 1 FROM users AS other WHERE other.id <> users.id
+                               AND other.is_admin = 1 AND other.is_disabled = 0))",
+        )
+        .bind(normalize_id(user_id))
+        .execute(&self.pool)
+        .await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -393,14 +419,14 @@ impl Db {
                 overview, path, container, production_year, premiere_date, index_number,
                 parent_index_number, series_id, series_name, season_id, album_id, album_name,
                 artist_names_json, genres_json, studios_json, people_json, chapters_json,
-                community_rating, official_rating, runtime_ticks, media_streams_json,
-                size_bytes, date_created, date_modified
+                community_rating, official_rating, parental_rating_value, runtime_ticks,
+                media_streams_json, size_bytes, date_created, date_modified
              ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
-                ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
                 ?, ?, ?
              )
              ON CONFLICT(id) DO UPDATE SET
@@ -429,6 +455,7 @@ impl Db {
                 chapters_json = excluded.chapters_json,
                 community_rating = excluded.community_rating,
                 official_rating = excluded.official_rating,
+                parental_rating_value = excluded.parental_rating_value,
                 runtime_ticks = excluded.runtime_ticks,
                 media_streams_json = excluded.media_streams_json,
                 size_bytes = excluded.size_bytes,
@@ -460,6 +487,11 @@ impl Db {
         .bind(&item.chapters_json)
         .bind(item.community_rating)
         .bind(&item.official_rating)
+        .bind(
+            item.official_rating
+                .as_deref()
+                .and_then(jf_model::parental_rating_value),
+        )
         .bind(item.runtime_ticks)
         .bind(&item.media_streams_json)
         .bind(item.size_bytes)
@@ -468,6 +500,29 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Fill `parental_rating_value` for rows that have a rating but no value yet
+    /// (items scanned before the column existed). Returns the number of rows updated.
+    pub async fn backfill_parental_rating_values(&self) -> Result<u64, sqlx::Error> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, official_rating FROM items
+             WHERE official_rating IS NOT NULL AND parental_rating_value IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut updated = 0;
+        for (id, rating) in rows {
+            if let Some(v) = jf_model::parental_rating_value(&rating) {
+                sqlx::query("UPDATE items SET parental_rating_value = ? WHERE id = ?")
+                    .bind(v)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
     }
 
     pub async fn get_item_by_id(&self, id: &str) -> Result<Option<ItemRow>, sqlx::Error> {
