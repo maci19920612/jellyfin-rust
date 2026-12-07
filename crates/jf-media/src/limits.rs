@@ -132,12 +132,13 @@ impl SharedSlot {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
     }
 
-    pub(crate) fn release(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    /// Takes the slot out, so it can be handed to another job without being freed.
+    pub(crate) fn take(&self) -> Option<TranscodeSlot> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    pub(crate) fn is_held(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    pub(crate) fn release(&self) {
+        self.take();
     }
 }
 

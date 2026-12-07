@@ -147,6 +147,8 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--trusted-proxies <list>` | `JF_TRUSTED_PROXIES` | `trusted_proxies` | *(empty; loopback is always trusted)* | Comma-separated IPs or CIDRs (IPv4/IPv6) of reverse proxies whose `X-Forwarded-For` header is trusted for client-IP detection. Invalid entries abort startup |
 | `--max-transcodes-per-user <n>` | `JF_MAX_TRANSCODES_PER_USER` | `max_transcodes_per_user` | `2` | Most video transcodes (HLS and fMP4) one user may run at once. At the limit, a new transcode stops the user's least recently used HLS session; if there is none, it waits up to 10 s for one of the user's transcodes to end, then gets `503`. `0` aborts startup |
 | `--max-transcodes <n>` | `JF_MAX_TRANSCODES` | `max_transcodes` | `4` | Most video transcodes the server runs at once. A new transcode waits up to 10 s for a free slot, then gets `503 Service Unavailable` with `Retry-After: 10`. Direct play is not limited. `0` aborts startup |
+| `--transcode-idle-secs <n>` | `JF_TRANSCODE_IDLE_SECS` | `transcode_idle_secs` | `300` | Seconds an HLS session may go without a segment request before it is stopped and its segments are deleted (checked every 30 s). Playlist requests don't count as use, so a paused player that keeps polling the playlist loses its session all the same, but its next playlist request starts the session again (from the position the stream was first started at), which takes a transcode slot again until it is stopped once more; a user's sessions never hold more than `max_transcodes_per_user` slots. `0` aborts startup |
+| `--max-transcode-dir-gb <n>` | `JF_MAX_TRANSCODE_DIR_GB` | `max_transcode_dir_gb` | `20` | Most GiB the `transcodes/` directory may hold (checked every 30 s). Over the cap, directories that belong to no running session are deleted first, then the segments of each HLS session that are more than 15 segments (about 60 s) behind the last one its player requested (the playlist still lists them, so a player that seeks back into them gets `404` and has to start the stream again), then whole HLS sessions that have had no segment request for twice the check interval (60 s), least recently used first. Sessions in use are never stopped for the cap: if the directory is still over it, it stays over it and every check logs a WARN. `0` aborts startup |
 | — | `RUST_LOG` | — | `info,tower_http=info,sqlx=warn` | Tracing log filter (query strings such as `?api_key=` are automatically redacted) |
 | — | `MALLOC_ARENA_MAX` | — | `2` (in Docker) | Limits glibc malloc arenas inside Linux containers to reduce steady-state RSS |
 
@@ -170,6 +172,8 @@ enable_dlna = false
 
 **Reverse proxies and login limits.** Login attempts are rate limited per client IP. Behind a reverse proxy on another host or container, list its address in `trusted_proxies`, otherwise every client appears to come from the proxy and shares one login limit. With Docker Desktop port publishing, all clients can arrive from a single gateway address, so the per-IP login limits then apply to everyone together.
 
+**Transcode housekeeping.** An HLS transcode runs at most 10 segments (about 40 s of video) ahead of the last segment the player requested, then waits for the player. Every 30 s a background task stops HLS sessions that had no segment request for `transcode_idle_secs` and deletes their segments, then enforces `max_transcode_dir_gb`. When the web player finds its session gone, it restarts the stream at its current position, or, if it is paused, when Play is pressed. Other HLS clients, such as the Jellyfin mobile and TV apps, have two limitations here. They cannot resume after a pause longer than `transcode_idle_secs`: their next segment request gets `404`, and requesting the playlist again starts the transcode over from the position the stream was first started at, not where the player paused, so playback has to be started again. And within a session they cannot seek forward more than about 10 segments (40 s) past the last segment they requested: those segments are not written yet and get `404` until the transcode, which goes on as soon as they are requested, has caught up.
+
 Run with:
 ```bash
 ./target/release/jf-server --config ./config.toml
@@ -186,7 +190,7 @@ app_data/
 │   └── images/          # Downscaled JPEG cache (256 MiB auto-evicting quota)
 ├── posters/             # Downloaded/uploaded item posters & backdrops
 ├── thumbs/              # Auto-extracted video frame thumbnails
-├── transcodes/          # Active HLS segment directories (auto-reaped when idle)
+├── transcodes/          # HLS segment directories (idle sessions stopped, size capped)
 └── plugins/             # Local plugin directories (plugin.json)
 ```
 

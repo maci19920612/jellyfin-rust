@@ -299,7 +299,14 @@ async fn hls_file(
             .map_err(transcode_error)?;
     }
 
-    state.transcode.touch_session(&play_session_id).await;
+    // Only segment requests keep a session alive and move the client position its transcode
+    // is paced to. A paused player may keep polling the playlist, which must not hold a slot.
+    if let Some(index) = jf_media::transcode::hls_segment_index(&filename) {
+        state
+            .transcode
+            .note_segment_request(&play_session_id, index)
+            .await;
+    }
     let file_path = state
         .transcode
         .session_file_path(&play_session_id, &filename)

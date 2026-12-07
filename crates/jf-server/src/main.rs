@@ -86,6 +86,9 @@ async fn main() -> anyhow::Result<()> {
     .with_transcode_limits(cfg.transcode_limits())
     .with_setup_token(setup_token);
 
+    // Stops idle HLS sessions and keeps the transcode directory under its cap until exit.
+    state.transcode.spawn_background_reaper();
+
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);
     }

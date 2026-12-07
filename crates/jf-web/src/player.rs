@@ -474,6 +474,79 @@ fn should_clear_buffering_on_timeupdate(
     ready_state >= 3 && (current_time > 0.05 || !paused)
 }
 
+/// Whether a stream that failed with `MediaError` `code` may restart by itself. Only transcoded
+/// streams do: the server stops idle HLS sessions, after which their segments answer 404. Such
+/// a failed load or a dropped connection can surface as a network (2) or a decode (3) error.
+/// An unsupported source (4), such as a busy server's 503, would fail the same way again.
+fn is_restartable_stream_error(code: u16, is_direct: bool) -> bool {
+    !is_direct && matches!(code, 2 | 3)
+}
+
+/// Least wall time between two automatic restarts of a failed stream.
+const AUTO_RESTART_INTERVAL_MS: f64 = 10_000.0;
+
+/// What a stream error leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorAction {
+    /// Restart at the current position with a new play session now.
+    Restart,
+    /// The user had paused: stay paused without an error card, and restart on the next Play.
+    RestartOnPlay,
+    /// Show the error card.
+    ShowError,
+}
+
+/// Automatic restarts of a failed stream: at most one per [`AUTO_RESTART_INTERVAL_MS`], none
+/// while the previous restart has not played yet (so a stream that keeps failing ends on the
+/// error card), and never one that resumes a stream the user paused.
+#[derive(Debug, Default)]
+struct AutoRestart {
+    last_ms: Option<f64>,
+    awaiting_playback: bool,
+    /// A restart waits for the user to press Play.
+    pending: bool,
+}
+
+impl AutoRestart {
+    /// Decides what an error does. `restartable` comes from [`is_restartable_stream_error`];
+    /// `paused` is whether the user had paused playback.
+    fn on_error(&mut self, restartable: bool, paused: bool, now_ms: f64) -> ErrorAction {
+        let too_soon = self
+            .last_ms
+            .is_some_and(|last| now_ms - last < AUTO_RESTART_INTERVAL_MS);
+        if !restartable || self.awaiting_playback || too_soon {
+            self.pending = false;
+            return ErrorAction::ShowError;
+        }
+        if paused {
+            self.pending = true;
+            return ErrorAction::RestartOnPlay;
+        }
+        self.record(now_ms);
+        ErrorAction::Restart
+    }
+
+    /// The user pressed Play. True if a restart was pending: the caller restarts the stream.
+    fn on_play(&mut self, now_ms: f64) -> bool {
+        if !std::mem::take(&mut self.pending) {
+            return false;
+        }
+        self.record(now_ms);
+        true
+    }
+
+    /// The stream is playing: a later failure may restart it again, and nothing is pending.
+    fn played(&mut self) {
+        self.awaiting_playback = false;
+        self.pending = false;
+    }
+
+    fn record(&mut self, now_ms: f64) {
+        self.last_ms = Some(now_ms);
+        self.awaiting_playback = true;
+    }
+}
+
 fn resolve_displayed_time(current_time: f64, scrubbing_time: Option<f64>) -> f64 {
     scrubbing_time.unwrap_or(current_time).max(0.0)
 }
@@ -537,6 +610,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let last_video_time = use_mut_ref(|| 0.0_f64);
     let autoplay_blocked = use_state(|| false);
     let playback_error = use_state(|| Option::<String>::None);
+    let auto_restart = use_mut_ref(AutoRestart::default);
     let mount_nonce = use_state(|| (js_sys::Date::now() as u64) & 0xFFFF_FFFF);
     let volume = use_state(|| 1.0_f64);
     let muted = use_state(|| false);
@@ -837,35 +911,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
-    let toggle_play = {
-        let video_ref = video_ref.clone();
-        let is_paused = is_paused.clone();
-        let autoplay_blocked = autoplay_blocked.clone();
-        let playback_error = playback_error.clone();
-        Callback::from(move |_| {
-            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
-                if v.paused() {
-                    autoplay_blocked.set(false);
-                    playback_error.set(None);
-                    is_paused.set(false);
-                    if let Ok(promise) = v.play() {
-                        let is_paused = is_paused.clone();
-                        let autoplay_blocked = autoplay_blocked.clone();
-                        spawn_local(async move {
-                            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
-                                is_paused.set(true);
-                                autoplay_blocked.set(true);
-                            }
-                        });
-                    }
-                } else {
-                    let _ = v.pause();
-                    is_paused.set(true);
-                }
-            }
-        })
-    };
-
     let seek_to = {
         let video_ref = video_ref.clone();
         let base_offset = base_offset.clone();
@@ -892,6 +937,45 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 is_buffering.set(true);
                 base_offset.set(clamped);
                 seek_generation.set(*seek_generation + 1);
+            }
+        })
+    };
+
+    let toggle_play = {
+        let video_ref = video_ref.clone();
+        let is_paused = is_paused.clone();
+        let autoplay_blocked = autoplay_blocked.clone();
+        let playback_error = playback_error.clone();
+        let auto_restart = auto_restart.clone();
+        let seek_to = seek_to.clone();
+        let position = *current_time;
+        Callback::from(move |_| {
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                if v.paused() {
+                    if auto_restart.borrow_mut().on_play(js_sys::Date::now()) {
+                        // The stream failed while paused: resume at the current position with
+                        // a new play session.
+                        is_paused.set(false);
+                        seek_to.emit(position);
+                        return;
+                    }
+                    autoplay_blocked.set(false);
+                    playback_error.set(None);
+                    is_paused.set(false);
+                    if let Ok(promise) = v.play() {
+                        let is_paused = is_paused.clone();
+                        let autoplay_blocked = autoplay_blocked.clone();
+                        spawn_local(async move {
+                            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
+                                is_paused.set(true);
+                                autoplay_blocked.set(true);
+                            }
+                        });
+                    }
+                } else {
+                    let _ = v.pause();
+                    is_paused.set(true);
+                }
             }
         })
     };
@@ -1564,11 +1648,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let is_paused = is_paused.clone();
                     let autoplay_blocked = autoplay_blocked.clone();
                     let playback_error = playback_error.clone();
+                    let auto_restart = auto_restart.clone();
                     move |_| {
                         is_buffering.set(false);
                         is_paused.set(false);
                         autoplay_blocked.set(false);
                         playback_error.set(None);
+                        auto_restart.borrow_mut().played();
                     }
                 })}
                 onseeked={Callback::from({
@@ -1588,13 +1674,41 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let osd_visible = osd_visible.clone();
                     let playback_error = playback_error.clone();
                     let video_ref = video_ref.clone();
+                    let auto_restart = auto_restart.clone();
+                    let seek_to = seek_to.clone();
+                    let position = *current_time;
+                    // The user's pause, not the element's: an element that has not started
+                    // yet is paused too.
+                    let user_paused = *is_paused;
                     move |_| {
+                        let error = video_ref.cast::<HtmlVideoElement>().and_then(|v| v.error());
+                        let restartable = error
+                            .as_ref()
+                            .is_some_and(|e| is_restartable_stream_error(e.code(), is_direct));
+                        let action = auto_restart.borrow_mut().on_error(
+                            restartable,
+                            user_paused,
+                            js_sys::Date::now(),
+                        );
+                        match action {
+                            // The server may have stopped this transcode session: resume at the
+                            // current position with a new one.
+                            ErrorAction::Restart => {
+                                seek_to.emit(position);
+                                return;
+                            }
+                            // Stay paused, without an error card; Play restarts the stream.
+                            ErrorAction::RestartOnPlay => {
+                                is_buffering.set(false);
+                                osd_visible.set(true);
+                                return;
+                            }
+                            ErrorAction::ShowError => {}
+                        }
                         is_buffering.set(false);
                         is_paused.set(true);
                         osd_visible.set(true);
-                        let msg = video_ref
-                            .cast::<HtmlVideoElement>()
-                            .and_then(|v| v.error())
+                        let msg = error
                             .map(|e| {
                                 let label = match e.code() {
                                     1 => "Playback aborted",
@@ -2641,5 +2755,59 @@ mod tests {
         assert!(should_clear_buffering_on_timeupdate(2, false, 1.25, 1.0));
         assert!(should_clear_buffering_on_timeupdate(4, false, 0.0, 0.0));
         assert!(!should_clear_buffering_on_timeupdate(1, true, 0.0, 0.0));
+    }
+
+    #[test]
+    fn failed_transcode_restarts_at_most_once_per_ten_seconds() {
+        // Network and decode errors of transcoded streams restart; other errors and direct
+        // play show the error.
+        assert!(is_restartable_stream_error(2, false));
+        assert!(is_restartable_stream_error(3, false));
+        assert!(!is_restartable_stream_error(1, false));
+        assert!(!is_restartable_stream_error(4, false));
+        assert!(!is_restartable_stream_error(2, true));
+
+        // Playing: restart at once.
+        let mut restarts = AutoRestart::default();
+        assert_eq!(restarts.on_error(true, false, 1_000.0), ErrorAction::Restart);
+        // The restarted stream failed before it played: show the error.
+        assert_eq!(restarts.on_error(true, false, 60_000.0), ErrorAction::ShowError);
+
+        restarts.played();
+        // It played, but failed again within 10 s of the last restart.
+        assert_eq!(restarts.on_error(true, false, 5_000.0), ErrorAction::ShowError);
+        assert_eq!(restarts.on_error(true, false, 11_000.0), ErrorAction::Restart);
+        restarts.played();
+        // Errors a restart would not fix.
+        assert_eq!(restarts.on_error(false, false, 60_000.0), ErrorAction::ShowError);
+    }
+
+    #[test]
+    fn failed_transcode_waits_for_play_while_paused() {
+        // Paused (e.g. the session was reaped while the phone slept): no restart, no error
+        // card, and the next Play restarts once.
+        let mut restarts = AutoRestart::default();
+        assert_eq!(restarts.on_error(true, true, 1_000.0), ErrorAction::RestartOnPlay);
+        assert_eq!(restarts.on_error(true, true, 2_000.0), ErrorAction::RestartOnPlay);
+        assert!(restarts.on_play(300_000.0));
+        assert!(!restarts.on_play(300_500.0));
+        // That restart failed before it played: show the error, paused or not.
+        assert_eq!(restarts.on_error(true, true, 301_000.0), ErrorAction::ShowError);
+
+        // The rate limit still applies to errors while paused.
+        restarts.played();
+        assert_eq!(restarts.on_error(true, true, 305_000.0), ErrorAction::ShowError);
+        assert!(!restarts.on_play(305_500.0));
+        assert_eq!(restarts.on_error(true, true, 311_000.0), ErrorAction::RestartOnPlay);
+
+        // Playing again, e.g. after a seek, drops a pending restart; so does an error card.
+        restarts.played();
+        assert!(!restarts.on_play(312_000.0));
+        assert_eq!(restarts.on_error(true, true, 320_000.0), ErrorAction::RestartOnPlay);
+        assert_eq!(restarts.on_error(false, true, 320_500.0), ErrorAction::ShowError);
+        assert!(!restarts.on_play(321_000.0));
+
+        // Without a failure, Play is an ordinary play.
+        assert!(!AutoRestart::default().on_play(1_000.0));
     }
 }
