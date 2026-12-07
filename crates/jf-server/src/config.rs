@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::Parser;
 use jf_media::{HwAccel, TranscodeLimits};
 use serde::{Deserialize, Serialize};
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(name = "jf-server", about = "Jellyfin Media Server in Rust")]
@@ -54,6 +57,14 @@ pub struct CliArgs {
     /// Most video transcodes the server runs at once
     #[arg(long, env = "JF_MAX_TRANSCODES")]
     pub max_transcodes: Option<usize>,
+
+    /// Seconds an HLS session may go without segment requests before it is stopped and deleted
+    #[arg(long, env = "JF_TRANSCODE_IDLE_SECS")]
+    pub transcode_idle_secs: Option<u64>,
+
+    /// Most GiB the transcode directory may hold
+    #[arg(long, env = "JF_MAX_TRANSCODE_DIR_GB")]
+    pub max_transcode_dir_gb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +84,10 @@ pub struct ServerConfig {
     pub max_transcodes_per_user: usize,
     /// Most video transcodes the server runs at once.
     pub max_transcodes: usize,
+    /// Seconds an HLS session may go without segment requests before it is stopped and deleted.
+    pub transcode_idle_secs: u64,
+    /// Most GiB the transcode directory may hold.
+    pub max_transcode_dir_gb: u64,
 }
 
 impl Default for ServerConfig {
@@ -93,6 +108,8 @@ impl Default for ServerConfig {
             trusted_proxies: String::new(),
             max_transcodes_per_user: TranscodeLimits::default().per_user,
             max_transcodes: TranscodeLimits::default().global,
+            transcode_idle_secs: TranscodeLimits::default().idle_timeout.as_secs(),
+            max_transcode_dir_gb: TranscodeLimits::default().max_dir_bytes / GIB,
         }
     }
 }
@@ -146,6 +163,15 @@ impl ServerConfig {
         if cfg.max_transcodes_per_user == 0 || cfg.max_transcodes == 0 {
             anyhow::bail!("max_transcodes_per_user and max_transcodes must be at least 1");
         }
+        if let Some(n) = args.transcode_idle_secs {
+            cfg.transcode_idle_secs = n;
+        }
+        if let Some(n) = args.max_transcode_dir_gb {
+            cfg.max_transcode_dir_gb = n;
+        }
+        if cfg.transcode_idle_secs == 0 || cfg.max_transcode_dir_gb == 0 {
+            anyhow::bail!("transcode_idle_secs and max_transcode_dir_gb must be at least 1");
+        }
 
         if cfg.web_dir.is_none() {
             let candidates = [
@@ -176,6 +202,8 @@ impl ServerConfig {
         TranscodeLimits {
             per_user: self.max_transcodes_per_user,
             global: self.max_transcodes,
+            idle_timeout: Duration::from_secs(self.transcode_idle_secs),
+            max_dir_bytes: self.max_transcode_dir_gb.saturating_mul(GIB),
             ..TranscodeLimits::default()
         }
     }
