@@ -4,7 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::StatusCode;
-use jf_db::{ItemQuery, ItemRow, MediaSegmentDto};
+use jf_db::{ItemAccess, ItemQuery, ItemRow, MediaSegmentDto, UserRow};
 use jf_metadata::parse_lrc_str;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -179,7 +179,7 @@ pub async fn hydrate_items(
 
 async fn run_item_query(
     state: &AppState,
-    user_id: &str,
+    user: &UserRow,
     params: ItemsQueryParams,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let mut is_favorite = params.is_favorite;
@@ -205,18 +205,19 @@ async fn run_item_query(
         search_term: params.search_term,
         is_favorite,
         is_played,
-        user_id: Some(user_id.to_string()),
+        user_id: Some(user.id.clone()),
         genres: split_csv(params.genres),
         years,
         sort_by: params.sort_by,
         sort_order: params.sort_order,
         start_index: params.start_index.map(|s| s.max(0)),
         limit: params.limit.map(|l| l.clamp(0, 1000)),
+        access: ItemAccess::for_user(user),
         ..Default::default()
     };
 
     let (rows, total) = state.db.query_items(&query).await?;
-    let items = hydrate_items(state, user_id, &rows).await?;
+    let items = hydrate_items(state, &user.id, &rows).await?;
 
     Ok(Json(QueryResult {
         items,
@@ -230,7 +231,7 @@ async fn query_items(
     State(state): State<AppState>,
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    run_item_query(&state, &auth.user.id, params).await
+    run_item_query(&state, &auth.user, params).await
 }
 
 async fn query_items_for_user(
@@ -239,7 +240,7 @@ async fn query_items_for_user(
     Path(_user_id): Path<String>,
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    run_item_query(&state, &auth.user.id, params).await
+    run_item_query(&state, &auth.user, params).await
 }
 
 async fn similar_items(
@@ -249,7 +250,8 @@ async fn similar_items(
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let norm = jf_db::normalize_id(&item_id);
-    let Some(cur) = state.db.get_item_by_id(&norm).await? else {
+    let access = ItemAccess::for_user(&auth.user);
+    let Some(cur) = state.db.get_item_with_access(&norm, access.as_ref()).await? else {
         return Ok(Json(QueryResult {
             items: vec![],
             total_record_count: 0,
@@ -262,6 +264,7 @@ async fn similar_items(
         .query_items(&ItemQuery {
             include_item_types: vec![cur.item_type],
             limit: Some(limit + 1),
+            access,
             ..Default::default()
         })
         .await?;
@@ -285,7 +288,11 @@ async fn resume_items(
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let limit = params.limit.unwrap_or(12).clamp(1, 100);
-    let rows = state.db.list_resume_items(&auth.user.id, limit).await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let rows = state
+        .db
+        .list_resume_items(&auth.user.id, limit, access.as_ref())
+        .await?;
     let total = rows.len() as i64;
     let items = hydrate_items(&state, &auth.user.id, &rows).await?;
     Ok(Json(QueryResult {
@@ -302,7 +309,11 @@ async fn resume_items_for_user(
     Query(params): Query<ItemsQueryParams>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let limit = params.limit.unwrap_or(12).clamp(1, 100);
-    let rows = state.db.list_resume_items(&auth.user.id, limit).await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let rows = state
+        .db
+        .list_resume_items(&auth.user.id, limit, access.as_ref())
+        .await?;
     let total = rows.len() as i64;
     let items = hydrate_items(&state, &auth.user.id, &rows).await?;
     Ok(Json(QueryResult {
@@ -314,20 +325,18 @@ async fn resume_items_for_user(
 
 async fn fetch_single_item(
     state: &AppState,
-    user_id: &str,
+    user: &UserRow,
     item_id: &str,
 ) -> Result<Json<BaseItemDto>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
-    if let Some(lib) = state.db.get_library_by_id(item_id).await? {
+    if let Some(lib) = state.db.get_library_by_id(item_id).await?
+        && ItemAccess::for_user(user).is_none_or(|a| a.allows_library(&lib.id))
+    {
         return Ok(Json(BaseItemDto::from_library_view(&lib, &server_id)));
     }
-    let item = state
-        .db
-        .get_item_by_id(item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(user, item_id).await?;
     let imgs = state.db.get_item_images(&item.id).await?;
-    let ud = state.db.get_user_item_data(user_id, &item.id).await?;
+    let ud = state.db.get_user_item_data(&user.id, &item.id).await?;
     Ok(Json(BaseItemDto::from_item(
         &item,
         &server_id,
@@ -341,7 +350,7 @@ async fn get_item(
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<BaseItemDto>, ApiError> {
-    fetch_single_item(&state, &auth.user.id, &item_id).await
+    fetch_single_item(&state, &auth.user, &item_id).await
 }
 
 async fn get_item_for_user(
@@ -349,7 +358,7 @@ async fn get_item_for_user(
     State(state): State<AppState>,
     Path((_user_id, item_id)): Path<(String, String)>,
 ) -> Result<Json<BaseItemDto>, ApiError> {
-    fetch_single_item(&state, &auth.user.id, &item_id).await
+    fetch_single_item(&state, &auth.user, &item_id).await
 }
 
 async fn delete_item(
@@ -373,9 +382,10 @@ async fn latest_items(
 ) -> Result<Json<Vec<BaseItemDto>>, ApiError> {
     let include = split_csv(params.include_item_types);
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let access = ItemAccess::for_user(&auth.user);
     let rows = state
         .db
-        .get_latest_items(params.parent_id.as_deref(), &include, limit)
+        .get_latest_items(params.parent_id.as_deref(), &include, limit, access.as_ref())
         .await?;
     let items = hydrate_items(&state, &auth.user.id, &rows).await?;
     Ok(Json(items))
@@ -391,10 +401,11 @@ async fn latest_items_for_user(
 }
 
 async fn item_counts(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<ItemCountsDto>, ApiError> {
-    let counts = state.db.count_items_by_type().await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let counts = state.db.count_items_by_type(access.as_ref()).await?;
     Ok(Json(ItemCountsDto {
         movie_count: *counts.get("Movie").unwrap_or(&0),
         series_count: *counts.get("Series").unwrap_or(&0),
@@ -406,11 +417,15 @@ async fn item_counts(
 }
 
 async fn item_filters(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
-    let genres = state.db.list_distinct_json_field("genres_json").await?;
-    let years = state.db.list_distinct_years().await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let genres = state
+        .db
+        .list_distinct_json_field("genres_json", access.as_ref())
+        .await?;
+    let years = state.db.list_distinct_years(access.as_ref()).await?;
     Ok(Json(json!({
         "Genres": genres,
         "Years": years,
@@ -420,7 +435,7 @@ async fn item_filters(
 }
 
 async fn search_hints(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<SearchHintsQuery>,
 ) -> Result<Json<Value>, ApiError> {
@@ -429,6 +444,7 @@ async fn search_hints(
         .query_items(&ItemQuery {
             search_term: q.search_term,
             limit: Some(q.limit.unwrap_or(20).clamp(1, 100)),
+            access: ItemAccess::for_user(&auth.user),
             ..Default::default()
         })
         .await?;
@@ -449,10 +465,14 @@ async fn search_hints(
 }
 
 async fn list_genres(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<Value>>, ApiError> {
-    let vals = state.db.list_distinct_json_field("genres_json").await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let vals = state
+        .db
+        .list_distinct_json_field("genres_json", access.as_ref())
+        .await?;
     let total = vals.len() as i64;
     let items = vals
         .into_iter()
@@ -466,10 +486,14 @@ async fn list_genres(
 }
 
 async fn list_studios(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<Value>>, ApiError> {
-    let vals = state.db.list_distinct_json_field("studios_json").await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let vals = state
+        .db
+        .list_distinct_json_field("studios_json", access.as_ref())
+        .await?;
     let total = vals.len() as i64;
     let items = vals
         .into_iter()
@@ -483,10 +507,11 @@ async fn list_studios(
 }
 
 async fn list_years(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<Value>>, ApiError> {
-    let vals = state.db.list_distinct_years().await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let vals = state.db.list_distinct_years(access.as_ref()).await?;
     let total = vals.len() as i64;
     let items = vals
         .into_iter()
@@ -500,10 +525,14 @@ async fn list_years(
 }
 
 async fn list_persons(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<Value>>, ApiError> {
-    let vals = state.db.list_distinct_json_field("people_json").await?;
+    let access = ItemAccess::for_user(&auth.user);
+    let vals = state
+        .db
+        .list_distinct_json_field("people_json", access.as_ref())
+        .await?;
     let total = vals.len() as i64;
     let items = vals
         .into_iter()
@@ -524,6 +553,7 @@ async fn list_artists(
         .db
         .query_items(&ItemQuery {
             include_item_types: vec!["MusicArtist".to_string()],
+            access: ItemAccess::for_user(&auth.user),
             ..Default::default()
         })
         .await?;
@@ -634,15 +664,18 @@ struct SetMediaSegmentInput {
 }
 
 async fn media_segments(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<QueryResult<MediaSegmentDto>>, ApiError> {
-    let mut items = state.db.list_media_segments(&item_id).await?;
-    if items.is_empty()
-        && let Some(item) = state.db.get_item_by_id(&item_id).await?
-    {
-        items = derive_segments_from_chapters(&item);
+    // Clients call this on every playback: unknown and hidden items both get an empty list.
+    let access = ItemAccess::for_user(&auth.user);
+    let mut items = Vec::new();
+    if let Some(item) = state.db.get_item_with_access(&item_id, access.as_ref()).await? {
+        items = state.db.list_media_segments(&item.id).await?;
+        if items.is_empty() {
+            items = derive_segments_from_chapters(&item);
+        }
     }
     let total = items.len() as i64;
     Ok(Json(QueryResult {
@@ -661,6 +694,7 @@ async fn set_media_segments(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    // Admin-only: admins see every item.
     let _ = state
         .db
         .get_item_by_id(&item_id)
@@ -694,15 +728,11 @@ async fn set_media_segments(
 }
 
 async fn item_lyrics(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<jf_metadata::LyricDto>, ApiError> {
-    let item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let path_str = item
         .path
         .as_deref()
@@ -747,12 +777,8 @@ async fn get_playlist_items(
     if pl.owner_user_id != auth.user.id && !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    let mut rows = Vec::new();
-    for id in pl.item_ids() {
-        if let Some(item) = state.db.get_item_by_id(&id).await? {
-            rows.push(item);
-        }
-    }
+    let rows = state.db.get_items_by_ids(&pl.item_ids()).await?;
+    let rows = state.filter_accessible(&auth.user, rows).await?;
     let items = hydrate_items(&state, &auth.user.id, &rows).await?;
     let total = items.len() as i64;
     Ok(Json(QueryResult {

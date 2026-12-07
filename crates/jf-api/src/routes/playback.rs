@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use http::{header, HeaderMap, StatusCode};
-use jf_db::new_id;
+use jf_db::{new_id, UserRow};
 use jf_media::{
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
@@ -75,15 +75,11 @@ struct StopEncodingQuery {
 }
 
 async fn playback_info(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<PlaybackInfoResponseDto>, ApiError> {
-    let item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
 
     let media_sources = if item.path.is_some() {
         vec![build_media_source(&item)]
@@ -98,16 +94,12 @@ async fn playback_info(
 }
 
 async fn transcode_fmp4(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     Query(q): Query<HlsQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let input_path = item
         .path
         .as_deref()
@@ -153,11 +145,7 @@ async fn hls_master_playlist(
     Path(item_id): Path<String>,
     Query(q): Query<HlsQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let _ = item
         .path
         .as_deref()
@@ -266,11 +254,7 @@ async fn hls_file(
     {
         return Err(ApiError::Forbidden);
     }
-    let item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let input_path = item
         .path
         .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
@@ -387,16 +371,12 @@ struct SubtitleQuery {
 }
 
 async fn get_subtitle(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, _media_source_id, index, _format)): Path<(String, String, i32, String)>,
     Query(q): Query<SubtitleQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let path_str = item
         .path
         .as_deref()
@@ -460,14 +440,11 @@ async fn get_subtitle(
 
 async fn stream_item(
     state: &AppState,
+    user: &UserRow,
     item_id: &str,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let item = state
-        .db
-        .get_item_by_id(item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(user, item_id).await?;
     let path_str = item
         .path
         .ok_or_else(|| ApiError::NotFound("Item has no playable media file".to_string()))?;
@@ -482,37 +459,37 @@ async fn stream_item(
 }
 
 async fn stream_video(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &item_id, &headers).await
+    stream_item(&state, &auth.user, &item_id, &headers).await
 }
 
 async fn stream_video_ext(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, _container)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &item_id, &headers).await
+    stream_item(&state, &auth.user, &item_id, &headers).await
 }
 
 async fn stream_audio(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &item_id, &headers).await
+    stream_item(&state, &auth.user, &item_id, &headers).await
 }
 
 async fn stream_audio_ext(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, _container)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &item_id, &headers).await
+    stream_item(&state, &auth.user, &item_id, &headers).await
 }

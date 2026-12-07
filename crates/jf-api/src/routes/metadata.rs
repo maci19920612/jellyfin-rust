@@ -140,6 +140,7 @@ pub async fn update_item_metadata(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    // Admin-only metadata editing: admins see every item.
     let mut item = state
         .db
         .get_item_by_id(&item_id)
@@ -353,6 +354,7 @@ pub async fn refresh_item_by_id(
     full_refresh: bool,
     replace_images: bool,
 ) -> Result<(), ApiError> {
+    // Callers are the admin-only refresh endpoint and the library refresh job.
     let mut item = state
         .db
         .get_item_by_id(item_id)
@@ -438,6 +440,7 @@ pub async fn refresh_item_by_id(
         let series_path = if item.item_type == "Series" {
             item.path.clone()
         } else if let Some(ref sid) = item.series_id {
+            // Internal: the series path is only a lookup hint for the metadata provider.
             state
                 .db
                 .get_item_by_id(sid)

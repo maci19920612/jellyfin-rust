@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Json, Router};
-use jf_db::ItemQuery;
+use jf_db::{ItemAccess, ItemQuery};
 use serde::Deserialize;
 
 use crate::dto::{BaseItemDto, QueryResult};
@@ -41,6 +41,7 @@ async fn get_seasons(
             series_id: Some(series_id),
             include_item_types: vec!["Season".to_string()],
             sort_by: Some("IndexNumber".to_string()),
+            access: ItemAccess::for_user(&auth.user),
             ..Default::default()
         })
         .await?;
@@ -67,6 +68,7 @@ async fn get_episodes(
             sort_by: Some("IndexNumber".to_string()),
             start_index: q.start_index.map(|s| s.max(0)),
             limit: q.limit.map(|l| l.clamp(0, 1000)),
+            access: ItemAccess::for_user(&auth.user),
             ..Default::default()
         })
         .await?;
@@ -97,6 +99,7 @@ async fn next_up(
             sort_by: Some("DateCreated".to_string()),
             sort_order: Some("Descending".to_string()),
             limit: Some(20),
+            access: ItemAccess::for_user(&auth.user),
             ..Default::default()
         })
         .await?;

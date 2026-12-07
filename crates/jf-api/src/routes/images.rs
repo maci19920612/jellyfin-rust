@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use http::{header, HeaderMap, StatusCode};
-use jf_db::ItemQuery;
+use jf_db::{ItemQuery, ItemRow, UserRow};
 use jf_metadata::{TmdbProvider, TvMazeProvider};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
@@ -95,17 +95,13 @@ pub async fn ensure_cached_person_image(
 }
 
 async fn get_cast_image(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, person_index)): Path<(String, usize)>,
     headers: HeaderMap,
     Query(q): Query<ImageQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state
-        .db
-        .get_item_by_id(&item_id)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let people: Vec<jf_metadata::TvMazeCastMember> =
         serde_json::from_str(&item.people_json).unwrap_or_default();
     let person = people
@@ -301,6 +297,7 @@ async fn serve_file_with_resize_cache(
 
 async fn serve_image(
     state: &AppState,
+    user: &UserRow,
     item_id: &str,
     image_type: &str,
     req_headers: &HeaderMap,
@@ -319,6 +316,7 @@ async fn serve_image(
     ) {
         return Err(ApiError::BadRequest("Invalid image type".to_string()));
     }
+    let item = state.get_accessible_item(user, &norm_id).await?;
 
     if let Some(img) = state.db.get_item_image(item_id, image_type).await? {
         let path = FsPath::new(&img.path);
@@ -333,7 +331,7 @@ async fn serve_image(
     // (and backfill metadata) via TheMovieDb (same primary data source as upstream Jellyfin),
     // with TVMaze fallback for Series / Season before falling back to video frame thumbnails.
     if (image_type.eq_ignore_ascii_case("Primary") || image_type.eq_ignore_ascii_case("Backdrop"))
-        && let Some(art_path) = try_fetch_remote_artwork(state, &norm_id, image_type).await
+        && let Some(art_path) = try_fetch_remote_artwork(state, item.clone(), image_type).await
         && let Some(resp) =
             serve_file_with_resize_cache(state, &norm_id, image_type, &art_path, req_headers, q)
                 .await
@@ -345,7 +343,7 @@ async fn serve_image(
     if image_type.eq_ignore_ascii_case("Primary") || image_type.eq_ignore_ascii_case("Backdrop") {
         let thumb_path = state.data_dir.join("thumbs").join(format!("{norm_id}.jpg"));
         if !thumb_path.is_file()
-            && let Some(video_path) = resolve_video_path_for_thumb(state, &norm_id).await?
+            && let Some(video_path) = resolve_video_path_for_thumb(state, &item).await?
         {
             let _ = jf_media::extract_thumbnail_jpeg(FsPath::new(&video_path), &thumb_path).await;
         }
@@ -422,10 +420,10 @@ async fn save_remote_art(
 
 async fn try_fetch_remote_artwork(
     state: &AppState,
-    norm_id: &str,
+    mut item: ItemRow,
     image_type: &str,
 ) -> Option<std::path::PathBuf> {
-    let mut item = state.db.get_item_by_id(norm_id).await.ok()??;
+    let norm_id = item.id.clone();
     if !matches!(item.item_type.as_str(), "Movie" | "Series" | "Season") {
         return None;
     }
@@ -455,6 +453,7 @@ async fn try_fetch_remote_artwork(
         }
         "Season" => {
             let series_name = item.series_name.clone().unwrap_or_else(|| item.name.clone());
+            // Internal: the series path is only a lookup hint for the metadata provider.
             let series_path = if let Some(ref sid) = item.series_id {
                 state
                     .db
@@ -519,7 +518,7 @@ async fn try_fetch_remote_artwork(
 
         if let Some(u) = url
             && let Some(bytes) = tmdb.download_image(u).await
-            && let Some(saved) = save_remote_art(state, norm_id, image_type, &bytes).await
+            && let Some(saved) = save_remote_art(state, &norm_id, image_type, &bytes).await
         {
             return Some(saved);
         }
@@ -578,7 +577,7 @@ async fn try_fetch_remote_artwork(
             };
             if let Some(u) = url
                 && let Some(bytes) = provider.download_image(u).await
-                && let Some(saved) = save_remote_art(state, norm_id, image_type, &bytes).await
+                && let Some(saved) = save_remote_art(state, &norm_id, image_type, &bytes).await
             {
                 return Some(saved);
             }
@@ -591,19 +590,16 @@ async fn try_fetch_remote_artwork(
 
 async fn resolve_video_path_for_thumb(
     state: &AppState,
-    item_id: &str,
+    item: &ItemRow,
 ) -> Result<Option<String>, sqlx::Error> {
-    let Some(item) = state.db.get_item_by_id(item_id).await? else {
-        return Ok(None);
-    };
     if item.path.is_some() && matches!(item.item_type.as_str(), "Movie" | "Episode") {
-        return Ok(item.path);
+        return Ok(item.path.clone());
     }
     if item.item_type == "Series" {
         let (eps, _) = state
             .db
             .query_items(&ItemQuery {
-                series_id: Some(item.id),
+                series_id: Some(item.id.clone()),
                 include_item_types: vec!["Episode".to_string()],
                 limit: Some(1),
                 ..Default::default()
@@ -615,7 +611,7 @@ async fn resolve_video_path_for_thumb(
         let (eps, _) = state
             .db
             .query_items(&ItemQuery {
-                season_id: Some(item.id),
+                season_id: Some(item.id.clone()),
                 include_item_types: vec!["Episode".to_string()],
                 limit: Some(1),
                 ..Default::default()
@@ -627,21 +623,21 @@ async fn resolve_video_path_for_thumb(
 }
 
 async fn get_image(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, image_type)): Path<(String, String)>,
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &item_id, &image_type, &headers, &q).await
+    serve_image(&state, &auth.user, &item_id, &image_type, &headers, &q).await
 }
 
 async fn get_image_indexed(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path((item_id, image_type, _index)): Path<(String, String, usize)>,
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &item_id, &image_type, &headers, &q).await
+    serve_image(&state, &auth.user, &item_id, &image_type, &headers, &q).await
 }

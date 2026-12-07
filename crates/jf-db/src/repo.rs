@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::{
-    ItemImageRow, ItemQuery, ItemRow, LibraryRow, SessionRow, UserItemDataRow, UserRow,
+    ItemAccess, ItemImageRow, ItemQuery, ItemRow, LibraryRow, SessionRow, UserItemDataRow,
+    UserRow,
 };
 use crate::{new_id, normalize_id};
 
@@ -532,6 +533,60 @@ impl Db {
             .await
     }
 
+    /// Like `get_item_by_id`, but `None` when `access` hides the item.
+    pub async fn get_item_with_access(
+        &self,
+        id: &str,
+        access: Option<&ItemAccess>,
+    ) -> Result<Option<ItemRow>, sqlx::Error> {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT i.* FROM items i WHERE i.id = ");
+        qb.push_bind(normalize_id(id));
+        if let Some(access) = access {
+            push_access_filter(&mut qb, access);
+        }
+        qb.build_query_as().fetch_optional(&self.pool).await
+    }
+
+    /// Items with the given ids, in the given order; unknown ids are skipped.
+    pub async fn get_items_by_ids(&self, ids: &[String]) -> Result<Vec<ItemRow>, sqlx::Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let norm: Vec<String> = ids.iter().map(|id| normalize_id(id)).collect();
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT * FROM items WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for id in &norm {
+            sep.push_bind(id.clone());
+        }
+        qb.push(")");
+        let rows: Vec<ItemRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let by_id: HashMap<String, ItemRow> =
+            rows.into_iter().map(|r| (r.id.clone(), r)).collect();
+        Ok(norm.iter().filter_map(|id| by_id.get(id).cloned()).collect())
+    }
+
+    /// The subset of `ids` that `access` allows, in one query.
+    pub async fn accessible_item_ids(
+        &self,
+        ids: &[String],
+        access: &ItemAccess,
+    ) -> Result<HashSet<String>, sqlx::Error> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT i.id FROM items i WHERE i.id IN (");
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.clone());
+        }
+        qb.push(")");
+        push_access_filter(&mut qb, access);
+        let rows: Vec<(String,)> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
     pub async fn get_item_by_path(&self, path: &str) -> Result<Option<ItemRow>, sqlx::Error> {
         sqlx::query_as::<_, ItemRow>("SELECT * FROM items WHERE path = ?")
             .bind(path)
@@ -645,27 +700,31 @@ impl Db {
         parent_id: Option<&str>,
         include_types: &[String],
         limit: i64,
+        access: Option<&ItemAccess>,
     ) -> Result<Vec<ItemRow>, sqlx::Error> {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT * FROM items WHERE 1=1");
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT i.* FROM items i WHERE 1=1");
         if let Some(pid) = parent_id {
             let norm = normalize_id(pid);
-            qb.push(" AND (library_id = ")
+            qb.push(" AND (i.library_id = ")
                 .push_bind(norm.clone())
-                .push(" OR parent_id = ")
+                .push(" OR i.parent_id = ")
                 .push_bind(norm)
                 .push(")");
         }
         if !include_types.is_empty() {
-            qb.push(" AND item_type IN (");
+            qb.push(" AND i.item_type IN (");
             let mut sep = qb.separated(", ");
             for t in include_types {
                 sep.push_bind(t.clone());
             }
             qb.push(")");
         } else {
-            qb.push(" AND item_type IN ('Movie', 'Series', 'MusicAlbum', 'Audio', 'Episode')");
+            qb.push(" AND i.item_type IN ('Movie', 'Series', 'MusicAlbum', 'Audio', 'Episode')");
         }
-        qb.push(" ORDER BY date_created DESC LIMIT ").push_bind(limit);
+        if let Some(access) = access {
+            push_access_filter(&mut qb, access);
+        }
+        qb.push(" ORDER BY i.date_created DESC LIMIT ").push_bind(limit);
         qb.build_query_as().fetch_all(&self.pool).await
     }
 
@@ -898,19 +957,46 @@ impl Db {
         &self,
         user_id: &str,
         limit: i64,
+        access: Option<&ItemAccess>,
     ) -> Result<Vec<ItemRow>, sqlx::Error> {
-        let uid = normalize_id(user_id);
-        sqlx::query_as::<_, ItemRow>(
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT i.* FROM items i
-             INNER JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ?
-             WHERE u.playback_position_ticks > 0 AND u.played = 0
-             ORDER BY u.last_played_date DESC
-             LIMIT ?",
-        )
-        .bind(uid)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
+             INNER JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ",
+        );
+        qb.push_bind(normalize_id(user_id))
+            .push(" WHERE u.playback_position_ticks > 0 AND u.played = 0");
+        if let Some(access) = access {
+            push_access_filter(&mut qb, access);
+        }
+        qb.push(" ORDER BY u.last_played_date DESC LIMIT ").push_bind(limit);
+        qb.build_query_as().fetch_all(&self.pool).await
+    }
+}
+
+/// SQL for an item's rating value, falling back to its series' value (seasons and episodes).
+const EFFECTIVE_RATING_SQL: &str = "COALESCE(i.parental_rating_value, \
+     (SELECT s.parental_rating_value FROM items s WHERE s.id = i.series_id))";
+
+/// Appends `access` restrictions for a query over `items i`. All values are bound.
+pub(crate) fn push_access_filter(qb: &mut QueryBuilder<'_, Sqlite>, access: &ItemAccess) {
+    if let Some(ref library_ids) = access.library_ids {
+        if library_ids.is_empty() {
+            qb.push(" AND 0");
+        } else {
+            qb.push(" AND i.library_id IN (");
+            let mut sep = qb.separated(", ");
+            for id in library_ids {
+                sep.push_bind(id.clone());
+            }
+            qb.push(")");
+        }
+    }
+    if let Some(max) = access.max_parental_rating {
+        qb.push(format!(
+            " AND ({EFFECTIVE_RATING_SQL} IS NULL OR {EFFECTIVE_RATING_SQL} <= "
+        ))
+        .push_bind(max)
+        .push(")");
     }
 }
 
@@ -1003,5 +1089,8 @@ fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
             sep.push_bind(*y);
         }
         qb.push(")");
+    }
+    if let Some(ref access) = q.access {
+        push_access_filter(qb, access);
     }
 }
