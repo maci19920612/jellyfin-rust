@@ -612,25 +612,20 @@ fn extract_thumbnail_sync(media_path: &Path, output_path: &Path) -> bool {
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let Ok(mut ictx) = ffmpeg::format::input(media_path) else {
+    let Ok(mut ictx) = crate::input::open_input(media_path) else {
         return false;
     };
     let Some(video_stream) = ictx.streams().best(ffmpeg::media::Type::Video) else {
         return false;
     };
     let video_idx = video_stream.index();
-    let params = video_stream.parameters();
+    let Some(mut decoder) = crate::input::open_bounded_video_decoder(&video_stream) else {
+        return false;
+    };
 
     if ictx.duration() > 20_000_000 {
         let _ = ictx.seek(15_000_000, ..15_000_000);
     }
-
-    let Ok(dec_ctx) = ffmpeg::codec::context::Context::from_parameters(params) else {
-        return false;
-    };
-    let Ok(mut decoder) = dec_ctx.decoder().video() else {
-        return false;
-    };
 
     let mut decoded = ffmpeg::frame::Video::empty();
     let mut got_frame = false;
@@ -763,11 +758,10 @@ fn resize_image_jpeg_sync(
     quality: Option<u8>,
 ) -> Option<Vec<u8>> {
     ensure_ffmpeg_init();
-    let mut ictx = ffmpeg::format::input(src_path).ok()?;
+    let mut ictx = crate::input::open_input(src_path).ok()?;
     let stream = ictx.streams().best(ffmpeg::media::Type::Video)?;
     let stream_idx = stream.index();
-    let ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
-    let mut decoder = ctx.decoder().video().ok()?;
+    let mut decoder = crate::input::open_bounded_video_decoder(&stream)?;
 
     let mut decoded = ffmpeg::frame::Video::empty();
     let mut got_frame = false;
@@ -1534,7 +1528,7 @@ fn run_fmp4_stream_sync(
 ) -> Result<(), TranscodeError> {
     ensure_ffmpeg_init();
     let mut ictx =
-        ffmpeg::format::input(input_path).map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+        crate::input::open_input(input_path).map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
 
     if let Some(secs) = start_secs
         && secs > 0.0
@@ -2011,7 +2005,7 @@ fn run_hls_transcode_sync(
 ) -> Result<(), TranscodeError> {
     ensure_ffmpeg_init();
     let mut ictx =
-        ffmpeg::format::input(input_path).map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+        crate::input::open_input(input_path).map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
 
     if let Some(secs) = params.start_time_secs
         && secs > 0.0

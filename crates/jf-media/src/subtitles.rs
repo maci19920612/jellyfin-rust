@@ -203,7 +203,7 @@ pub async fn resolve_actual_start_secs(media_path: &Path, requested_start_secs: 
 
 fn resolve_actual_start_secs_sync(media_path: &Path, requested_start_secs: f64) -> Option<f64> {
     ensure_ffmpeg_init();
-    let mut ictx = ffmpeg::format::input(media_path).ok()?;
+    let mut ictx = crate::input::open_input(media_path).ok()?;
     let ts = (requested_start_secs * ffmpeg::ffi::AV_TIME_BASE as f64) as i64;
     let _ = ictx.seek(ts, ..ts);
 
@@ -734,7 +734,7 @@ pub async fn extract_embedded_subtitle_vtt(
 
 fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String, SubtitleError> {
     ensure_ffmpeg_init();
-    let mut ictx = ffmpeg::format::input(media_path)
+    let mut ictx = crate::input::open_input(media_path)
         .map_err(|e| SubtitleError::ExtractionFailed(e.to_string()))?;
 
     let (time_base, codec_id) = {

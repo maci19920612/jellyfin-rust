@@ -1,3 +1,4 @@
+pub mod input;
 pub mod keyframes;
 pub mod limits;
 pub mod probe;

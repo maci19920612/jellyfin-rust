@@ -35,7 +35,7 @@ pub async fn probe_file(path: &Path) -> Option<ProbeResult> {
 
 pub fn probe_file_sync(path: &Path) -> Option<ProbeResult> {
     ensure_ffmpeg_init();
-    let ictx = ffmpeg::format::input(path).ok()?;
+    let ictx = crate::input::open_input(path).ok()?;
 
     let mut result = ProbeResult {
         container: ictx

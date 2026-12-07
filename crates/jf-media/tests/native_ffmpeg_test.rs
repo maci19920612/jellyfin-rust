@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use jf_media::input::open_input;
 use jf_media::{
     extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg, probe_file,
-    HlsParams, HwAccel, TranscodeManager,
+    resize_image_jpeg, HlsParams, HwAccel, TranscodeManager,
 };
 
 #[tokio::test]
@@ -566,4 +567,111 @@ async fn hls_transcodes_ten_channel_opus() {
 
     mgr.cleanup_all().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn ff(args: &[&str]) {
+    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+        .args(["-y", "-loglevel", "error"])
+        .args(args)
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success(), "ffmpeg failed: {args:?}");
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jf-{tag}-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const TESTSRC: [&str; 4] = ["-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"];
+
+#[test]
+fn open_input_rejects_hls_playlist() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("hls-reject");
+    let mkv = dir.join("a.mkv");
+    let mut args = TESTSRC.to_vec();
+    args.push(mkv.to_str().unwrap());
+    ff(&args);
+    let m3u8 = dir.join("list.m3u8");
+    std::fs::write(
+        &m3u8,
+        format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n{}\n#EXT-X-ENDLIST\n",
+            mkv.display()
+        ),
+    )
+    .unwrap();
+    assert!(open_input(&m3u8).is_err());
+    assert!(open_input(&mkv).is_ok());
+}
+
+#[test]
+fn open_input_rejects_concat_script() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("concat-reject");
+    let mkv = dir.join("a.mkv");
+    let mut args = TESTSRC.to_vec();
+    args.push(mkv.to_str().unwrap());
+    ff(&args);
+    let script = dir.join("list.ffconcat");
+    std::fs::write(&script, format!("ffconcat version 1.0\nfile '{}'\n", mkv.display())).unwrap();
+    assert!(open_input(&script).is_err());
+}
+
+#[test]
+fn open_input_accepts_fixture_formats() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("accept");
+    let mut files = Vec::new();
+    for name in ["a.mkv", "a.mp4", "a.ts"] {
+        let p = dir.join(name);
+        let mut args = TESTSRC.to_vec();
+        args.extend(["-pix_fmt", "yuv420p", p.to_str().unwrap()]);
+        ff(&args);
+        files.push(p);
+    }
+    for name in ["a.jpg", "a.png", "a.tif"] {
+        let p = dir.join(name);
+        ff(&["-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1", p.to_str().unwrap()]);
+        files.push(p);
+    }
+    // Less common containers, each made with an encoder every FFmpeg build has.
+    let video = |rate: &str, size: &str| format!("testsrc=duration=1:size={size}:rate={rate}");
+    for (name, input, codec) in [
+        ("a.nut", video("10", "160x120"), ["-c:v", "ffv1"]),
+        ("a.mxf", video("25", "160x120"), ["-c:v", "mpeg2video"]),
+        ("a.wtv", video("10", "160x120"), ["-c:v", "mpeg2video"]),
+        ("a.m2v", video("10", "160x120"), ["-c:v", "mpeg2video"]),
+        ("a.rm", video("10", "160x128"), ["-c:v", "rv10"]),
+        ("a.dv", video("25", "720x576"), ["-c:v", "dvvideo"]),
+        ("a.tta", "sine=duration=1".to_string(), ["-c:a", "tta"]),
+        ("a.caf", "sine=duration=1".to_string(), ["-c:a", "pcm_s16le"]),
+    ] {
+        let p = dir.join(name);
+        let mut args = vec!["-f", "lavfi", "-i", &input];
+        args.extend(codec);
+        if codec[0] == "-c:v" {
+            args.extend(["-pix_fmt", "yuv420p"]);
+        }
+        args.push(p.to_str().unwrap());
+        ff(&args);
+        files.push(p);
+    }
+    for f in files {
+        assert!(open_input(&f).is_ok(), "{} rejected", f.display());
+    }
+}
+
+#[tokio::test]
+async fn resize_rejects_oversized_image() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("oversize");
+    let png = dir.join("huge.png");
+    ff(&["-f", "lavfi", "-i", "color=s=10000x10000", "-frames:v", "1", "-compression_level", "0", png.to_str().unwrap()]);
+    let start = std::time::Instant::now();
+    let out = resize_image_jpeg(&png, &dir.join("out.jpg"), Some(200), Some(200), None).await;
+    assert!(out.is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
 }

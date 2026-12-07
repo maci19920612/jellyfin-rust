@@ -24,7 +24,7 @@ pub async fn extract_keyframes(path: &Path) -> Option<KeyframeData> {
 
 fn extract_keyframes_sync(path: &Path) -> Option<KeyframeData> {
     ensure_ffmpeg_init();
-    let mut ictx = ffmpeg::format::input(path).ok()?;
+    let mut ictx = crate::input::open_input(path).ok()?;
     let total_duration = ictx.duration().max(0).saturating_mul(10);
     let vid = ictx.streams().best(ffmpeg::media::Type::Video)?;
     let vid_idx = vid.index();
