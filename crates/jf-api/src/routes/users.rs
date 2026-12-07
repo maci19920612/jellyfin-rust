@@ -128,12 +128,22 @@ async fn public_users(State(state): State<AppState>) -> Result<Json<Vec<PublicUs
 
 async fn authenticate_by_name(
     State(state): State<AppState>,
+    client: crate::client_ip::ClientIp,
     headers: HeaderMap,
     Json(body): Json<AuthenticateByNameBody>,
 ) -> Result<Json<AuthenticationResultDto>, ApiError> {
     let client_info = extract_client_info(&headers, None);
     let (user, session) =
-        jf_auth::authenticate_by_name(&state.db, &body.username, &body.pw, &client_info).await?;
+        jf_auth::authenticate_by_name(
+            &state.db,
+            &body.username,
+            &body.pw,
+            &client_info,
+            &state.login_limiter,
+            client.ip,
+            client.is_local,
+        )
+        .await?;
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
 
     Ok(Json(AuthenticationResultDto {

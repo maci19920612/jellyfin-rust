@@ -42,6 +42,10 @@ pub struct CliArgs {
     /// Enable DLNA SSDP UDP responder on port 1900
     #[arg(long, env = "JF_ENABLE_DLNA")]
     pub enable_dlna: bool,
+
+    /// Comma-separated IPs/CIDRs of reverse proxies whose X-Forwarded-For is trusted (loopback always is)
+    #[arg(long, env = "JF_TRUSTED_PROXIES")]
+    pub trusted_proxies: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +59,8 @@ pub struct ServerConfig {
     pub hwaccel: String,
     pub tmdb_api_key: Option<String>,
     pub enable_dlna: bool,
+    /// Comma-separated IPs/CIDRs of trusted reverse proxies.
+    pub trusted_proxies: String,
 }
 
 impl Default for ServerConfig {
@@ -72,6 +78,7 @@ impl Default for ServerConfig {
             hwaccel: "none".to_string(),
             tmdb_api_key: None,
             enable_dlna: false,
+            trusted_proxies: String::new(),
         }
     }
 }
@@ -109,6 +116,13 @@ impl ServerConfig {
             cfg.enable_dlna = true;
         }
 
+        if let Some(tp) = &args.trusted_proxies {
+            cfg.trusted_proxies = tp.clone();
+        }
+        // Fail fast on malformed entries.
+        jf_api::client_ip::TrustedProxies::parse(&cfg.trusted_proxies)
+            .map_err(|e| anyhow::anyhow!("invalid trusted_proxies: {e}"))?;
+
         if cfg.web_dir.is_none() {
             let candidates = [
                 PathBuf::from("crates/jf-web/dist"),
@@ -123,6 +137,11 @@ impl ServerConfig {
         }
 
         Ok(cfg)
+    }
+
+    pub fn parsed_trusted_proxies(&self) -> anyhow::Result<jf_api::client_ip::TrustedProxies> {
+        jf_api::client_ip::TrustedProxies::parse(&self.trusted_proxies)
+            .map_err(|e| anyhow::anyhow!("invalid trusted_proxies: {e}"))
     }
 
     pub fn parsed_hwaccel(&self) -> HwAccel {

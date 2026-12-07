@@ -52,7 +52,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.tmdb_api_key.clone(),
     )
     .with_media_dir(cfg.media_dir.clone())
-    .with_dlna_enabled(cfg.enable_dlna);
+    .with_dlna_enabled(cfg.enable_dlna)
+    .with_trusted_proxies(cfg.parsed_trusted_proxies()?);
 
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);
@@ -86,7 +87,10 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let cleanup_state = state.clone();
-    axum::serve(listener, app)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("shutting down Jellyfin Rust server");

@@ -1,9 +1,9 @@
 pub mod header;
+pub mod limiter;
 pub mod password;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use jf_db::{Db, SessionRow, UserRow};
@@ -13,65 +13,14 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 
 pub use header::{parse_auth_header, ClientAuthInfo};
+pub use limiter::LoginLimiter;
 pub use password::{hash_password, verify_password};
 
 /// Idle session expiration window (30 days).
 const SESSION_IDLE_TTL_SECS: i64 = 30 * 24 * 3600;
-/// Maximum failed login attempts per username within the rate-limit window.
-const LOGIN_MAX_FAILURES: u32 = 10;
-const LOGIN_WINDOW: Duration = Duration::from_secs(60);
-
 fn argon2_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
-}
-
-/// Maximum entries retained in the in-memory login rate limiter.
-const LOGIN_RATE_LIMIT_MAX_ENTRIES: usize = 10_000;
-
-fn login_rate_limiter() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
-    static LIMITER: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
-    LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn check_login_rate_limit(key_hash: &str) -> Result<(), AuthError> {
-    let map = login_rate_limiter().lock().unwrap();
-    let now = Instant::now();
-    if let Some((count, start)) = map.get(key_hash) {
-        if now.duration_since(*start) <= LOGIN_WINDOW && *count >= LOGIN_MAX_FAILURES {
-            return Err(AuthError::InvalidCredentials);
-        }
-    }
-    Ok(())
-}
-
-fn record_login_failure(key_hash: &str) {
-    let mut map = login_rate_limiter().lock().unwrap();
-    let now = Instant::now();
-    if map.len() >= 1024 {
-        map.retain(|_, (_, start)| now.duration_since(*start) <= LOGIN_WINDOW);
-    }
-    if map.len() >= LOGIN_RATE_LIMIT_MAX_ENTRIES && !map.contains_key(key_hash) {
-        // Evict oldest entry to keep memory strictly bounded
-        if let Some(oldest_key) = map
-            .iter()
-            .min_by_key(|(_, (_, start))| *start)
-            .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_key);
-        }
-    }
-    let entry = map.entry(key_hash.to_string()).or_insert((0, now));
-    if now.duration_since(entry.1) > LOGIN_WINDOW {
-        *entry = (1, now);
-    } else {
-        entry.0 = entry.0.saturating_add(1);
-    }
-}
-
-fn clear_login_failures(key_hash: &str) {
-    let mut map = login_rate_limiter().lock().unwrap();
-    map.remove(key_hash);
 }
 
 /// Computes a SHA-256 hex digest of a bearer token for safe storage in SQLite.
@@ -111,6 +60,8 @@ pub enum AuthError {
     UserDisabled,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("too many login attempts; retry in {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
     #[error("password error: {0}")]
     Password(#[from] password::PasswordError),
     #[error("database error: {0}")]
@@ -139,25 +90,31 @@ pub async fn authenticate_by_name(
     username: &str,
     password: &str,
     client_info: &ClientAuthInfo,
+    limiter: &LoginLimiter,
+    client_ip: IpAddr,
+    client_is_local: bool,
 ) -> Result<(UserRow, SessionRow), AuthError> {
-    let rl_key = hash_token(&username.trim().to_ascii_lowercase());
-    check_login_rate_limit(&rl_key)?;
+    // `client_is_local` is consumed by later hardening (local-network policy).
+    let _ = client_is_local;
+    // Count the attempt before any work so concurrent bursts cannot overshoot.
+    let ticket = limiter
+        .try_begin(username, client_ip)
+        .map_err(|r| AuthError::RateLimited {
+            retry_after_secs: r.retry_after_secs,
+        })?;
 
     let Some(user) = db.get_user_by_name(username).await? else {
-        record_login_failure(&rl_key);
         return Err(AuthError::InvalidCredentials);
     };
 
     // Verify password BEFORE checking `is_disabled` to avoid username/disabled enumeration
     if !verify_password_async(password.to_string(), user.password_hash.clone()).await {
-        record_login_failure(&rl_key);
         return Err(AuthError::InvalidCredentials);
     }
     if user.is_disabled {
-        record_login_failure(&rl_key);
         return Err(AuthError::InvalidCredentials);
     }
-    clear_login_failures(&rl_key);
+    ticket.succeed();
 
     db.update_user_login(&user.id).await?;
     let raw_token = generate_token();
