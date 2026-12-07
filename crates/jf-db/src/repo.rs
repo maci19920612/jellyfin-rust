@@ -94,6 +94,23 @@ impl Db {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
+    /// Inserts `user` only if no admin exists yet, in a single statement so
+    /// concurrent callers cannot both succeed. Returns true if a row was inserted.
+    pub async fn create_first_admin(&self, user: &UserRow) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "INSERT INTO users (id, name, password_hash, is_admin, is_disabled, created_at)
+             SELECT ?, ?, ?, 1, 0, ?
+             WHERE NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)",
+        )
+        .bind(&user.id)
+        .bind(&user.name)
+        .bind(&user.password_hash)
+        .bind(&user.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn get_user_by_id(&self, id: &str) -> Result<Option<UserRow>, sqlx::Error> {
         sqlx::query_as::<_, UserRow>("SELECT * FROM users WHERE id = ?")
             .bind(normalize_id(id))

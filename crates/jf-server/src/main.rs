@@ -44,6 +44,19 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "plugin discovery failed"),
     }
 
+    let setup_token = if db.is_startup_wizard_completed().await? {
+        None
+    } else {
+        let token = jf_auth::generate_token();
+        warn!("Setup token (needed to run the setup wizard from another device): {token}");
+        warn!(
+            "A reverse proxy or tunnel on this machine must send X-Forwarded-For: without it, \
+             every client it forwards counts as local and can run the setup wizard \
+             without the token"
+        );
+        Some(token)
+    };
+
     let hwaccel = cfg.parsed_hwaccel();
     let state = AppState::with_options(
         db,
@@ -53,7 +66,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_media_dir(cfg.media_dir.clone())
     .with_dlna_enabled(cfg.enable_dlna)
-    .with_trusted_proxies(cfg.parsed_trusted_proxies()?);
+    .with_trusted_proxies(cfg.parsed_trusted_proxies()?)
+    .with_setup_token(setup_token);
 
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);

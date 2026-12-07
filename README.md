@@ -163,6 +163,8 @@ enable_dlna = false
 # trusted_proxies = "192.0.2.7, 2001:db8::7"
 ```
 
+**Setup token.** While the setup wizard has not been completed, the server generates a random setup token at startup and logs it once at WARN level (`Setup token (needed to run the setup wizard from another device): ...`). Running the wizard from the same machine needs no token. From any other device, including through a reverse proxy, the wizard asks for the token (sent as the `X-Jellyfin-Setup-Token` header). A new token is generated on each start until setup is completed, and completing setup requires that the administrator account exists. In Docker, read it with `docker compose logs`. "The same machine" means a loopback connection without an `X-Forwarded-For`, `X-Real-IP` or `Forwarded` header. A reverse proxy or tunnel on the same machine that adds none of these (nginx `proxy_pass` without `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, HAProxy without `option forwardfor`, `ssh -R`, socat, stunnel) makes every client it forwards look local, so they can run the wizard without the token. Make such a proxy send `X-Forwarded-For`, or complete setup before exposing the server through it.
+
 **Reverse proxies and login limits.** Login attempts are rate limited per client IP. Behind a reverse proxy on another host or container, list its address in `trusted_proxies`, otherwise every client appears to come from the proxy and shares one login limit. With Docker Desktop port publishing, all clients can arrive from a single gateway address, so the per-IP login limits then apply to everyone together.
 
 Run with:

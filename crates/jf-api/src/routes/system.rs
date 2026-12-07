@@ -8,6 +8,7 @@ use jf_db::ActivityLogRow;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::client_ip::ClientIp;
 use crate::dto::{BrandingOptions, PublicSystemInfo, QueryResult, SystemInfo};
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
@@ -104,6 +105,7 @@ async fn system_storage_info(
 
 async fn public_system_info(
     State(state): State<AppState>,
+    client: ClientIp,
 ) -> Result<Json<PublicSystemInfo>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let server_name = state
@@ -121,6 +123,7 @@ async fn public_system_info(
         operating_system: std::env::consts::OS.to_string(),
         id: server_id,
         startup_wizard_completed: completed,
+        setup_token_required: !completed && !client.is_local,
     }))
 }
 
