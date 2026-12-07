@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HOST="${JF_HOST:-127.0.0.1}"
+HOST="${JF_HOST:-0.0.0.0}"
 PORT="${JF_PORT:-8096}"
 APP_DATA_DIR="${JF_APP_DATA_DIR:-${JF_DATA_DIR:-$ROOT_DIR/app_data}}"
 MEDIA_DIR="${JF_MEDIA_DIR:-$HOME/Downloads}"
@@ -18,6 +18,7 @@ Options:
                                   [default: \$JF_APP_DATA_DIR or \$ROOT_DIR/app_data]
   --media, --media-dir <path>     Read-only media volume exposed to the library folder chooser
                                   [default: \$JF_MEDIA_DIR or \$HOME/Downloads]
+  --host <addr>                   Bind host address [default: \$JF_HOST or 0.0.0.0]
   --port <port>                   HTTP listen port [default: \$JF_PORT or 8096]
   --hwaccel <mode>                Hardware accel (videotoolbox|vaapi|nvenc|qsv|none)
                                   [default: \$JF_HWACCEL or videotoolbox]
@@ -33,6 +34,10 @@ while [ $# -gt 0 ]; do
       ;;
     --media|--media-dir)
       MEDIA_DIR="$2"
+      shift 2
+      ;;
+    --host)
+      HOST="$2"
       shift 2
       ;;
     --port)
@@ -115,5 +120,14 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 
-echo "==> Jellyfin Rust is ready at http://${HOST}:${PORT}/web/index.html"
+if [ "$HOST" = "0.0.0.0" ]; then
+  LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+  echo "==> Jellyfin Rust is ready at:"
+  echo "    Local:   http://127.0.0.1:${PORT}/web/index.html"
+  if [ -n "$LAN_IP" ]; then
+    echo "    Network: http://${LAN_IP}:${PORT}/web/index.html"
+  fi
+else
+  echo "==> Jellyfin Rust is ready at http://${HOST}:${PORT}/web/index.html"
+fi
 wait "$SERVER_PID"
