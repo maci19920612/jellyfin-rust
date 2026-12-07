@@ -338,7 +338,7 @@ async fn build_views(
     let items: Vec<BaseItemDto> = libs
         .iter()
         .filter(|l| access.as_ref().is_none_or(|a| a.allows_library(&l.id)))
-        .map(|l| BaseItemDto::from_library_view(l, &server_id))
+        .map(|l| BaseItemDto::from_library_view(l, &server_id, user.is_admin))
         .collect();
     let total = items.len() as i64;
     Ok(Json(QueryResult {

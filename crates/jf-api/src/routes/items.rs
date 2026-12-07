@@ -156,6 +156,7 @@ fn split_csv(val: Option<String>) -> Vec<String> {
 pub async fn hydrate_items(
     state: &AppState,
     user_id: &str,
+    include_paths: bool,
     rows: &[ItemRow],
 ) -> Result<Vec<BaseItemDto>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
@@ -171,7 +172,7 @@ pub async fn hydrate_items(
                 .get(&row.id)
                 .cloned()
                 .unwrap_or_else(|| jf_db::UserItemDataRow::empty(user_id.to_string(), row.id.clone()));
-            BaseItemDto::from_item(row, &server_id, imgs, Some(&ud))
+            BaseItemDto::from_item(row, &server_id, imgs, Some(&ud), include_paths)
         })
         .collect();
     Ok(dtos)
@@ -217,7 +218,7 @@ async fn run_item_query(
     };
 
     let (rows, total) = state.db.query_items(&query).await?;
-    let items = hydrate_items(state, &user.id, &rows).await?;
+    let items = hydrate_items(state, &user.id, user.is_admin, &rows).await?;
 
     Ok(Json(QueryResult {
         items,
@@ -274,7 +275,7 @@ async fn similar_items(
         .take(limit as usize)
         .collect();
     let total = filtered.len() as i64;
-    let items = hydrate_items(&state, &auth.user.id, &filtered).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &filtered).await?;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,
@@ -294,7 +295,7 @@ async fn resume_items(
         .list_resume_items(&auth.user.id, limit, access.as_ref())
         .await?;
     let total = rows.len() as i64;
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,
@@ -315,7 +316,7 @@ async fn resume_items_for_user(
         .list_resume_items(&auth.user.id, limit, access.as_ref())
         .await?;
     let total = rows.len() as i64;
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,
@@ -332,7 +333,7 @@ async fn fetch_single_item(
     if let Some(lib) = state.db.get_library_by_id(item_id).await?
         && ItemAccess::for_user(user).is_none_or(|a| a.allows_library(&lib.id))
     {
-        return Ok(Json(BaseItemDto::from_library_view(&lib, &server_id)));
+        return Ok(Json(BaseItemDto::from_library_view(&lib, &server_id, user.is_admin)));
     }
     let item = state.get_accessible_item(user, item_id).await?;
     let imgs = state.db.get_item_images(&item.id).await?;
@@ -342,6 +343,7 @@ async fn fetch_single_item(
         &server_id,
         Some(&imgs),
         Some(&ud),
+        user.is_admin,
     )))
 }
 
@@ -387,7 +389,7 @@ async fn latest_items(
         .db
         .get_latest_items(params.parent_id.as_deref(), &include, limit, access.as_ref())
         .await?;
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     Ok(Json(items))
 }
 
@@ -557,7 +559,7 @@ async fn list_artists(
             ..Default::default()
         })
         .await?;
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,
@@ -779,7 +781,7 @@ async fn get_playlist_items(
     }
     let rows = state.db.get_items_by_ids(&pl.item_ids()).await?;
     let rows = state.filter_accessible(&auth.user, rows).await?;
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     let total = items.len() as i64;
     Ok(Json(QueryResult {
         items,

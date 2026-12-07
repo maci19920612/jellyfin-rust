@@ -3,6 +3,7 @@ pub mod images;
 pub mod items;
 pub mod library;
 pub mod livetv;
+pub mod livetv_proxy;
 pub mod metadata;
 pub mod playback;
 pub mod plugins;

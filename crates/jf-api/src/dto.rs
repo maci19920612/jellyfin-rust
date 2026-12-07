@@ -241,6 +241,7 @@ impl UserItemDataDto {
 pub struct MediaSourceInfoDto {
     pub protocol: String,
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(rename = "Type")]
     pub source_type: String,
@@ -368,6 +369,7 @@ impl BaseItemDto {
         server_id: &str,
         images: Option<&[ItemImageRow]>,
         user_data: Option<&UserItemDataRow>,
+        include_paths: bool,
     ) -> Self {
         let is_folder = matches!(
             row.item_type.as_str(),
@@ -394,7 +396,11 @@ impl BaseItemDto {
 
         let parsed_streams = row.media_streams();
         let media_sources = if !is_folder && row.path.is_some() {
-            vec![build_media_source_with_streams(row, parsed_streams.clone())]
+            vec![build_media_source_with_streams(
+                row,
+                parsed_streams.clone(),
+                include_paths,
+            )]
         } else {
             vec![]
         };
@@ -406,7 +412,7 @@ impl BaseItemDto {
             sort_name: row.sort_name.clone(),
             original_title: row.original_title.clone(),
             overview: row.overview.clone(),
-            path: row.path.clone(),
+            path: include_paths.then(|| row.path.clone()).flatten(),
             container: row.container.clone(),
             production_year: row.production_year,
             premiere_date: row.premiere_date.clone(),
@@ -439,7 +445,7 @@ impl BaseItemDto {
         }
     }
 
-    pub fn from_library_view(lib: &LibraryRow, server_id: &str) -> Self {
+    pub fn from_library_view(lib: &LibraryRow, server_id: &str, include_paths: bool) -> Self {
         Self {
             name: lib.name.clone(),
             server_id: server_id.to_string(),
@@ -447,7 +453,7 @@ impl BaseItemDto {
             sort_name: lib.name.to_ascii_lowercase(),
             original_title: None,
             overview: None,
-            path: lib.paths().into_iter().next(),
+            path: include_paths.then(|| lib.paths().into_iter().next()).flatten(),
             container: None,
             production_year: None,
             premiere_date: None,
@@ -481,13 +487,14 @@ impl BaseItemDto {
     }
 }
 
-pub fn build_media_source(row: &ItemRow) -> MediaSourceInfoDto {
-    build_media_source_with_streams(row, row.media_streams())
+pub fn build_media_source(row: &ItemRow, include_paths: bool) -> MediaSourceInfoDto {
+    build_media_source_with_streams(row, row.media_streams(), include_paths)
 }
 
 fn build_media_source_with_streams(
     row: &ItemRow,
     mut media_streams: Vec<MediaStreamInfo>,
+    include_paths: bool,
 ) -> MediaSourceInfoDto {
     let is_audio = row.item_type == "Audio";
     let stream_url = if is_audio {
@@ -535,7 +542,7 @@ fn build_media_source_with_streams(
     MediaSourceInfoDto {
         protocol: "File".to_string(),
         id: row.id.clone(),
-        path: row.path.clone(),
+        path: include_paths.then(|| row.path.clone()).flatten(),
         source_type: "Default".to_string(),
         container: row.container.clone(),
         size: row.size_bytes,

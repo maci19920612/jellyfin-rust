@@ -45,7 +45,7 @@ async fn get_seasons(
             ..Default::default()
         })
         .await?;
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,
@@ -78,7 +78,7 @@ async fn get_episodes(
         total = rows.len() as i64;
     }
 
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,
@@ -103,7 +103,7 @@ async fn next_up(
             ..Default::default()
         })
         .await?;
-    let items = hydrate_items(&state, &auth.user.id, &rows).await?;
+    let items = hydrate_items(&state, &auth.user.id, auth.user.is_admin, &rows).await?;
     Ok(Json(QueryResult {
         items,
         total_record_count: total,

@@ -688,3 +688,243 @@ async fn admin_sees_everything() {
         get_json(&h, &fx.admin_tok, &format!("/Users/{}/Items/{id}", fx.admin_id)).await;
     }
 }
+
+#[tokio::test]
+async fn path_hidden_from_non_admin() {
+    let h = TestHarness::new("access_path_hidden").await;
+    let fx = setup_fixture(&h).await;
+    let (uid, tok) = restricted_user(&h, &fx, json!({})).await;
+
+    // Item DTO and its embedded media sources.
+    let item = get_json(&h, &tok, &format!("/Users/{uid}/Items/{MOVIE}")).await;
+    assert!(item.get("Path").is_none(), "Path leaked: {item}");
+    assert!(!item["MediaSources"].as_array().unwrap().is_empty());
+    assert!(item["MediaSources"][0].get("Path").is_none());
+    let list = get_json(&h, &tok, "/Items?Recursive=true&IncludeItemTypes=Movie").await;
+    for it in list["Items"].as_array().unwrap() {
+        assert!(it.get("Path").is_none(), "Path leaked in list: {it}");
+        for ms in it["MediaSources"].as_array().into_iter().flatten() {
+            assert!(ms.get("Path").is_none());
+        }
+    }
+    // Library views do not expose the library location either.
+    let views = get_json(&h, &tok, "/UserViews").await;
+    for v in views["Items"].as_array().unwrap() {
+        assert!(v.get("Path").is_none(), "library path leaked: {v}");
+    }
+
+    // PlaybackInfo media sources.
+    let (st, info) = h
+        .json_req(Method::POST, &format!("/Items/{MOVIE}/PlaybackInfo"), Some(&tok), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{info}");
+    let ms = &info["MediaSources"][0];
+    assert!(ms.is_object());
+    assert!(ms.get("Path").is_none(), "Path leaked: {ms}");
+
+    // Admin still gets paths.
+    let item = get_json(&h, &fx.admin_tok, &format!("/Users/{}/Items/{MOVIE}", fx.admin_id)).await;
+    assert!(item["Path"].as_str().unwrap().ends_with("movie.mkv"));
+    assert!(item["MediaSources"][0]["Path"].as_str().unwrap().ends_with("movie.mkv"));
+    let (_, info) = h
+        .json_req(
+            Method::POST,
+            &format!("/Items/{MOVIE}/PlaybackInfo"),
+            Some(&fx.admin_tok),
+            None,
+        )
+        .await;
+    assert!(info["MediaSources"][0]["Path"].as_str().unwrap().ends_with("movie.mkv"));
+}
+
+/// Serves `b"TSDATA"` as video/mp2t on an ephemeral loopback port.
+async fn spawn_ts_server() -> std::net::SocketAddr {
+    let app = axum::Router::new().route(
+        "/live.ts",
+        axum::routing::get(|| async { ([("content-type", "video/mp2t")], "TSDATA") }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+async fn add_channel(h: &TestHarness, id: &str, url: &str) {
+    let tuner = h
+        .state
+        .db
+        .create_tuner_host("m3u", "http://example.invalid/p.m3u", None)
+        .await
+        .unwrap();
+    let ch = jf_db::LiveTvChannelRow {
+        id: id.to_string(),
+        tuner_host_id: tuner.id.clone(),
+        name: "Chan".into(),
+        channel_number: Some("1".into()),
+        stream_url: url.to_string(),
+        logo_url: None,
+        group_title: None,
+        tvg_id: None,
+    };
+    h.state.db.replace_channels_for_tuner(&tuner.id, &[ch]).await.unwrap();
+}
+
+async fn raw_get(h: &TestHarness, tok: &str, uri: &str) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+    let req = Request::builder()
+        .uri(uri)
+        .header("X-Emby-Token", tok)
+        .body(Body::empty())
+        .unwrap();
+    h.send(req).await
+}
+
+#[tokio::test]
+async fn livetv_stream_url_hidden_and_proxied() {
+    let h = TestHarness::new("access_livetv_proxy").await;
+    let fx = setup_fixture(&h).await;
+    let (_uid, tok) = restricted_user(&h, &fx, json!({})).await;
+    let addr = spawn_ts_server().await;
+    let real = format!("http://{addr}/live.ts");
+    add_channel(&h, "chan0000001", &real).await;
+
+    let list = get_json(&h, &tok, "/LiveTv/Channels").await;
+    assert_eq!(list["Items"][0]["StreamUrl"], json!("/LiveTv/Channels/chan0000001/stream"));
+    let one = get_json(&h, &tok, "/LiveTv/Channels/chan0000001").await;
+    assert_eq!(one["StreamUrl"], json!("/LiveTv/Channels/chan0000001/stream"));
+
+    let (st, headers, body) = raw_get(&h, &tok, "/LiveTv/Channels/chan0000001/stream").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"TSDATA");
+    assert_eq!(headers["content-type"], "video/mp2t");
+    assert_eq!(headers["cache-control"], "no-store");
+
+    let list = get_json(&h, &fx.admin_tok, "/LiveTv/Channels").await;
+    assert_eq!(list["Items"][0]["StreamUrl"], json!(real));
+    let one = get_json(&h, &fx.admin_tok, "/LiveTv/Channels/chan0000001").await;
+    assert_eq!(one["StreamUrl"], json!(real));
+}
+
+#[tokio::test]
+async fn livetv_proxy_rejects_link_local() {
+    let h = TestHarness::new("access_livetv_linklocal").await;
+    let fx = setup_fixture(&h).await;
+    add_channel(&h, "chan0000002", "http://169.254.169.254/latest/").await;
+    let st = get_status(&h, &fx.admin_tok, "/LiveTv/Channels/chan0000002/stream").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn livetv_proxy_rejects_non_http() {
+    let h = TestHarness::new("access_livetv_nonhttp").await;
+    let fx = setup_fixture(&h).await;
+    add_channel(&h, "chan0000003", "file:///etc/passwd").await;
+    let st = get_status(&h, &fx.admin_tok, "/LiveTv/Channels/chan0000003/stream").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn livetv_proxy_resolves_hostname() {
+    let h = TestHarness::new("access_livetv_hostname").await;
+    let fx = setup_fixture(&h).await;
+    let (_uid, tok) = restricted_user(&h, &fx, json!({})).await;
+    let addr = spawn_ts_server().await;
+    add_channel(&h, "chan0000004", &format!("http://localhost:{}/live.ts", addr.port())).await;
+    let (st, _, body) = raw_get(&h, &tok, "/LiveTv/Channels/chan0000004/stream").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, b"TSDATA");
+}
+
+/// Collects every log event (message and fields) emitted on this thread while installed.
+#[derive(Clone, Default)]
+struct LogCapture(std::sync::Arc<std::sync::Mutex<String>>);
+
+impl LogCapture {
+    fn text(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct FieldWriter<'a>(&'a mut String);
+
+impl tracing::field::Visit for FieldWriter<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={:?} ", field.name(), value));
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut FieldWriter(&mut self.0.lock().unwrap()));
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut FieldWriter(&mut self.0.lock().unwrap()));
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut log = self.0.lock().unwrap();
+        event.record(&mut FieldWriter(&mut log));
+        log.push('\n');
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn livetv_proxy_logs_never_contain_the_upstream_url() {
+    let capture = LogCapture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let h = TestHarness::new("access_livetv_log_url").await;
+    let fx = setup_fixture(&h).await;
+
+    // Unreachable upstream: reqwest's error names the URL, with any token in its query.
+    add_channel(&h, "chan0000006", "http://user:s3cret@127.0.0.1:1/live.ts?token=t0ken").await;
+    let st = get_status(&h, &fx.admin_tok, "/LiveTv/Channels/chan0000006/stream").await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+
+    let log = capture.text();
+    assert!(log.contains("live tv upstream request failed"), "{log}");
+    assert!(!log.contains("s3cret") && !log.contains("t0ken"), "{log}");
+}
+
+#[tokio::test]
+async fn livetv_recording_paths_hidden_from_non_admin() {
+    let h = TestHarness::new("access_livetv_rec_paths").await;
+    let fx = setup_fixture(&h).await;
+    let (_uid, tok) = restricted_user(&h, &fx, json!({})).await;
+    add_channel(&h, "chan0000005", "http://127.0.0.1:1/x").await;
+    let pool = h.state.db.pool();
+    sqlx::query(
+        "INSERT INTO live_tv_recordings (id, channel_id, name, path, start_date, end_date, status)
+         VALUES ('rec1', 'chan0000005', 'Show', '/srv/rec/show.ts', '2026-01-01T00:00:00Z', NULL, 'Done')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let timer = h
+        .state
+        .db
+        .create_live_tv_timer("chan0000005", None, "T", "2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE live_tv_timers SET recording_path = '/srv/rec/t.ts' WHERE id = ?")
+        .bind(&timer.id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let rec = get_json(&h, &tok, "/LiveTv/Recordings").await;
+    assert_eq!(rec["Items"][0]["Path"], json!(""));
+    let tim = get_json(&h, &tok, "/LiveTv/Timers").await;
+    assert!(tim["Items"][0]["RecordingPath"].is_null());
+
+    let rec = get_json(&h, &fx.admin_tok, "/LiveTv/Recordings").await;
+    assert_eq!(rec["Items"][0]["Path"], json!("/srv/rec/show.ts"));
+    let tim = get_json(&h, &fx.admin_tok, "/LiveTv/Timers").await;
+    assert_eq!(tim["Items"][0]["RecordingPath"], json!("/srv/rec/t.ts"));
+}

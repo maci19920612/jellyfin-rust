@@ -23,6 +23,10 @@ pub fn routes() -> Router<AppState> {
         .route("/LiveTv/ListingProviders", post(add_epg_provider))
         .route("/LiveTv/Channels", get(list_channels))
         .route("/LiveTv/Channels/{channel_id}", get(get_channel))
+        .route(
+            "/LiveTv/Channels/{channel_id}/stream",
+            get(super::livetv_proxy::stream_channel),
+        )
         .route("/LiveTv/Programs", get(list_programs).post(list_programs))
         .route("/LiveTv/Timers", get(list_timers).post(create_timer))
         .route("/LiveTv/Timers/{timer_id}", delete(delete_timer))
@@ -236,11 +240,26 @@ async fn add_epg_provider(
     ))
 }
 
+/// Only administrators see the real upstream URL (it can embed provider
+/// credentials); everyone else gets the proxied path.
+fn present_channel(mut ch: LiveTvChannelRow, is_admin: bool) -> LiveTvChannelRow {
+    if !is_admin {
+        ch.stream_url = format!("/LiveTv/Channels/{}/stream", ch.id);
+    }
+    ch
+}
+
 async fn list_channels(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<LiveTvChannelRow>>, ApiError> {
-    let items = state.db.list_live_tv_channels().await?;
+    let items: Vec<LiveTvChannelRow> = state
+        .db
+        .list_live_tv_channels()
+        .await?
+        .into_iter()
+        .map(|ch| present_channel(ch, auth.user.is_admin))
+        .collect();
     let total = items.len() as i64;
     Ok(Json(QueryResult {
         items,
@@ -250,7 +269,7 @@ async fn list_channels(
 }
 
 async fn get_channel(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(channel_id): Path<String>,
 ) -> Result<Json<LiveTvChannelRow>, ApiError> {
@@ -259,7 +278,7 @@ async fn get_channel(
         .get_live_tv_channel(&channel_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Channel {channel_id} not found")))?;
-    Ok(Json(ch))
+    Ok(Json(present_channel(ch, auth.user.is_admin)))
 }
 
 async fn list_programs(
@@ -282,10 +301,15 @@ async fn list_programs(
 }
 
 async fn list_timers(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<LiveTvTimerRow>>, ApiError> {
-    let items = state.db.list_live_tv_timers().await?;
+    let mut items = state.db.list_live_tv_timers().await?;
+    if !auth.user.is_admin {
+        for t in &mut items {
+            t.recording_path = None;
+        }
+    }
     let total = items.len() as i64;
     Ok(Json(QueryResult {
         items,
@@ -328,10 +352,15 @@ async fn delete_timer(
 }
 
 async fn list_recordings(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<LiveTvRecordingRow>>, ApiError> {
-    let items = state.db.list_live_tv_recordings().await?;
+    let mut items = state.db.list_live_tv_recordings().await?;
+    if !auth.user.is_admin {
+        for r in &mut items {
+            r.path = String::new();
+        }
+    }
     let total = items.len() as i64;
     Ok(Json(QueryResult {
         items,

@@ -82,7 +82,7 @@ async fn playback_info(
     let item = state.get_accessible_item(&auth.user, &item_id).await?;
 
     let media_sources = if item.path.is_some() {
-        vec![build_media_source(&item)]
+        vec![build_media_source(&item, auth.user.is_admin)]
     } else {
         vec![]
     };
