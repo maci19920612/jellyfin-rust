@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use jf_media::{HwAccel, TranscodeLimits};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,21 @@ pub struct CliArgs {
     /// Most GiB the transcode directory may hold
     #[arg(long, env = "JF_MAX_TRANSCODE_DIR_GB")]
     pub max_transcode_dir_gb: Option<u64>,
+
+    /// Where FFmpeg decoding runs: process (a worker process per job) or in-process
+    #[arg(long, env = "JF_MEDIA_ISOLATION", value_enum)]
+    pub media_isolation: Option<MediaIsolation>,
+}
+
+/// Where probing, thumbnails, image resizing, subtitle extraction and transcoding run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaIsolation {
+    /// A fresh worker process per job, so a decoder crash or exploit stays out of the server.
+    #[default]
+    Process,
+    /// Inside the server process.
+    InProcess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +103,8 @@ pub struct ServerConfig {
     pub transcode_idle_secs: u64,
     /// Most GiB the transcode directory may hold.
     pub max_transcode_dir_gb: u64,
+    /// Where FFmpeg decoding runs.
+    pub media_isolation: MediaIsolation,
 }
 
 impl Default for ServerConfig {
@@ -110,6 +127,7 @@ impl Default for ServerConfig {
             max_transcodes: TranscodeLimits::default().global,
             transcode_idle_secs: TranscodeLimits::default().idle_timeout.as_secs(),
             max_transcode_dir_gb: TranscodeLimits::default().max_dir_bytes / GIB,
+            media_isolation: MediaIsolation::default(),
         }
     }
 }
@@ -172,6 +190,9 @@ impl ServerConfig {
         if cfg.transcode_idle_secs == 0 || cfg.max_transcode_dir_gb == 0 {
             anyhow::bail!("transcode_idle_secs and max_transcode_dir_gb must be at least 1");
         }
+        if let Some(mode) = args.media_isolation {
+            cfg.media_isolation = mode;
+        }
 
         if cfg.web_dir.is_none() {
             let candidates = [
@@ -212,4 +233,25 @@ impl ServerConfig {
 fn load_toml(path: &Path) -> anyhow::Result<ServerConfig> {
     let raw = std::fs::read_to_string(path)?;
     Ok(toml::from_str(&raw)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_isolation_defaults_to_process_and_parses_both_modes() {
+        assert_eq!(ServerConfig::default().media_isolation, MediaIsolation::Process);
+
+        let args =
+            CliArgs::try_parse_from(["jf-server", "--media-isolation", "in-process"]).unwrap();
+        assert_eq!(args.media_isolation, Some(MediaIsolation::InProcess));
+        assert!(CliArgs::try_parse_from(["jf-server", "--media-isolation", "none"]).is_err());
+
+        let cfg: ServerConfig = toml::from_str("media_isolation = \"in-process\"").unwrap();
+        assert_eq!(cfg.media_isolation, MediaIsolation::InProcess);
+        let cfg: ServerConfig = toml::from_str("media_isolation = \"process\"").unwrap();
+        assert_eq!(cfg.media_isolation, MediaIsolation::Process);
+        assert!(toml::from_str::<ServerConfig>("media_isolation = \"sandbox\"").is_err());
+    }
 }

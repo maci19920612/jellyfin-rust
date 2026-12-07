@@ -79,6 +79,10 @@ fn transcode_error(e: TranscodeError) -> ApiError {
         TranscodeError::Busy => ApiError::ServiceUnavailable(
             "All transcode slots are busy, try again shortly".to_string(),
         ),
+        // A 404 makes the player restart with a new play session.
+        TranscodeError::JobFailed => ApiError::NotFound(
+            "The transcode of this play session failed, start a new one".to_string(),
+        ),
         other => ApiError::Internal(anyhow::anyhow!(other)),
     }
 }
@@ -305,7 +309,8 @@ async fn hls_file(
         state
             .transcode
             .note_segment_request(&play_session_id, index)
-            .await;
+            .await
+            .map_err(transcode_error)?;
     }
     let file_path = state
         .transcode

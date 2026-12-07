@@ -192,6 +192,17 @@ pub async fn resolve_actual_start_secs(media_path: &Path, requested_start_secs: 
         return 0.0;
     }
     let path_buf = media_path.to_path_buf();
+    if let Some(exe) = crate::worker::worker_executable() {
+        let request = crate::worker::WorkerRequest::ResolveStart {
+            path: path_buf,
+            secs: requested_start_secs,
+        };
+        return crate::worker::run_for_result::<Option<f64>>(&exe, request)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(requested_start_secs);
+    }
     tokio::task::spawn_blocking(move || {
         resolve_actual_start_secs_sync(&path_buf, requested_start_secs)
     })
@@ -201,7 +212,7 @@ pub async fn resolve_actual_start_secs(media_path: &Path, requested_start_secs: 
     .unwrap_or(requested_start_secs)
 }
 
-fn resolve_actual_start_secs_sync(media_path: &Path, requested_start_secs: f64) -> Option<f64> {
+pub(crate) fn resolve_actual_start_secs_sync(media_path: &Path, requested_start_secs: f64) -> Option<f64> {
     ensure_ffmpeg_init();
     let mut ictx = crate::input::open_input(media_path).ok()?;
     let ts = (requested_start_secs * ffmpeg::ffi::AV_TIME_BASE as f64) as i64;
@@ -727,12 +738,21 @@ pub async fn extract_embedded_subtitle_vtt(
     stream_index: i32,
 ) -> Result<String, SubtitleError> {
     let path_buf = media_path.to_path_buf();
+    if let Some(exe) = crate::worker::worker_executable() {
+        let request = crate::worker::WorkerRequest::ExtractSubtitle {
+            path: path_buf,
+            stream_index,
+        };
+        return crate::worker::run_for_result(&exe, request)
+            .await
+            .map_err(SubtitleError::ExtractionFailed);
+    }
     tokio::task::spawn_blocking(move || extract_subtitle_sync(&path_buf, stream_index))
         .await
         .map_err(|e| SubtitleError::ExtractionFailed(e.to_string()))?
 }
 
-fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String, SubtitleError> {
+pub(crate) fn extract_subtitle_sync(media_path: &Path, stream_index: i32) -> Result<String, SubtitleError> {
     ensure_ffmpeg_init();
     let mut ictx = crate::input::open_input(media_path)
         .map_err(|e| SubtitleError::ExtractionFailed(e.to_string()))?;

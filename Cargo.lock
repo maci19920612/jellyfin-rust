@@ -1186,12 +1186,15 @@ dependencies = [
  "http",
  "jf-model",
  "jf-naming",
+ "libc",
  "mime_guess",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

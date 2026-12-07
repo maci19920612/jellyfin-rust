@@ -5,6 +5,7 @@ pub mod probe;
 pub mod stream;
 pub mod subtitles;
 pub mod transcode;
+pub mod worker;
 
 pub use keyframes::{extract_keyframes, KeyframeData};
 pub use limits::TranscodeLimits;

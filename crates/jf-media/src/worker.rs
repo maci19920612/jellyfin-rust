@@ -1,0 +1,384 @@
+//! Runs libav decoding in a separate worker process, a fresh one per job, so a crash or exploit
+//! in a demuxer or decoder hits that process instead of the server, which holds the database,
+//! the sessions and the API keys.
+//!
+//! Protocol: the host starts the worker (`jf-server __media-worker`, or `jf-media-worker` in
+//! tests) and writes one JSON [`WorkerRequest`] line to its stdin.
+//! - Result requests answer with one JSON line on stdout, `{"ok": <value>}` or
+//!   `{"err": "<message>"}`, and nothing else.
+//! - `Fmp4` writes the raw fMP4 stream to stdout.
+//! - `Hls` writes its playlist and segments into `out_dir` and exits 0, or 1 when the transcode
+//!   fails. While it runs, the host sends `pos <n>` lines with the highest segment the client
+//!   has requested, which the job is paced to. End of input stops the job.
+//!
+//! The worker logs to stderr, which the host forwards to tracing at debug. A job is cancelled
+//! by killing its worker. When [`worker_executable`] is `None`, jobs run in-process instead.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tracing::error;
+
+use crate::transcode::{HlsPacer, HlsParams, HwAccel};
+
+mod host;
+
+pub(crate) use host::{run_for_result, spawn_fmp4, spawn_hls, HlsJob, WorkerProcess};
+
+/// First argument that makes the server binary run as a media worker.
+pub const WORKER_ARG: &str = "__media-worker";
+
+/// A job for a worker process, sent as one JSON line on its stdin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "job", rename_all = "snake_case")]
+pub enum WorkerRequest {
+    Probe {
+        path: PathBuf,
+    },
+    Keyframes {
+        path: PathBuf,
+    },
+    Thumbnail {
+        media: PathBuf,
+        out: PathBuf,
+    },
+    ResizeImage {
+        src: PathBuf,
+        dst: PathBuf,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+        quality: Option<u8>,
+    },
+    ExtractSubtitle {
+        path: PathBuf,
+        stream_index: i32,
+    },
+    ResolveStart {
+        path: PathBuf,
+        secs: f64,
+    },
+    Hls {
+        input: PathBuf,
+        out_dir: PathBuf,
+        params: HlsParams,
+        /// How many segments the job may get ahead of the client's `pos`.
+        max_ahead_segments: u64,
+    },
+    Fmp4 {
+        input: PathBuf,
+        copy_video: bool,
+        hwaccel: HwAccel,
+        start_secs: Option<f64>,
+        max_height: Option<u32>,
+        video_bitrate: Option<u32>,
+        audio_stream_index: Option<usize>,
+    },
+}
+
+impl WorkerRequest {
+    /// Short name of the job, for logs.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Probe { .. } => "probe",
+            Self::Keyframes { .. } => "keyframes",
+            Self::Thumbnail { .. } => "thumbnail",
+            Self::ResizeImage { .. } => "resize_image",
+            Self::ExtractSubtitle { .. } => "extract_subtitle",
+            Self::ResolveStart { .. } => "resolve_start",
+            Self::Hls { .. } => "hls",
+            Self::Fmp4 { .. } => "fmp4",
+        }
+    }
+
+    /// The media file the job reads, and the file or directory it writes, if any.
+    pub fn paths(&self) -> (&Path, Option<&Path>) {
+        match self {
+            Self::Probe { path }
+            | Self::Keyframes { path }
+            | Self::ExtractSubtitle { path, .. }
+            | Self::ResolveStart { path, .. } => (path, None),
+            Self::Thumbnail { media, out } => (media, Some(out)),
+            Self::ResizeImage { src, dst, .. } => (src, Some(dst)),
+            Self::Hls { input, out_dir, .. } => (input, Some(out_dir)),
+            Self::Fmp4 { input, .. } => (input, None),
+        }
+    }
+
+    /// How long a result job may run before its worker is killed. Streams have no limit.
+    fn timeout(&self) -> Option<Duration> {
+        match self {
+            Self::Probe { .. } | Self::Keyframes { .. } | Self::ResolveStart { .. } => {
+                Some(Duration::from_secs(30))
+            }
+            Self::Thumbnail { .. } | Self::ResizeImage { .. } => Some(Duration::from_secs(60)),
+            // It reads through the whole file, which takes long on slow network storage.
+            Self::ExtractSubtitle { .. } => Some(Duration::from_secs(600)),
+            Self::Hls { .. } | Self::Fmp4 { .. } => None,
+        }
+    }
+}
+
+/// The answer of a result job: `{"ok": <value>}` or `{"err": "<message>"}`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WorkerResponse<T> {
+    Ok(T),
+    Err(String),
+}
+
+/// The line that tells an HLS worker the client has requested segment `segment`.
+fn pos_line(segment: u64) -> String {
+    format!("pos {segment}\n")
+}
+
+fn parse_pos_line(line: &str) -> Option<u64> {
+    line.strip_prefix("pos ")?.trim().parse().ok()
+}
+
+static WORKER_EXE: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Sets the executable that runs media jobs as `<exe> __media-worker`. `None` (the default)
+/// runs them in-process.
+pub fn set_worker_executable(exe: Option<PathBuf>) {
+    *WORKER_EXE.write().unwrap_or_else(|e| e.into_inner()) = exe;
+}
+
+/// The executable media jobs run in, or `None` when they run in-process.
+pub fn worker_executable() -> Option<PathBuf> {
+    WORKER_EXE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Entry point of a worker process: reads one request from stdin, runs it and returns the exit
+/// code (0 done, 1 the job failed, 2 no valid request).
+pub fn worker_main() -> i32 {
+    init_logging();
+    let request = match read_request() {
+        Ok(request) => request,
+        Err(e) => {
+            error!(error = %e, "media worker got no valid request");
+            return 2;
+        }
+    };
+    crash_hook();
+    // The request is known and no media has been opened yet: the place to restrict this
+    // process, with a policy built from `request.paths()`.
+    run(request)
+}
+
+/// Logs to stderr, filtered by `RUST_LOG`, so stdout carries only the job's output.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .try_init();
+}
+
+fn read_request() -> Result<WorkerRequest, String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
+/// Test hook: in debug builds, `JF_MEDIA_WORKER_TEST_CRASH=1` makes the worker abort once it
+/// has read its request.
+fn crash_hook() {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("JF_MEDIA_WORKER_TEST_CRASH").is_some_and(|v| v == "1") {
+        std::process::abort();
+    }
+}
+
+fn run(request: WorkerRequest) -> i32 {
+    match request {
+        WorkerRequest::Probe { path } => respond(Ok(crate::probe::probe_file_sync(&path))),
+        WorkerRequest::Keyframes { path } => {
+            respond(Ok(crate::keyframes::extract_keyframes_sync(&path)))
+        }
+        WorkerRequest::Thumbnail { media, out } => {
+            respond(Ok(crate::transcode::extract_thumbnail_sync(&media, &out)))
+        }
+        WorkerRequest::ResizeImage {
+            src,
+            dst,
+            max_width,
+            max_height,
+            quality,
+        } => respond(Ok(crate::transcode::resize_image_jpeg_sync(
+            &src, &dst, max_width, max_height, quality,
+        ))),
+        WorkerRequest::ExtractSubtitle { path, stream_index } => respond(
+            crate::subtitles::extract_subtitle_sync(&path, stream_index).map_err(|e| e.to_string()),
+        ),
+        WorkerRequest::ResolveStart { path, secs } => respond(Ok(
+            crate::subtitles::resolve_actual_start_secs_sync(&path, secs),
+        )),
+        WorkerRequest::Hls {
+            input,
+            out_dir,
+            params,
+            max_ahead_segments,
+        } => run_hls(&input, &out_dir, &params, max_ahead_segments),
+        WorkerRequest::Fmp4 {
+            input,
+            copy_video,
+            hwaccel,
+            start_secs,
+            max_height,
+            video_bitrate,
+            audio_stream_index,
+        } => run_fmp4(
+            &input,
+            copy_video,
+            hwaccel,
+            start_secs,
+            max_height,
+            video_bitrate,
+            audio_stream_index,
+        ),
+    }
+}
+
+/// Writes a result job's answer line to stdout.
+fn respond<T: Serialize>(result: Result<T, String>) -> i32 {
+    let response = match result {
+        Ok(value) => WorkerResponse::Ok(value),
+        Err(e) => WorkerResponse::Err(e),
+    };
+    let mut out = std::io::stdout().lock();
+    let written = serde_json::to_writer(&mut out, &response)
+        .map_err(std::io::Error::from)
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush());
+    match written {
+        Ok(()) => 0,
+        Err(e) => {
+            error!(error = %e, "could not send the media worker's answer");
+            1
+        }
+    }
+}
+
+fn run_hls(input: &Path, out_dir: &Path, params: &HlsParams, max_ahead_segments: u64) -> i32 {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let client_segment = Arc::new(AtomicU64::new(0));
+    {
+        let cancel = cancel.clone();
+        let client_segment = client_segment.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if let Some(segment) = parse_pos_line(&line) {
+                    client_segment.fetch_max(segment, Ordering::SeqCst);
+                }
+            }
+            // The host has gone: stop rather than transcode for nobody.
+            cancel.store(true, Ordering::SeqCst);
+        });
+    }
+    let pacer = HlsPacer::new(&client_segment, max_ahead_segments);
+    match crate::transcode::run_hls_transcode_sync(input, out_dir, params, &cancel, pacer) {
+        Ok(()) => 0,
+        Err(e) => {
+            error!(error = %e, "HLS transcode failed");
+            1
+        }
+    }
+}
+
+fn run_fmp4(
+    input: &Path,
+    copy_video: bool,
+    hwaccel: HwAccel,
+    start_secs: Option<f64>,
+    max_height: Option<u32>,
+    video_bitrate: Option<u32>,
+    audio_stream_index: Option<usize>,
+) -> i32 {
+    let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let writer = std::thread::spawn(move || {
+        let mut out = std::io::stdout().lock();
+        while let Some(Ok(chunk)) = rx.blocking_recv() {
+            if out.write_all(&chunk).and_then(|()| out.flush()).is_err() {
+                // The host has gone: dropping `rx` stops the transcode at its next write.
+                break;
+            }
+        }
+    });
+    let result = crate::transcode::run_fmp4_stream_sync(
+        input,
+        copy_video,
+        hwaccel,
+        start_secs,
+        max_height,
+        video_bitrate,
+        audio_stream_index,
+        tx,
+    );
+    let _ = writer.join();
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            error!(error = %e, "fMP4 transcode failed");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pos_lines_round_trip() {
+        assert_eq!(parse_pos_line(pos_line(12).trim_end()), Some(12));
+        assert_eq!(parse_pos_line("pos x"), None);
+        assert_eq!(parse_pos_line("stop"), None);
+    }
+
+    #[test]
+    fn subtitle_extraction_may_take_ten_minutes() {
+        let request = WorkerRequest::ExtractSubtitle {
+            path: "/media/a.mkv".into(),
+            stream_index: 2,
+        };
+        assert_eq!(request.timeout(), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn requests_are_one_json_line() {
+        let request = WorkerRequest::Hls {
+            input: "/media/a.mkv".into(),
+            out_dir: "/data/transcodes/s1".into(),
+            params: HlsParams::default(),
+            max_ahead_segments: 10,
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(!line.contains('\n'));
+        assert!(line.starts_with(r#"{"job":"hls","#), "{line}");
+        let back: WorkerRequest = serde_json::from_str(&line).unwrap();
+        let (input, output) = back.paths();
+        assert_eq!(input, Path::new("/media/a.mkv"));
+        assert_eq!(output, Some(Path::new("/data/transcodes/s1")));
+    }
+
+    #[test]
+    fn answers_are_ok_or_err() {
+        let ok = serde_json::to_string(&WorkerResponse::Ok(Some(1.5))).unwrap();
+        assert_eq!(ok, r#"{"ok":1.5}"#);
+        let err = serde_json::to_string(&WorkerResponse::<()>::Err("bad".into())).unwrap();
+        assert_eq!(err, r#"{"err":"bad"}"#);
+    }
+}
