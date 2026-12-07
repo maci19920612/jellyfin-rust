@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use jf_media::HwAccel;
+use jf_media::{HwAccel, TranscodeLimits};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
@@ -46,6 +46,14 @@ pub struct CliArgs {
     /// Comma-separated IPs/CIDRs of reverse proxies whose X-Forwarded-For is trusted (loopback always is)
     #[arg(long, env = "JF_TRUSTED_PROXIES")]
     pub trusted_proxies: Option<String>,
+
+    /// Most video transcodes (HLS and fMP4) one user may run at once
+    #[arg(long, env = "JF_MAX_TRANSCODES_PER_USER")]
+    pub max_transcodes_per_user: Option<usize>,
+
+    /// Most video transcodes the server runs at once
+    #[arg(long, env = "JF_MAX_TRANSCODES")]
+    pub max_transcodes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +69,10 @@ pub struct ServerConfig {
     pub enable_dlna: bool,
     /// Comma-separated IPs/CIDRs of trusted reverse proxies.
     pub trusted_proxies: String,
+    /// Most video transcodes one user may run at once.
+    pub max_transcodes_per_user: usize,
+    /// Most video transcodes the server runs at once.
+    pub max_transcodes: usize,
 }
 
 impl Default for ServerConfig {
@@ -79,6 +91,8 @@ impl Default for ServerConfig {
             tmdb_api_key: None,
             enable_dlna: false,
             trusted_proxies: String::new(),
+            max_transcodes_per_user: TranscodeLimits::default().per_user,
+            max_transcodes: TranscodeLimits::default().global,
         }
     }
 }
@@ -123,6 +137,16 @@ impl ServerConfig {
         jf_api::client_ip::TrustedProxies::parse(&cfg.trusted_proxies)
             .map_err(|e| anyhow::anyhow!("invalid trusted_proxies: {e}"))?;
 
+        if let Some(n) = args.max_transcodes_per_user {
+            cfg.max_transcodes_per_user = n;
+        }
+        if let Some(n) = args.max_transcodes {
+            cfg.max_transcodes = n;
+        }
+        if cfg.max_transcodes_per_user == 0 || cfg.max_transcodes == 0 {
+            anyhow::bail!("max_transcodes_per_user and max_transcodes must be at least 1");
+        }
+
         if cfg.web_dir.is_none() {
             let candidates = [
                 PathBuf::from("crates/jf-web/dist"),
@@ -146,6 +170,14 @@ impl ServerConfig {
 
     pub fn parsed_hwaccel(&self) -> HwAccel {
         HwAccel::parse(&self.hwaccel)
+    }
+
+    pub fn transcode_limits(&self) -> TranscodeLimits {
+        TranscodeLimits {
+            per_user: self.max_transcodes_per_user,
+            global: self.max_transcodes,
+            ..TranscodeLimits::default()
+        }
     }
 }
 

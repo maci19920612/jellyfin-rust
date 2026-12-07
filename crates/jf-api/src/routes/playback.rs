@@ -10,7 +10,7 @@ use jf_db::{new_id, UserRow};
 use jf_media::{
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
-    shift_vtt_timestamps, start_fmp4_stream, HlsParams,
+    shift_vtt_timestamps, HlsParams, TranscodeError,
 };
 use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
@@ -74,6 +74,15 @@ struct StopEncodingQuery {
     play_session_id: Option<String>,
 }
 
+fn transcode_error(e: TranscodeError) -> ApiError {
+    match e {
+        TranscodeError::Busy => ApiError::ServiceUnavailable(
+            "All transcode slots are busy, try again shortly".to_string(),
+        ),
+        other => ApiError::Internal(anyhow::anyhow!(other)),
+    }
+}
+
 async fn playback_info(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -119,15 +128,20 @@ async fn transcode_fmp4(
 
     let max_height = q.max_height.map(|h| h.clamp(144, 2160));
     let video_bitrate = q.video_bitrate.map(|b| b.clamp(150_000, 40_000_000));
-    let rx = start_fmp4_stream(
-        FsPath::new(input_path),
-        can_copy_video,
-        state.transcode.default_hwaccel(),
-        start_secs,
-        max_height,
-        video_bitrate,
-        q.audio_stream_index,
-    );
+    let rx = state
+        .transcode
+        .start_fmp4_stream(
+            &auth.user.id,
+            FsPath::new(input_path),
+            can_copy_video,
+            state.transcode.default_hwaccel(),
+            start_secs,
+            max_height,
+            video_bitrate,
+            q.audio_stream_index,
+        )
+        .await
+        .map_err(transcode_error)?;
 
     let stream = ReceiverStream::new(rx);
     Ok(Response::builder()
@@ -282,7 +296,7 @@ async fn hls_file(
                 &params,
             )
             .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
+            .map_err(transcode_error)?;
     }
 
     state.transcode.touch_session(&play_session_id).await;

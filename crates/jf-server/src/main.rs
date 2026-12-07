@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
     .with_media_dir(cfg.media_dir.clone())
     .with_dlna_enabled(cfg.enable_dlna)
     .with_trusted_proxies(cfg.parsed_trusted_proxies()?)
+    .with_transcode_limits(cfg.transcode_limits())
     .with_setup_token(setup_token);
 
     if cfg.enable_dlna {

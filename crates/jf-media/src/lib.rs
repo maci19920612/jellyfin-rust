@@ -1,10 +1,12 @@
 pub mod keyframes;
+pub mod limits;
 pub mod probe;
 pub mod stream;
 pub mod subtitles;
 pub mod transcode;
 
 pub use keyframes::{extract_keyframes, KeyframeData};
+pub use limits::TranscodeLimits;
 pub use probe::{ensure_ffmpeg_init, probe_file, ProbeResult};
 pub use stream::{content_type_for_path, parse_range_header, stream_file, ByteRange, StreamError};
 pub use subtitles::{
@@ -16,6 +18,6 @@ pub use subtitles::{
 };
 pub use transcode::{
     build_master_playlist, build_master_playlist_with_codecs, compute_image_resize_dimensions,
-    extract_thumbnail_jpeg, resize_image_jpeg, start_fmp4_stream, HlsParams, HwAccel,
-    TranscodeError, TranscodeManager,
+    extract_thumbnail_jpeg, resize_image_jpeg, HlsParams, HwAccel, TranscodeError,
+    TranscodeManager,
 };

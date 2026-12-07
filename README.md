@@ -145,6 +145,8 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--tmdb-api-key <key>` | `JF_TMDB_API_KEY` | `tmdb_api_key` | *(none)* | Optional TMDB API key for online movie/show metadata lookups |
 | `--enable-dlna` | `JF_ENABLE_DLNA` | `enable_dlna` | `false` | Enable DLNA/UPnP SSDP responder (UDP `1900`) and `/dlna/*` HTTP endpoints |
 | `--trusted-proxies <list>` | `JF_TRUSTED_PROXIES` | `trusted_proxies` | *(empty; loopback is always trusted)* | Comma-separated IPs or CIDRs (IPv4/IPv6) of reverse proxies whose `X-Forwarded-For` header is trusted for client-IP detection. Invalid entries abort startup |
+| `--max-transcodes-per-user <n>` | `JF_MAX_TRANSCODES_PER_USER` | `max_transcodes_per_user` | `2` | Most video transcodes (HLS and fMP4) one user may run at once. At the limit, a new transcode stops the user's least recently used HLS session; if there is none, it waits up to 10 s for one of the user's transcodes to end, then gets `503`. `0` aborts startup |
+| `--max-transcodes <n>` | `JF_MAX_TRANSCODES` | `max_transcodes` | `4` | Most video transcodes the server runs at once. A new transcode waits up to 10 s for a free slot, then gets `503 Service Unavailable` with `Retry-After: 10`. Direct play is not limited. `0` aborts startup |
 | — | `RUST_LOG` | — | `info,tower_http=info,sqlx=warn` | Tracing log filter (query strings such as `?api_key=` are automatically redacted) |
 | — | `MALLOC_ARENA_MAX` | — | `2` (in Docker) | Limits glibc malloc arenas inside Linux containers to reduce steady-state RSS |
 
