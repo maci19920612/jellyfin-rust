@@ -294,16 +294,32 @@ fn browser_supports_hevc() -> bool {
     false
 }
 
-/// Returns true on browsers with native Apple HLS (`application/vnd.apple.mpegurl`)
-/// playback (macOS Safari, iOS Safari, iPhone/iPad Chrome & Firefox via WKWebView).
-/// Desktop Chrome, Edge, and Firefox return `""` and continue using progressive fMP4.
+/// Decides whether to play through the browser's native HLS stack, given the
+/// browser's `canPlayType("application/vnd.apple.mpegurl")` answer and its user agent.
+///
+/// Only WebKit browsers qualify: macOS Safari, iOS Safari and every other iOS browser
+/// (iPhone Chrome reports `CriOS/`, not `Chrome/`). Chromium-based browsers (desktop
+/// Chrome since its built-in HLS player, Edge, Android Chrome) also answer "maybe",
+/// but their HLS player rejects the server's live, still-transcoding playlist with
+/// `DEMUXER_ERROR_COULD_NOT_PARSE`, so they stay on progressive fMP4.
+fn native_hls_preferred(can_play_hls: &str, user_agent: &str) -> bool {
+    let is_chromium = user_agent.contains("Chrome/") || user_agent.contains("Chromium/");
+    !can_play_hls.is_empty() && !is_chromium
+}
+
+/// Returns true when the player should use native Apple HLS (`application/vnd.apple.mpegurl`)
+/// playback; see [`native_hls_preferred`]. Everything else uses progressive fMP4.
 #[cfg(target_arch = "wasm32")]
 fn browser_supports_native_hls() -> bool {
+    let user_agent = gloo_utils::window()
+        .navigator()
+        .user_agent()
+        .unwrap_or_default();
     gloo_utils::document()
         .create_element("video")
         .ok()
         .and_then(|el| el.dyn_into::<HtmlVideoElement>().ok())
-        .map(|v| !v.can_play_type("application/vnd.apple.mpegurl").is_empty())
+        .map(|v| native_hls_preferred(&v.can_play_type("application/vnd.apple.mpegurl"), &user_agent))
         .unwrap_or(false)
 }
 
@@ -2436,6 +2452,32 @@ pub fn video_player(props: &PlayerProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_hls_only_on_webkit_browsers() {
+        const CHROME_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+        const EDGE_WIN: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
+        const CHROME_ANDROID: &str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36";
+        const SAFARI_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+        const SAFARI_IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1";
+        const CHROME_IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/158.0.0.0 Mobile/15E148 Safari/604.1";
+        const FIREFOX_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:150.0) Gecko/20100101 Firefox/150.0";
+
+        // Chromium-based browsers now answer "maybe" for HLS, but their built-in HLS
+        // player fails on live (still-transcoding) playlists: keep them on fMP4.
+        assert!(!native_hls_preferred("maybe", CHROME_MAC));
+        assert!(!native_hls_preferred("maybe", EDGE_WIN));
+        assert!(!native_hls_preferred("probably", CHROME_ANDROID));
+
+        // WebKit browsers (including every iOS browser) keep native HLS.
+        assert!(native_hls_preferred("maybe", SAFARI_MAC));
+        assert!(native_hls_preferred("maybe", SAFARI_IPHONE));
+        assert!(native_hls_preferred("maybe", CHROME_IPHONE));
+
+        // No native HLS support at all.
+        assert!(!native_hls_preferred("", FIREFOX_MAC));
+        assert!(!native_hls_preferred("", CHROME_MAC));
+    }
 
     fn mk_ep(id: &str, season: i32, ep: i32, name: &str) -> BaseItemDto {
         BaseItemDto {

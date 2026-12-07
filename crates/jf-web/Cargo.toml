@@ -32,6 +32,7 @@ web-sys = { version = "0.3", features = [
     "Location",
     "MediaError",
     "MouseEvent",
+    "Navigator",
     "TextTrack",
     "TextTrackList",
     "TextTrackMode",
