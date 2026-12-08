@@ -1279,8 +1279,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
             }
 
             spawn_local(async move {
-                if crate::cast::is_cast_sdk_available() {
-                    match crate::cast::request_cast_session().await {
+                if crate::cast::cast_button_visible() {
+                    match crate::cast::request_cast_session_on_demand().await {
                         Ok(dev) => {
                             let mut path = format!("/Videos/{}/transcode.mp4?api_key={token}", item.id);
                             if let Some(a) = audio_sel {
@@ -1325,11 +1325,16 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(crate::cast::CastSessionError::Unavailable) => {
                             if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                                 && crate::cast::prompt_remote_playback(&v).await.is_ok()
                             {
                                 cast_notice.set(Some("Casting via browser Remote Playback".to_string()));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(msg) = crate::cast::session_error_message(&err) {
+                                cast_notice.set(Some(msg));
                             }
                         }
                     }

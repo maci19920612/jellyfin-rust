@@ -314,6 +314,7 @@ pub fn app() -> Html {
                 </div>
 
                 <div class="jf-header-right">
+                    if crate::cast::cast_button_visible() {
                     <button
                         class={classes!("jf-icon-btn", crate::cast::connected_device_name().is_some().then_some("active"))}
                         title={crate::cast::connected_device_name().map(|d| format!("Casting to {d} (click to disconnect)")).unwrap_or_else(|| "Cast to device".to_string())}
@@ -326,17 +327,20 @@ pub fn app() -> Html {
                                     show_toast.emit(format!("Disconnected from {dev}"));
                                 } else {
                                     spawn_local(async move {
-                                        match crate::cast::request_cast_session().await {
+                                        match crate::cast::request_cast_session_on_demand().await {
                                             Ok(dev) => show_toast.emit(format!("Connected to {dev}")),
-                                            Err(_) => show_toast.emit(
-                                                "Open a video and click Cast in the player (or use Chrome/Edge on HTTPS for global Cast)".to_string(),
-                                            ),
+                                            Err(err) => {
+                                                if let Some(msg) = crate::cast::session_error_message(&err) {
+                                                    show_toast.emit(msg);
+                                                }
+                                            }
                                         }
                                     });
                                 }
                             }
                         })}
                     >{if crate::cast::connected_device_name().is_some() { icons::cast_connected(20) } else { icons::cast(20) }}</button>
+                    }
                     <button
                         class={classes!("jf-icon-btn", (*route == Route::SyncPlay).then_some("active"))}
                         title="SyncPlay"
