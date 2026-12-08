@@ -2635,9 +2635,18 @@ fn render_libraries(
                             _ => "Mixed Movies and Shows",
                         };
                         let matched_view = views.iter().find(|v| v.name == lib.name);
+                        let image_token = auth.image_token.as_deref();
                         let bg_img = matched_view
                             .filter(|v| v.image_tags.contains_key("Primary"))
-                            .map(|v| api::item_image_url_sized(v, "Primary", &auth.token, Some(480), None));
+                            .map(|v| {
+                                api::item_image_url_sized(
+                                    v,
+                                    "Primary",
+                                    image_token,
+                                    Some(480),
+                                    None,
+                                )
+                            });
                         let open_modal = {
                             let editing_lib = editing_lib.clone();
                             let lib_menu_open = lib_menu_open.clone();

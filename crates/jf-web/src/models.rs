@@ -591,10 +591,24 @@ pub struct LiveTvChannelDto {
     pub number: Option<String>,
 }
 
+/// A short-lived media token, from `POST /Items/{id}/StreamToken` or `POST /Auth/ImageToken`.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct StreamTokenDto {
+    pub stream_token: String,
+    pub expires_in_seconds: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionAuth {
     pub token: String,
     pub user: UserDto,
+    /// Token for image URLs (`stream_token=`), so they never carry the session token.
+    #[serde(default)]
+    pub image_token: Option<String>,
+    /// When `image_token` was fetched, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub image_token_fetched_at: Option<f64>,
 }
 
 /// A plugin as `/Plugins` lists it (Jellyfin's `PluginInfo` plus admin details).
@@ -748,6 +762,23 @@ mod tests {
         .unwrap();
         assert!(missing.is_missing);
         assert_eq!(missing.location_type.as_deref(), Some("Virtual"));
+    }
+
+    #[test]
+    fn stored_session_without_image_token_still_loads() {
+        let old = r#"{"token":"session","user":{"Name":"u","Id":"1"}}"#;
+        let auth: SessionAuth = serde_json::from_str(old).unwrap();
+        assert_eq!(auth.token, "session");
+        assert_eq!(auth.image_token, None);
+        assert_eq!(auth.image_token_fetched_at, None);
+
+        let fresh = SessionAuth {
+            image_token: Some("st1.images".into()),
+            image_token_fetched_at: Some(1.5e12),
+            ..auth
+        };
+        let stored = serde_json::to_string(&fresh).unwrap();
+        assert_eq!(serde_json::from_str::<SessionAuth>(&stored).unwrap(), fresh);
     }
 
     #[test]

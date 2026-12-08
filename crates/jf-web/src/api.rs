@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use gloo_net::http::Request;
 use gloo_storage::{LocalStorage, Storage};
 use serde::de::DeserializeOwned;
@@ -138,6 +141,7 @@ pub const AUTH_EXPIRED_EVENT: &str = "jf-auth-expired";
 
 pub fn clear_session() {
     LocalStorage::delete(AUTH_STORAGE_KEY);
+    ITEM_STREAM_TOKENS.with(|cache| cache.borrow_mut().clear());
 }
 
 fn handle_http_status(status: u16, had_token: bool) {
@@ -287,7 +291,106 @@ pub async fn authenticate(username: &str, password: &str) -> Result<SessionAuth,
     Ok(SessionAuth {
         token: res.access_token,
         user: res.user,
+        image_token: None,
+        image_token_fetched_at: None,
     })
+}
+
+/// An item token is reused until it has this little time left; then a fresh one is minted.
+const STREAM_TOKEN_RENEW_BEFORE_MS: f64 = 30.0 * 60.0 * 1000.0;
+
+/// The image token (valid for 24 hours) is replaced once it is this old.
+const IMAGE_TOKEN_MAX_AGE_MS: f64 = 12.0 * 60.0 * 60.0 * 1000.0;
+
+#[derive(Debug, Clone, PartialEq)]
+struct CachedStreamToken {
+    token: String,
+    expires_at_ms: f64,
+}
+
+thread_local! {
+    /// Item tokens by (user id, item id), kept in memory only.
+    static ITEM_STREAM_TOKENS: RefCell<HashMap<(String, String), CachedStreamToken>> =
+        RefCell::new(HashMap::new());
+}
+
+/// How long the URL an item token goes into needs the token to stay valid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TokenNeed {
+    /// Progressive fMP4 transcodes (one long response, authorized once when it starts),
+    /// subtitles and downloads: 30 minutes of life is enough.
+    Short,
+    /// Direct play, native HLS and Cast loads: the player keeps using the URL (Range requests,
+    /// playlist and segment fetches, whose tokens the server caps at the presented token's
+    /// expiry) until the end, so the token must outlive the `remaining_secs` of media left from
+    /// the start position, plus 30 minutes. Infinite or NaN when the runtime is unknown.
+    Covering { remaining_secs: f64 },
+}
+
+/// The cached token, if it lives long enough for `need` at `now_ms`; `None` means mint anew.
+fn reusable_stream_token(
+    cached: Option<&CachedStreamToken>,
+    now_ms: f64,
+    need: TokenNeed,
+) -> Option<String> {
+    let needed_ms = match need {
+        TokenNeed::Short => STREAM_TOKEN_RENEW_BEFORE_MS,
+        TokenNeed::Covering { remaining_secs } if remaining_secs.is_nan() => f64::INFINITY,
+        TokenNeed::Covering { remaining_secs } => {
+            remaining_secs.max(0.0) * 1000.0 + STREAM_TOKEN_RENEW_BEFORE_MS
+        }
+    };
+    cached
+        .filter(|c| c.expires_at_ms - now_ms > needed_ms)
+        .map(|c| c.token.clone())
+}
+
+/// The token for media URLs of `item_id` (an item or a Live TV channel): the cached one while
+/// it lives long enough for `need`, otherwise a new one from `POST /Items/{id}/StreamToken`.
+pub async fn item_stream_token(
+    auth: &SessionAuth,
+    item_id: &str,
+    need: TokenNeed,
+) -> Result<String, String> {
+    let key = (auth.user.id.clone(), item_id.to_string());
+    let now_ms = js_sys::Date::now();
+    let cached =
+        ITEM_STREAM_TOKENS.with(|c| reusable_stream_token(c.borrow().get(&key), now_ms, need));
+    if let Some(token) = cached {
+        return Ok(token);
+    }
+    let url = format!("/Items/{item_id}/StreamToken");
+    let minted: StreamTokenDto = post_json(&url, Some(&auth.token), &json!({})).await?;
+    let entry = CachedStreamToken {
+        token: minted.stream_token.clone(),
+        // Counted from before the request, so the token never outlives its cache entry.
+        expires_at_ms: now_ms + minted.expires_in_seconds as f64 * 1000.0,
+    };
+    ITEM_STREAM_TOKENS.with(|c| c.borrow_mut().insert(key, entry));
+    Ok(minted.stream_token)
+}
+
+/// True when the session has no image token, or one fetched over 12 hours ago (or, after a
+/// clock change, in the future).
+pub fn image_token_needs_refresh(auth: &SessionAuth, now_ms: f64) -> bool {
+    match (&auth.image_token, auth.image_token_fetched_at) {
+        (Some(_), Some(at)) => !(0.0..IMAGE_TOKEN_MAX_AGE_MS).contains(&(now_ms - at)),
+        _ => true,
+    }
+}
+
+/// Fetches a new image token for `auth` and stores it in the saved session. Returns the updated
+/// session, or `None` when the saved session is no longer `auth`'s (signed out meanwhile).
+pub async fn refresh_image_token(auth: &SessionAuth) -> Result<Option<SessionAuth>, String> {
+    let fetched_at = js_sys::Date::now();
+    let res: StreamTokenDto = post_json("/Auth/ImageToken", Some(&auth.token), &json!({})).await?;
+    let Some(mut current) = load_session().filter(|s| s.token == auth.token) else {
+        return Ok(None);
+    };
+    current.image_token = Some(res.stream_token);
+    current.image_token_fetched_at = Some(fetched_at);
+    save_session(&current);
+    Ok(Some(current))
 }
 
 pub async fn complete_startup(
@@ -361,9 +464,11 @@ pub async fn fetch_item(auth: &SessionAuth, id: &str) -> Result<BaseItemDto, Str
     get_json(&format!("/Users/{}/Items/{id}", auth.user.id), Some(&auth.token)).await
 }
 
-/// The server's copy of a remote image it offered (search results, the image picker).
-pub fn remote_image_src(token: &str, url: &str) -> String {
-    format!("/Items/RemoteSearch/Image?imageUrl={}&api_key={token}", crate::router::encode_param(url))
+/// The server's copy of a remote image it offered (search results, the image picker); takes
+/// the image token.
+pub fn remote_image_src(image_token: Option<&str>, url: &str) -> String {
+    let params = [format!("imageUrl={}", crate::router::encode_param(url))];
+    media_url("/Items/RemoteSearch/Image".to_string(), image_token, &params)
 }
 
 /// Every provider's matches for an item (`kind`: Series, Movie, Person).
@@ -500,42 +605,50 @@ pub async fn toggle_played(auth: &SessionAuth, item_id: &str, current: bool) -> 
     }
 }
 
-pub fn image_url(item_id: &str, kind: &str, token: &str) -> String {
-    format!("/Items/{item_id}/Images/{kind}?api_key={token}")
-}
-
-pub fn image_url_tagged(item_id: &str, kind: &str, token: &str, tag: Option<&str>) -> String {
-    match tag {
-        Some(t) if !t.is_empty() => format!("/Items/{item_id}/Images/{kind}?api_key={token}&tag={t}"),
-        _ => image_url(item_id, kind, token),
+/// `path`, then its query: the media token first (as `stream_token=`), then `params`.
+fn media_url(path: String, token: Option<&str>, params: &[String]) -> String {
+    let query: Vec<String> = token
+        .map(|t| format!("stream_token={t}"))
+        .into_iter()
+        .chain(params.iter().cloned())
+        .collect();
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", query.join("&"))
     }
 }
 
+/// Image URLs take the image token (or an item token for that item). Without one yet, the URL
+/// has no token: it fails until the token arrives and the image re-renders.
 pub fn image_url_sized(
     item_id: &str,
     kind: &str,
-    token: &str,
+    image_token: Option<&str>,
     tag: Option<&str>,
     max_width: Option<u32>,
     max_height: Option<u32>,
 ) -> String {
-    let mut url = image_url_tagged(item_id, kind, token, tag);
+    let mut params = Vec::new();
+    if let Some(t) = tag.filter(|t| !t.is_empty()) {
+        params.push(format!("tag={t}"));
+    }
     if let Some(w) = max_width {
-        url.push_str(&format!("&maxWidth={w}"));
+        params.push(format!("maxWidth={w}"));
     }
     if let Some(h) = max_height {
-        url.push_str(&format!("&maxHeight={h}"));
+        params.push(format!("maxHeight={h}"));
     }
     if max_width.is_some() || max_height.is_some() {
-        url.push_str("&quality=90");
+        params.push("quality=90".to_string());
     }
-    url
+    media_url(format!("/Items/{item_id}/Images/{kind}"), image_token, &params)
 }
 
 pub fn item_image_url_sized(
     item: &BaseItemDto,
     kind: &str,
-    token: &str,
+    image_token: Option<&str>,
     max_width: Option<u32>,
     max_height: Option<u32>,
 ) -> String {
@@ -547,11 +660,27 @@ pub fn item_image_url_sized(
     } else {
         item.image_tags.get(kind).map(|s| s.as_str())
     };
-    image_url_sized(&item.id, kind, token, tag, max_width, max_height)
+    image_url_sized(&item.id, kind, image_token, tag, max_width, max_height)
 }
 
-#[allow(dead_code)]
-pub fn item_image_url(item: &BaseItemDto, kind: &str, token: &str) -> String {
+/// Portrait of the `index`-th cast or crew member of `owner_id`.
+pub fn person_image_url(owner_id: &str, index: usize, image_token: Option<&str>) -> String {
+    let params = ["maxWidth=240".to_string(), "quality=90".to_string()];
+    media_url(format!("/Items/{owner_id}/Cast/{index}/Image"), image_token, &params)
+}
+
+/// A plugin's logo; takes the image token.
+pub fn plugin_image_url(plugin_id: &str, image_token: Option<&str>) -> String {
+    media_url(format!("/Plugins/{plugin_id}/Image"), image_token, &[])
+}
+
+/// The original file, for the Download link; takes an item token.
+pub fn download_url(item_id: &str, stream_token: &str) -> String {
+    format!("/Videos/{item_id}/stream?static=true&stream_token={stream_token}")
+}
+
+/// `token` is the image token, or an item token for `item` (as Cast posters use).
+pub fn item_image_url(item: &BaseItemDto, kind: &str, token: Option<&str>) -> String {
     item_image_url_sized(item, kind, token, None, None)
 }
 
@@ -646,8 +775,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            item_image_url(&item, "Primary", "tok"),
-            "/Items/item123/Images/Primary?api_key=tok"
+            item_image_url(&item, "Primary", Some("tok")),
+            "/Items/item123/Images/Primary?stream_token=tok"
         );
 
         item.image_tags
@@ -655,16 +784,116 @@ mod tests {
         item.backdrop_image_tags.push("bd987654".into());
 
         assert_eq!(
-            item_image_url(&item, "Primary", "tok"),
-            "/Items/item123/Images/Primary?api_key=tok&tag=abcdef123456"
+            item_image_url(&item, "Primary", Some("tok")),
+            "/Items/item123/Images/Primary?stream_token=tok&tag=abcdef123456"
         );
         assert_eq!(
-            item_image_url(&item, "Backdrop", "tok"),
-            "/Items/item123/Images/Backdrop?api_key=tok&tag=bd987654"
+            item_image_url(&item, "Backdrop", Some("tok")),
+            "/Items/item123/Images/Backdrop?stream_token=tok&tag=bd987654"
         );
         assert_eq!(
-            item_image_url_sized(&item, "Primary", "tok", Some(300), None),
-            "/Items/item123/Images/Primary?api_key=tok&tag=abcdef123456&maxWidth=300&quality=90"
+            item_image_url_sized(&item, "Primary", Some("tok"), Some(300), None),
+            "/Items/item123/Images/Primary?stream_token=tok&tag=abcdef123456&maxWidth=300\
+             &quality=90"
         );
+    }
+
+    #[test]
+    fn image_url_without_image_token_has_no_token() {
+        let item = BaseItemDto {
+            id: "item123".into(),
+            ..Default::default()
+        };
+        assert_eq!(item_image_url(&item, "Primary", None), "/Items/item123/Images/Primary");
+        assert_eq!(
+            image_url_sized("item123", "Primary", None, Some("t1"), None, Some(200)),
+            "/Items/item123/Images/Primary?tag=t1&maxHeight=200&quality=90"
+        );
+        assert_eq!(
+            person_image_url("item123", 2, None),
+            "/Items/item123/Cast/2/Image?maxWidth=240&quality=90"
+        );
+    }
+
+    #[test]
+    fn item_token_reused_until_30_minutes_before_expiry() {
+        const MIN: f64 = 60_000.0;
+        let cached = CachedStreamToken {
+            token: "st1.cached".into(),
+            expires_at_ms: 360.0 * MIN,
+        };
+        let short = TokenNeed::Short;
+        assert_eq!(reusable_stream_token(Some(&cached), 0.0, short).as_deref(), Some("st1.cached"));
+        assert_eq!(
+            reusable_stream_token(Some(&cached), 329.0 * MIN, short).as_deref(),
+            Some("st1.cached")
+        );
+        assert_eq!(reusable_stream_token(Some(&cached), 330.0 * MIN, short), None);
+        assert_eq!(reusable_stream_token(Some(&cached), 400.0 * MIN, short), None);
+        assert_eq!(reusable_stream_token(None, 0.0, short), None);
+    }
+
+    #[test]
+    fn covering_token_must_outlive_the_remaining_runtime() {
+        const MIN: f64 = 60_000.0;
+        // Minted at 0 with the server's 6 h lifetime.
+        let cached = CachedStreamToken {
+            token: "st1.cached".into(),
+            expires_at_ms: 360.0 * MIN,
+        };
+        let direct = |remaining_min: f64| TokenNeed::Covering {
+            remaining_secs: remaining_min * 60.0,
+        };
+        // 2 h left to play: reused while more than 2 h 30 min of life remains.
+        assert_eq!(
+            reusable_stream_token(Some(&cached), 0.0, direct(120.0)).as_deref(),
+            Some("st1.cached")
+        );
+        assert_eq!(
+            reusable_stream_token(Some(&cached), 209.0 * MIN, direct(120.0)).as_deref(),
+            Some("st1.cached")
+        );
+        // Not enough life left for the rest of the item, though more than 30 minutes.
+        assert_eq!(reusable_stream_token(Some(&cached), 210.0 * MIN, direct(120.0)), None);
+        assert_eq!(reusable_stream_token(Some(&cached), 300.0 * MIN, direct(120.0)), None);
+        // The same token still serves a transcode at that point.
+        assert_eq!(
+            reusable_stream_token(Some(&cached), 300.0 * MIN, TokenNeed::Short).as_deref(),
+            Some("st1.cached")
+        );
+        // Runtime longer than the token lifetime: never reused, always minted fresh.
+        assert_eq!(reusable_stream_token(Some(&cached), 0.0, direct(400.0)), None);
+        assert_eq!(reusable_stream_token(Some(&cached), 0.0, direct(345.0)), None);
+        // Unknown runtime: mint fresh.
+        let unknown = TokenNeed::Covering { remaining_secs: f64::INFINITY };
+        assert_eq!(reusable_stream_token(Some(&cached), 0.0, unknown), None);
+        let nan = TokenNeed::Covering { remaining_secs: f64::NAN };
+        assert_eq!(reusable_stream_token(Some(&cached), 0.0, nan), None);
+        assert_eq!(reusable_stream_token(None, 0.0, direct(10.0)), None);
+    }
+
+    #[test]
+    fn image_token_refreshed_when_missing_or_older_than_12_hours() {
+        const HOUR: f64 = 3_600_000.0;
+        let mut auth = SessionAuth {
+            token: "session".into(),
+            user: UserDto::default(),
+            image_token: None,
+            image_token_fetched_at: None,
+        };
+        assert!(image_token_needs_refresh(&auth, 100.0 * HOUR));
+
+        auth.image_token = Some("st1.images".into());
+        assert!(image_token_needs_refresh(&auth, 100.0 * HOUR));
+
+        auth.image_token_fetched_at = Some(100.0 * HOUR);
+        assert!(!image_token_needs_refresh(&auth, 100.0 * HOUR));
+        assert!(!image_token_needs_refresh(&auth, 111.9 * HOUR));
+        assert!(image_token_needs_refresh(&auth, 112.0 * HOUR));
+        // Clock set back: fetch a new one rather than trust the age.
+        assert!(image_token_needs_refresh(&auth, 99.0 * HOUR));
+
+        auth.image_token = None;
+        assert!(image_token_needs_refresh(&auth, 100.0 * HOUR));
     }
 }
