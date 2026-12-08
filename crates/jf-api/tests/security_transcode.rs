@@ -132,3 +132,102 @@ async fn busy_returns_503_with_retry_after() {
 
     drop(held);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hls_session_symlinks_are_not_served() {
+    let h = TestHarness::new("transcode_symlink").await;
+    let (admin_tok, _) = h.complete_setup_and_login().await;
+    let media = h.tmp_dir.join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    let clip = media.join("clip.mkv");
+    std::fs::write(&clip, b"not played here").unwrap();
+    let lib = h
+        .state
+        .db
+        .create_library("Movies", "movies", &[media.to_string_lossy().to_string()])
+        .await
+        .unwrap();
+    let mut item = mk_item_row("clip1", &lib.id, "Movie", "Clip");
+    item.path = Some(clip.to_string_lossy().to_string());
+    h.state.db.upsert_item(&item).await.unwrap();
+
+    // A media worker writes the session directory. One that was compromised could leave
+    // symlinks there to files the server can read.
+    let secret = h.tmp_dir.join("secret.txt");
+    std::fs::write(&secret, "server secret").unwrap();
+    let session = h.state.transcode.base_dir().join("planted1");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("seg_00000.ts"), b"segment bytes").unwrap();
+    std::fs::write(session.join("alt.m3u8"), "#EXTM3U\n").unwrap();
+    std::os::unix::fs::symlink(&secret, session.join("seg_00001.ts")).unwrap();
+    std::os::unix::fs::symlink(&secret, session.join("link.m3u8")).unwrap();
+
+    let (st, _, body) = h
+        .send(get("/Videos/clip1/hls/planted1/seg_00000.ts", &admin_tok))
+        .await;
+    assert_eq!(
+        (st, body.as_slice()),
+        (StatusCode::OK, &b"segment bytes"[..])
+    );
+    let (st, _, _) = h
+        .send(get("/Videos/clip1/hls/planted1/alt.m3u8", &admin_tok))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for name in ["seg_00001.ts", "link.m3u8"] {
+        let (st, _, body) = h
+            .send(get(
+                &format!("/Videos/clip1/hls/planted1/{name}"),
+                &admin_tok,
+            ))
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{name}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("server secret"),
+            "{name} served the symlink's target"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn thumbnail_symlinks_are_not_served() {
+    let h = TestHarness::new("thumb_symlink").await;
+    let (admin_tok, _) = h.complete_setup_and_login().await;
+    let lib = h
+        .state
+        .db
+        .create_library("Shows", "tvshows", &[])
+        .await
+        .unwrap();
+    // Episodes without a file: no remote artwork lookup and no new thumbnail.
+    for id in ["ep1", "ep2"] {
+        let item = mk_item_row(id, &lib.id, "Episode", id);
+        h.state.db.upsert_item(&item).await.unwrap();
+    }
+    // Media workers write the thumbnails. A compromised one could leave a symlink instead.
+    let thumbs = h.tmp_dir.join("thumbs");
+    std::fs::create_dir_all(&thumbs).unwrap();
+    std::fs::write(thumbs.join("ep1.jpg"), b"thumbnail bytes").unwrap();
+    let secret = h.tmp_dir.join("secret.txt");
+    std::fs::write(&secret, "server secret").unwrap();
+    std::os::unix::fs::symlink(&secret, thumbs.join("ep2.jpg")).unwrap();
+
+    let (st, _, body) = h.send(get("/Items/ep1/Images/Primary", &admin_tok)).await;
+    assert_eq!(
+        (st, body.as_slice()),
+        (StatusCode::OK, &b"thumbnail bytes"[..])
+    );
+    for uri in [
+        "/Items/ep2/Images/Primary",
+        "/Items/ep2/Images/Primary?maxWidth=100",
+    ] {
+        let (st, _, body) = h.send(get(uri, &admin_tok)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("server secret"),
+            "{uri} served the symlink's target"
+        );
+    }
+}

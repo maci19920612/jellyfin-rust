@@ -11,8 +11,12 @@
 //!   fails. While it runs, the host sends `pos <n>` lines with the highest segment the client
 //!   has requested, which the job is paced to. End of input stops the job.
 //!
-//! The worker logs to stderr, which the host forwards to tracing at debug. A job is cancelled
-//! by killing its worker. When [`worker_executable`] is `None`, jobs run in-process instead.
+//! Before it runs the job, the worker restricts itself to [`WorkerRequest::sandbox_policy`] with
+//! [`crate::sandbox::apply`], and refuses the job if that fails.
+//!
+//! The worker logs to stderr, which the host forwards to tracing: the worker's WARN and ERROR
+//! lines at their own level, everything else at debug. A job is cancelled by killing its
+//! worker. When [`worker_executable`] is `None`, jobs run in-process instead.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::error;
 
+use crate::sandbox::SandboxPolicy;
 use crate::transcode::{HlsPacer, HlsParams, HwAccel};
 
 mod host;
@@ -110,6 +115,57 @@ impl WorkerRequest {
         }
     }
 
+    /// What the job's worker may use: its input read-only (that file only, not the directory
+    /// around it), the directory it writes its output into, and CPU time for jobs that end on
+    /// their own. Transcodes run as long as the client watches.
+    pub fn sandbox_policy(&self) -> SandboxPolicy {
+        let (input, _) = self.paths();
+        let write_paths = match self {
+            Self::Hls { out_dir, .. } => vec![out_dir.clone()],
+            Self::Thumbnail { out: file, .. } | Self::ResizeImage { dst: file, .. } => file
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect(),
+            Self::Probe { .. }
+            | Self::Keyframes { .. }
+            | Self::ExtractSubtitle { .. }
+            | Self::ResolveStart { .. }
+            | Self::Fmp4 { .. } => Vec::new(),
+        };
+        let cpu_secs = match self {
+            Self::Probe { .. }
+            | Self::Keyframes { .. }
+            | Self::ResolveStart { .. }
+            | Self::Thumbnail { .. }
+            | Self::ResizeImage { .. } => Some(60),
+            Self::ExtractSubtitle { .. } => Some(120),
+            Self::Hls { .. } | Self::Fmp4 { .. } => None,
+        };
+        let nvenc = matches!(
+            self,
+            Self::Hls {
+                params: HlsParams {
+                    hwaccel: HwAccel::Nvenc,
+                    ..
+                },
+                ..
+            } | Self::Fmp4 {
+                hwaccel: HwAccel::Nvenc,
+                ..
+            }
+        );
+        SandboxPolicy {
+            read_paths: vec![input.to_path_buf()],
+            write_paths,
+            cpu_secs,
+            // CUDA opens the NVIDIA device nodes and reserves a lot of address space.
+            device_paths: if nvenc { nvidia_devices() } else { Vec::new() },
+            unlimited_address_space: nvenc,
+        }
+    }
+
     /// How long a result job may run before its worker is killed. Streams have no limit.
     fn timeout(&self) -> Option<Duration> {
         match self {
@@ -122,6 +178,24 @@ impl WorkerRequest {
             Self::Hls { .. } | Self::Fmp4 { .. } => None,
         }
     }
+}
+
+/// The NVIDIA device nodes that exist (`/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-uvm`, ...).
+fn nvidia_devices() -> Vec<PathBuf> {
+    nvidia_nodes_in(Path::new("/dev"))
+}
+
+/// The entries of `dir` whose name starts with `nvidia`.
+fn nvidia_nodes_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"nvidia"))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The answer of a result job: `{"ok": <value>}` or `{"err": "<message>"}`.
@@ -166,8 +240,17 @@ pub fn worker_main() -> i32 {
         }
     };
     crash_hook();
-    // The request is known and no media has been opened yet: the place to restrict this
-    // process, with a policy built from `request.paths()`.
+    // The request is known and no media has been opened yet, nor a thread started.
+    if let Err(e) = crate::sandbox::apply(&request.sandbox_policy()) {
+        error!(error = %e, "could not sandbox the media worker, not running the job");
+        return match request {
+            WorkerRequest::Hls { .. } | WorkerRequest::Fmp4 { .. } => 1,
+            _ => respond::<()>(Err(format!("could not sandbox the media worker: {e}"))),
+        };
+    }
+    if let Some(code) = report_limits_hook() {
+        return code;
+    }
     run(request)
 }
 
@@ -199,6 +282,19 @@ fn crash_hook() {
     if std::env::var_os("JF_MEDIA_WORKER_TEST_CRASH").is_some_and(|v| v == "1") {
         std::process::abort();
     }
+}
+
+/// Test hook: in debug builds, `JF_MEDIA_WORKER_REPORT_LIMITS=1` makes the worker answer with
+/// its resource limits once it is sandboxed, instead of running the job. Returns the exit code
+/// when it did.
+fn report_limits_hook() -> Option<i32> {
+    #[cfg(all(unix, debug_assertions))]
+    if std::env::var_os("JF_MEDIA_WORKER_REPORT_LIMITS").is_some_and(|v| v == "1") {
+        return Some(respond(
+            crate::sandbox::current_limits().map_err(|e| e.to_string()),
+        ));
+    }
+    None
 }
 
 fn run(request: WorkerRequest) -> i32 {
@@ -372,6 +468,138 @@ mod tests {
         let (input, output) = back.paths();
         assert_eq!(input, Path::new("/media/a.mkv"));
         assert_eq!(output, Some(Path::new("/data/transcodes/s1")));
+    }
+
+    #[test]
+    fn sandbox_policy_follows_the_request() {
+        let policy = |request: WorkerRequest| {
+            let p = request.sandbox_policy();
+            (p.read_paths, p.write_paths, p.cpu_secs)
+        };
+        let media = || PathBuf::from("/media/Show/a.mkv");
+        let read = || vec![media()];
+
+        assert_eq!(
+            policy(WorkerRequest::Probe { path: media() }),
+            (read(), vec![], Some(60))
+        );
+        assert_eq!(
+            policy(WorkerRequest::Keyframes { path: media() }),
+            (read(), vec![], Some(60))
+        );
+        assert_eq!(
+            policy(WorkerRequest::ResolveStart {
+                path: media(),
+                secs: 1.0
+            }),
+            (read(), vec![], Some(60))
+        );
+        assert_eq!(
+            policy(WorkerRequest::ExtractSubtitle {
+                path: media(),
+                stream_index: 2
+            }),
+            (read(), vec![], Some(120))
+        );
+        assert_eq!(
+            policy(WorkerRequest::Thumbnail {
+                media: media(),
+                out: "/data/thumbs/x.jpg".into()
+            }),
+            (read(), vec![PathBuf::from("/data/thumbs")], Some(60))
+        );
+        assert_eq!(
+            policy(WorkerRequest::ResizeImage {
+                src: media(),
+                dst: "/data/cache/images/x.jpg".into(),
+                max_width: Some(100),
+                max_height: None,
+                quality: None,
+            }),
+            (read(), vec![PathBuf::from("/data/cache/images")], Some(60))
+        );
+        assert_eq!(
+            policy(WorkerRequest::Hls {
+                input: media(),
+                out_dir: "/data/transcodes/s1".into(),
+                params: HlsParams::default(),
+                max_ahead_segments: 10,
+            }),
+            (read(), vec![PathBuf::from("/data/transcodes/s1")], None)
+        );
+        assert_eq!(
+            policy(WorkerRequest::Fmp4 {
+                input: media(),
+                copy_video: true,
+                hwaccel: HwAccel::None,
+                start_secs: None,
+                max_height: None,
+                video_bitrate: None,
+                audio_stream_index: None,
+            }),
+            (read(), vec![], None)
+        );
+        // Only NVENC jobs get the NVIDIA device nodes and no address-space limit.
+        let hls = |hwaccel| WorkerRequest::Hls {
+            input: media(),
+            out_dir: "/data/transcodes/s1".into(),
+            params: HlsParams {
+                hwaccel,
+                ..HlsParams::default()
+            },
+            max_ahead_segments: 10,
+        };
+        let fmp4 = |hwaccel| WorkerRequest::Fmp4 {
+            input: media(),
+            copy_video: false,
+            hwaccel,
+            start_secs: None,
+            max_height: None,
+            video_bitrate: None,
+            audio_stream_index: None,
+        };
+        let nvidia_node = |node: &PathBuf| {
+            node.parent() == Some(Path::new("/dev"))
+                && node
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"nvidia"))
+        };
+        for request in [hls(HwAccel::Nvenc), fmp4(HwAccel::Nvenc)] {
+            let p = request.sandbox_policy();
+            assert!(p.unlimited_address_space);
+            assert!(p.device_paths.iter().all(nvidia_node), "{:?}", p.device_paths);
+        }
+        for request in [hls(HwAccel::Vaapi), fmp4(HwAccel::None), hls(HwAccel::None)] {
+            let p = request.sandbox_policy();
+            assert!(!p.unlimited_address_space);
+            assert!(p.device_paths.is_empty());
+        }
+        assert!(!WorkerRequest::Probe { path: media() }
+            .sandbox_policy()
+            .unlimited_address_space);
+        // An output file without a directory gets nothing to write to.
+        assert_eq!(
+            policy(WorkerRequest::Thumbnail {
+                media: media(),
+                out: "x.jpg".into()
+            })
+            .1,
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn nvidia_devices_are_the_nodes_named_nvidia() {
+        let dev = std::env::temp_dir().join(format!("jf-dev-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dev).unwrap();
+        for name in ["nvidia0", "nvidiactl", "nvidia-uvm", "null", "dri", "not-nvidia"] {
+            std::fs::write(dev.join(name), b"").unwrap();
+        }
+        let mut nodes = nvidia_nodes_in(&dev);
+        nodes.sort();
+        let expected = ["nvidia-uvm", "nvidia0", "nvidiactl"].map(|name| dev.join(name));
+        assert_eq!(nodes, expected);
+        let _ = std::fs::remove_dir_all(&dev);
     }
 
     #[test]

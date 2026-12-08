@@ -1,18 +1,23 @@
 //! Media jobs in a separate worker process: `jf-media-worker` here, the server binary itself
 //! (`jf-server __media-worker`) in production. Both run `jf_media::worker::worker_main`.
 
+mod common;
+
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use jf_media::probe::probe_file_sync;
-use jf_media::worker::set_worker_executable;
+use jf_media::worker::{set_worker_executable, WorkerRequest, WORKER_ARG};
 use jf_media::{
     extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg, probe_file,
     resize_image_jpeg, resolve_actual_start_secs, HlsParams, HwAccel, TranscodeError,
     TranscodeLimits, TranscodeManager,
 };
 use tokio::sync::RwLock;
+
+use common::ffmpeg;
 
 /// Every test holds this while it runs. Tests that set the worker's debug environment, or that
 /// look for this process's worker processes, hold it exclusively, so no other worker runs
@@ -30,14 +35,6 @@ fn test_dir(name: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn ffmpeg() -> &'static str {
-    if Path::new("/opt/homebrew/bin/ffmpeg").exists() {
-        "/opt/homebrew/bin/ffmpeg"
-    } else {
-        "ffmpeg"
-    }
 }
 
 /// Writes `clip.mkv` into `dir`: H.264 (320x240, 25 fps, a keyframe every second) + AAC, and an
@@ -151,7 +148,6 @@ impl HeldSource {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let fifo = path.clone();
         std::thread::spawn(move || {
-            use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo) {
                 let _ = f.write_all(&data);
                 let _ = released.recv();
@@ -442,5 +438,179 @@ async fn worker_killed_when_stream_dropped() {
     .await;
 
     drop(source);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs `request` in a worker started directly, as the host starts it, with the debug hook that
+/// makes it answer with its resource limits once it is sandboxed instead of running the job.
+fn sandboxed_limits(request: &WorkerRequest) -> serde_json::Value {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jf-media-worker"))
+        .arg(WORKER_ARG)
+        .env("JF_MEDIA_WORKER_REPORT_LIMITS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the worker");
+    let mut line = serde_json::to_vec(request).unwrap();
+    line.push(b'\n');
+    child.stdin.take().unwrap().write_all(&line).unwrap();
+    let out = child.wait_with_output().expect("wait for the worker");
+    assert!(out.status.success(), "worker exited with {}", out.status);
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a JSON answer");
+    answer["ok"].clone()
+}
+
+#[tokio::test]
+async fn sandbox_sets_core_and_nofile_limits() {
+    let _workers = WORKERS.read().await;
+    let dir = test_dir("limits");
+    // Never opened: the worker answers with its limits instead of running the job.
+    let media = dir.join("clip.mkv");
+
+    let probe = sandboxed_limits(&WorkerRequest::Probe {
+        path: media.clone(),
+    });
+    assert_eq!(probe["core"], 0, "{probe}");
+    assert_eq!(probe["nofile"], 256, "{probe}");
+    assert_eq!(probe["cpu"], 60, "{probe}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(probe["address_space"], 4u64 << 30, "{probe}");
+
+    let subtitle = sandboxed_limits(&WorkerRequest::ExtractSubtitle {
+        path: media.clone(),
+        stream_index: 2,
+    });
+    assert_eq!(subtitle["cpu"], 120, "{subtitle}");
+
+    // Transcodes run as long as the client watches.
+    let hls = sandboxed_limits(&WorkerRequest::Hls {
+        input: media,
+        out_dir: dir.join("session"),
+        params: HlsParams::default(),
+        max_ahead_segments: 10,
+    });
+    assert_eq!(hls["core"], 0, "{hls}");
+    assert_eq!(hls["nofile"], 256, "{hls}");
+    assert!(hls["cpu"].is_null(), "{hls}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// True when the kernel offers Landlock to this process, false when it lacks it or a seccomp
+/// filter blocks it.
+#[cfg(target_os = "linux")]
+fn landlock_available() -> bool {
+    const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0 as libc::size_t,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    abi >= 1
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn landlock_blocks_reading_outside_policy() {
+    if !landlock_available() {
+        eprintln!("skipped: Landlock is not available here (kernel or seccomp filter)");
+        return;
+    }
+    let _workers = WORKERS.read().await;
+    use_worker();
+    let dir = test_dir("landlock");
+    // A VobSub index makes its demuxer open the subtitle data next to it, `subs.sub`: a file
+    // the job did not ask for, as a crafted file can make a demuxer do.
+    let idx = dir.join("subs.idx");
+    std::fs::write(
+        &idx,
+        "# VobSub index file, v7 (do not modify this line!)\nsize: 720x480\n\
+         id: en, index: 0\ntimestamp: 00:00:01:000, filepos: 000000000\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("subs.sub"), b"").unwrap();
+
+    // Landlock's rules do not reach every filesystem (Docker Desktop's bind mounts): the worker
+    // then runs unrestricted and reads subs.sub.
+    let policy = jf_media::sandbox::SandboxPolicy {
+        read_paths: vec![idx.clone()],
+        ..Default::default()
+    };
+    if !jf_media::sandbox::landlock_would_enforce(&policy) {
+        eprintln!("skipped: Landlock does not restrict files in {}", dir.display());
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let in_process = probe_file_sync(&idx).expect("in-process, the demuxer reads subs.sub");
+    assert_eq!(in_process.streams.len(), 1);
+    // The worker may read the requested file only, so opening subs.sub fails, and so does
+    // the probe.
+    assert!(probe_file(&idx).await.is_none(), "the worker read subs.sub");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log writer that keeps what it is given.
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn worker_error_log_reaches_the_host_log_at_error() {
+    let _workers = WORKERS.read().await;
+    use_worker();
+    let dir = test_dir("log-level");
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    // The test runtime has one thread, so the task that forwards the worker's log logs here too.
+    let _logging = tracing::subscriber::set_default(subscriber);
+
+    let mgr = TranscodeManager::new(dir.join("t"), HwAccel::None);
+    // A job whose worker logs an error: the input does not exist.
+    let started = mgr
+        .start_fmp4_stream(
+            "userA",
+            &dir.join("missing.mkv"),
+            true,
+            HwAccel::None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+    if let Ok(mut rx) = started {
+        while rx.recv().await.is_some() {}
+    }
+    wait_for(
+        "the worker's error in the host log",
+        Duration::from_secs(10),
+        || {
+            let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+            text.lines()
+                .any(|l| l.trim_start().starts_with("ERROR") && l.contains("media worker: "))
+        },
+    )
+    .await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,6 +2,7 @@ pub mod input;
 pub mod keyframes;
 pub mod limits;
 pub mod probe;
+pub mod sandbox;
 pub mod stream;
 pub mod subtitles;
 pub mod transcode;
@@ -10,7 +11,10 @@ pub mod worker;
 pub use keyframes::{extract_keyframes, KeyframeData};
 pub use limits::TranscodeLimits;
 pub use probe::{ensure_ffmpeg_init, probe_file, ProbeResult};
-pub use stream::{content_type_for_path, parse_range_header, stream_file, ByteRange, StreamError};
+pub use stream::{
+    content_type_for_path, open_worker_output, open_worker_output_sync, parse_range_header,
+    stream_file, stream_worker_output, ByteRange, StreamError,
+};
 pub use subtitles::{
     apply_vtt_position, convert_ass_to_vtt, convert_lrc_to_vtt, convert_sami_to_vtt,
     convert_sbv_to_vtt, convert_srt_to_vtt, convert_sub_to_vtt, convert_ttml_to_vtt,

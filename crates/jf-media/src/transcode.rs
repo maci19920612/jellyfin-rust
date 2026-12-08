@@ -212,14 +212,16 @@ async fn delete_dirs(dirs: Vec<PathBuf>) {
 }
 
 fn playlist_has_segment(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .map(|s| {
-            s.lines().any(|l| {
+    use std::io::Read;
+    let mut playlist = String::new();
+    crate::stream::open_worker_output_sync(path)
+        .and_then(|mut file| file.read_to_string(&mut playlist))
+        .is_ok_and(|_| {
+            playlist.lines().any(|l| {
                 let t = l.trim();
                 !t.starts_with('#') && t.ends_with(".ts")
             })
         })
-        .unwrap_or(false)
 }
 
 /// Validates that `play_session_id` is a safe single-segment identifier
@@ -2575,9 +2577,19 @@ mod tests {
         dir
     }
 
+    /// FFmpeg's `ffmpeg` tool, for making fixtures: Homebrew's where it is installed, otherwise
+    /// the one on `PATH`.
+    fn ffmpeg() -> &'static str {
+        if Path::new("/opt/homebrew/bin/ffmpeg").exists() {
+            "/opt/homebrew/bin/ffmpeg"
+        } else {
+            "ffmpeg"
+        }
+    }
+
     /// Writes a clip.mkv-style clip (H.264 + AAC, 320x240, 25 fps) with a keyframe every `gop` frames.
     fn make_clip(path: &Path, seconds: u32, gop: u32) {
-        let status = std::process::Command::new("/opt/homebrew/bin/ffmpeg")
+        let status = std::process::Command::new(ffmpeg())
             .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
             .arg(format!("testsrc=duration={seconds}:size=320x240:rate=25"))
             .args(["-f", "lavfi", "-i"])

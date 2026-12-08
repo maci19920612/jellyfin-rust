@@ -317,8 +317,9 @@ async fn hls_file(
         .session_file_path(&play_session_id, &filename)
         .ok_or_else(|| ApiError::BadRequest("Invalid HLS filename".to_string()))?;
 
+    // The session's media worker wrote these files: see `jf_media::open_worker_output`.
     if filename.ends_with(".m3u8") {
-        let raw = tokio::fs::read_to_string(&file_path)
+        let raw = read_worker_playlist(&file_path)
             .await
             .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
         let effective_token = q
@@ -356,7 +357,7 @@ async fn hls_file(
     }
 
     // Serve .ts segments with Content-Length, Accept-Ranges, and 206 Partial Content for AVPlayer
-    let mut resp = jf_media::stream_file(&file_path, &headers)
+    let mut resp = jf_media::stream_worker_output(&file_path, &headers)
         .await
         .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
     resp.headers_mut().insert(
@@ -368,6 +369,16 @@ async fn hls_file(
         http::HeaderValue::from_static("private, max-age=3600"),
     );
     Ok(resp)
+}
+
+async fn read_worker_playlist(path: &FsPath) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut playlist = String::new();
+    jf_media::open_worker_output(path)
+        .await?
+        .read_to_string(&mut playlist)
+        .await?;
+    Ok(playlist)
 }
 
 async fn stop_active_encoding(

@@ -1,6 +1,9 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::{ffmpeg, ffprobe};
 use jf_media::input::open_input;
 use jf_media::{
     extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg, probe_file,
@@ -16,7 +19,7 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     std::fs::write(&srt_path, "1\n00:00:00,500 --> 00:00:02,500\nNative libav subtitle\n").unwrap();
 
     // Generate a 3s MKV fixture with H.264 + EAC3 5.1 + SubRip
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y",
             "-loglevel",
@@ -119,7 +122,7 @@ async fn fmp4_selects_requested_audio_stream_index() {
     // Stream 0: H.264 video
     // Stream 1: Japanese audio (440 Hz tone)
     // Stream 2: English audio (silence -> dramatically smaller AAC payload)
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y",
             "-loglevel",
@@ -226,7 +229,7 @@ async fn fmp4_remuxes_hevc_with_hvc1_tag() {
     std::fs::create_dir_all(&dir).unwrap();
     let mkv_path = dir.join("hevc_sample.mkv");
 
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y",
             "-loglevel",
@@ -290,7 +293,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
     let hevc_mkv = dir.join("hevc_eac3.mkv");
 
     // 1. Generate 7s H.264 + EAC3 MKV (so HLS creates multiple segments + supports seeking)
-    let st1 = Command::new("/opt/homebrew/bin/ffmpeg")
+    let st1 = Command::new(ffmpeg())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=7:size=640x360:rate=24",
@@ -305,7 +308,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
     assert!(st1.success());
 
     // 2. Generate 7s HEVC + EAC3 MKV (forces libx264 transcode in HLS)
-    let st2 = Command::new("/opt/homebrew/bin/ffmpeg")
+    let st2 = Command::new(ffmpeg())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=7:size=640x360:rate=24",
@@ -357,7 +360,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
         let probe = probe_file(&seg_path).await.expect("probe remux segment");
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("h264")));
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
-        let out = Command::new("/opt/homebrew/bin/ffmpeg")
+        let out = Command::new(ffmpeg())
             .args(["-v", "error", "-i"])
             .arg(&seg_path)
             .args(["-f", "null", "-"])
@@ -403,7 +406,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
         let probe = probe_file(&seg_path).await.expect("probe transcode segment");
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("h264")));
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
-        let out = Command::new("/opt/homebrew/bin/ffmpeg")
+        let out = Command::new(ffmpeg())
             .args(["-v", "error", "-i"])
             .arg(&seg_path)
             .args(["-f", "null", "-"])
@@ -424,7 +427,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
 /// ffprobe. The duration is the sum of the audio packet durations, which is also reliable for
 /// fragmented MP4 (whose header carries no duration).
 fn ffprobe_audio(path: &Path) -> (String, u32, f64) {
-    let stream = Command::new("/opt/homebrew/bin/ffprobe")
+    let stream = Command::new(ffprobe())
         .args([
             "-v", "error", "-select_streams", "a:0",
             "-show_entries", "stream=codec_name,channels",
@@ -446,7 +449,7 @@ fn ffprobe_audio(path: &Path) -> (String, u32, f64) {
     let codec = field("codec_name");
     let channels = field("channels").parse().expect("channels is a number");
 
-    let packets = Command::new("/opt/homebrew/bin/ffprobe")
+    let packets = Command::new(ffprobe())
         .args([
             "-v", "error", "-select_streams", "a:0",
             "-show_entries", "packet=duration_time",
@@ -472,7 +475,7 @@ async fn fmp4_survives_ac3_layout_change_mid_stream() {
     // PIDs, so their concatenation is one stream whose audio layout drops from 5.1 to 2.0 mid-way
     // (as broadcast AC-3 does between programmes).
     for (name, channels) in [("a.ts", "6"), ("b.ts", "2")] {
-        let status = Command::new("/opt/homebrew/bin/ffmpeg")
+        let status = Command::new(ffmpeg())
             .args([
                 "-y", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
@@ -520,7 +523,7 @@ async fn hls_transcodes_ten_channel_opus() {
 
     // Opus mapping family 255 carries 10 discrete channels with no defined layout. Planar audio
     // with more than 8 channels keeps the extra planes only in `extended_data`.
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
@@ -570,7 +573,7 @@ async fn hls_transcodes_ten_channel_opus() {
 }
 
 fn ff(args: &[&str]) {
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args(["-y", "-loglevel", "error"])
         .args(args)
         .status()
