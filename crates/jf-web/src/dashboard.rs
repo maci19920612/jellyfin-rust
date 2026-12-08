@@ -552,6 +552,75 @@ fn copy_to_clipboard(text: &str) -> bool {
     write.call1(&clipboard, &JsValue::from_str(text)).is_ok()
 }
 
+/// Texts of a dialog that shows a secret once.
+struct ShownOnceText {
+    title: &'static str,
+    help: &'static str,
+    copied: &'static str,
+    copy_unavailable: &'static str,
+}
+
+const ONE_TIME_PASSWORD_TEXT: ShownOnceText = ShownOnceText {
+    title: "One-time password",
+    help: "Give this password to the user. It is shown only once and cannot be retrieved \
+           again. They should change it after signing in.",
+    copied: "Password copied",
+    copy_unavailable: "Copy is not available here; select the password and copy it manually",
+};
+
+const NEW_API_KEY_TEXT: ShownOnceText = ShownOnceText {
+    title: "New API key",
+    help: "Enter this key in the app that will use it. It is shown only once and cannot be \
+           retrieved again.",
+    copied: "API key copied",
+    copy_unavailable: "Copy is not available here; select the key and copy it manually",
+};
+
+/// Shows the secret in `secret` (if any) with a copy button; closing the dialog clears it.
+fn shown_once_dialog(
+    text: &ShownOnceText,
+    secret: &UseStateHandle<Option<String>>,
+    on_toast: &Callback<String>,
+) -> Html {
+    let Some(value) = (**secret).clone() else {
+        return html! {};
+    };
+    let close = {
+        let secret = secret.clone();
+        Callback::from(move |_: MouseEvent| secret.set(None))
+    };
+    let copy = {
+        let value = value.clone();
+        let on_toast = on_toast.clone();
+        let (copied, copy_unavailable) = (text.copied, text.copy_unavailable);
+        Callback::from(move |_: MouseEvent| {
+            if copy_to_clipboard(&value) {
+                on_toast.emit(copied.to_string());
+            } else {
+                on_toast.emit(copy_unavailable.to_string());
+            }
+        })
+    };
+    html! {
+        <div class="jf-modal-backdrop">
+            <div class="jf-modal">
+                <div class="jf-modal-head">
+                    <span>{text.title}</span>
+                    <button onclick={close.clone()}>{"✕"}</button>
+                </div>
+                <div class="jf-field-help">{text.help}</div>
+                <div class="jf-field">
+                    <input class="jf-input" readonly=true value={value} />
+                </div>
+                <div class="jf-modal-actions">
+                    <button type="button" class="jf-btn-secondary" onclick={copy}>{"Copy"}</button>
+                    <button type="button" class="jf-btn-primary" onclick={close}>{"Done"}</button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
 const PARENTAL_RATINGS: &[(&str, &str)] = &[
     ("Unrestricted", "Unrestricted"),
     ("0", "G"),
@@ -669,6 +738,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     let user_confirm_pw = use_state(String::new);
 
     let key_app = use_state(String::new);
+    let new_api_key = use_state(|| Option::<String>::None);
     let loading = use_state(|| true);
 
     // Load dashboard data
@@ -1152,7 +1222,14 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                             &props.on_toast,
                         ),
                         "activity" => render_activity(&activity, &activity_filter),
-                        "apikeys" => render_api_keys(&props.auth, &api_keys, &key_app, &reload_tick, &props.on_toast),
+                        "apikeys" => render_api_keys(
+                            &props.auth,
+                            &api_keys,
+                            &key_app,
+                            &new_api_key,
+                            &reload_tick,
+                            &props.on_toast,
+                        ),
                         "tasks" => render_tasks(&props.auth, &tasks, &reload_tick, &props.on_toast),
                         "plugins" => html! {
                             <crate::plugins_page::PluginsPage auth={props.auth.clone()} on_toast={props.on_toast.clone()} />
@@ -1804,44 +1881,7 @@ fn render_users(
             })
         };
 
-        let otp_dialog = match (**one_time_password).clone() {
-            Some(otp) => {
-                let close = {
-                    let one_time_password = one_time_password.clone();
-                    Callback::from(move |_: MouseEvent| one_time_password.set(None))
-                };
-                let copy = {
-                    let otp = otp.clone();
-                    let on_toast = on_toast.clone();
-                    Callback::from(move |_: MouseEvent| {
-                        if copy_to_clipboard(&otp) {
-                            on_toast.emit("Password copied".to_string());
-                        } else {
-                            on_toast.emit("Copy is not available here; select the password and copy it manually".to_string());
-                        }
-                    })
-                };
-                html! {
-                    <div class="jf-modal-backdrop">
-                        <div class="jf-modal">
-                            <div class="jf-modal-head">
-                                <span>{"One-time password"}</span>
-                                <button onclick={close.clone()}>{"✕"}</button>
-                            </div>
-                            <div class="jf-field-help">{"Give this password to the user. It is shown only once and cannot be retrieved again. They should change it after signing in."}</div>
-                            <div class="jf-field">
-                                <input class="jf-input" readonly=true value={otp} />
-                            </div>
-                            <div class="jf-modal-actions">
-                                <button type="button" class="jf-btn-secondary" onclick={copy}>{"Copy"}</button>
-                                <button type="button" class="jf-btn-primary" onclick={close}>{"Done"}</button>
-                            </div>
-                        </div>
-                    </div>
-                }
-            }
-            None => html! {},
-        };
+        let otp_dialog = shown_once_dialog(&ONE_TIME_PASSWORD_TEXT, one_time_password, on_toast);
 
         return html! {
             <div class="jf-admin-form-wrap">
@@ -3907,12 +3947,14 @@ fn render_api_keys(
     auth: &SessionAuth,
     api_keys: &[Value],
     key_app: &UseStateHandle<String>,
+    new_api_key: &UseStateHandle<Option<String>>,
     reload_tick: &UseStateHandle<u32>,
     on_toast: &Callback<String>,
 ) -> Html {
     let on_create = {
         let auth = auth.clone();
         let key_app = key_app.clone();
+        let new_api_key = new_api_key.clone();
         let reload_tick = reload_tick.clone();
         let on_toast = on_toast.clone();
         Callback::from(move |e: SubmitEvent| {
@@ -3923,15 +3965,20 @@ fn render_api_keys(
             }
             let auth = auth.clone();
             let key_app = key_app.clone();
+            let new_api_key = new_api_key.clone();
             let reload_tick = reload_tick.clone();
             let on_toast = on_toast.clone();
             spawn_local(async move {
                 let url = format!("/Auth/Keys?app={}", js_sys::encode_uri_component(&app));
-                match api::post_empty(&url, Some(&auth.token), None).await {
-                    Ok(_) => {
+                // The response holds the full key, which the server does not keep.
+                match api::post_json::<Value>(&url, Some(&auth.token), &json!({})).await {
+                    Ok(v) => {
                         key_app.set(String::new());
                         reload_tick.set(*reload_tick + 1);
-                        on_toast.emit("API key created".to_string());
+                        match v["AccessToken"].as_str() {
+                            Some(key) => new_api_key.set(Some(key.to_string())),
+                            None => on_toast.emit("API key created".to_string()),
+                        }
                     }
                     Err(err) => on_toast.emit(format!("Create key failed: {err}")),
                 }
@@ -3942,6 +3989,7 @@ fn render_api_keys(
     html! {
         <div>
             <h1 class="jf-admin-page-title">{"API Keys"}</h1>
+            {shown_once_dialog(&NEW_API_KEY_TEXT, new_api_key, on_toast)}
             <form class="jf-admin-card jf-inline-form" style="margin-bottom:18px;" onsubmit={on_create}>
                 <input
                     class="jf-input"
@@ -3962,43 +4010,62 @@ fn render_api_keys(
                 <table class="jf-table">
                     <thead><tr><th>{"App"}</th><th>{"Access Token"}</th><th>{"Action"}</th></tr></thead>
                     <tbody>
-                        {
-                            for api_keys.iter().map(|k| {
-                                let token = k.get("AccessToken").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                let app = k.get("AppName").and_then(|v| v.as_str()).unwrap_or("—").to_string();
-                                let auth = auth.clone();
-                                let tok_del = token.clone();
-                                let reload_tick = reload_tick.clone();
-                                let on_toast = on_toast.clone();
-                                html! {
-                                    <tr>
-                                        <td>{app}</td>
-                                        <td style="font-family:monospace;">{token}</td>
-                                        <td>
-                                            <button
-                                                class="jf-btn jf-btn-ghost"
-                                                onclick={Callback::from(move |_| {
-                                                    let auth = auth.clone();
-                                                    let tok_del = tok_del.clone();
-                                                    let reload_tick = reload_tick.clone();
-                                                    let on_toast = on_toast.clone();
-                                                    spawn_local(async move {
-                                                        if api::delete_empty(&format!("/Auth/Keys/{tok_del}"), Some(&auth.token)).await.is_ok() {
-                                                            reload_tick.set(*reload_tick + 1);
-                                                            on_toast.emit("API key revoked".to_string());
-                                                        }
-                                                    });
-                                                })}
-                                            >{"Revoke"}</button>
-                                        </td>
-                                    </tr>
-                                }
-                            })
-                        }
+                        { for api_keys.iter().map(|k| api_key_row(k, auth, reload_tick, on_toast)) }
                     </tbody>
                 </table>
             </div>
         </div>
+    }
+}
+
+/// Where to revoke a listed key: by its numeric row id, since the listed value is masked.
+fn api_key_revoke_url(key: &Value) -> Option<String> {
+    let id = key.get("Id").and_then(Value::as_i64)?;
+    Some(format!("/Auth/Keys/{id}"))
+}
+
+/// One row of the API key table; Revoke is disabled if the row has no numeric id.
+fn api_key_row(
+    key: &Value,
+    auth: &SessionAuth,
+    reload_tick: &UseStateHandle<u32>,
+    on_toast: &Callback<String>,
+) -> Html {
+    let field = |name: &str| key.get(name).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let url = api_key_revoke_url(key);
+    let revoke = {
+        let url = url.clone();
+        let auth = auth.clone();
+        let reload_tick = reload_tick.clone();
+        let on_toast = on_toast.clone();
+        Callback::from(move |_: MouseEvent| {
+            let Some(url) = url.clone() else {
+                return;
+            };
+            let auth = auth.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            spawn_local(async move {
+                match api::delete_empty(&url, Some(&auth.token)).await {
+                    Ok(()) => {
+                        reload_tick.set(*reload_tick + 1);
+                        on_toast.emit("API key revoked".to_string());
+                    }
+                    Err(err) => on_toast.emit(format!("Revoke failed: {err}")),
+                }
+            });
+        })
+    };
+    html! {
+        <tr>
+            <td>{field("AppName")}</td>
+            <td style="font-family:monospace;">{field("AccessToken")}</td>
+            <td>
+                <button class="jf-btn jf-btn-ghost" disabled={url.is_none()} onclick={revoke}>
+                    {"Revoke"}
+                </button>
+            </td>
+        </tr>
     }
 }
 
@@ -4086,6 +4153,13 @@ fn render_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_key_revoke_url_uses_numeric_id() {
+        let key = json!({ "Id": 7, "AccessToken": "abcd…", "AppName": "Sonarr" });
+        assert_eq!(api_key_revoke_url(&key).as_deref(), Some("/Auth/Keys/7"));
+        assert_eq!(api_key_revoke_url(&json!({ "AccessToken": "abcd…" })), None);
+    }
 
     #[test]
     fn admin_config_library_settings_and_policies_roundtrip() {

@@ -12,42 +12,112 @@ use crate::{new_id, normalize_id, Db};
 impl Db {
     // ---- API Keys ----
 
-    pub async fn create_api_key(&self, app_name: &str, token: &str) -> Result<ApiKeyRow, sqlx::Error> {
+    /// Stores an API key by its hash; `display` is the masked value listed to admins.
+    pub async fn create_api_key(
+        &self,
+        app_name: &str,
+        token_hash: &str,
+        display: &str,
+    ) -> Result<ApiKeyRow, sqlx::Error> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
-            "INSERT INTO api_keys (access_token, app_name, date_created) VALUES (?, ?, ?)",
+        let res = sqlx::query(
+            "INSERT INTO api_keys (access_token, token_hash, app_name, date_created)
+             VALUES (?, ?, ?, ?)",
         )
-        .bind(token)
+        .bind(display)
+        .bind(token_hash)
         .bind(app_name)
         .bind(&now)
         .execute(self.pool())
         .await?;
         Ok(ApiKeyRow {
-            access_token: token.to_string(),
+            id: res.last_insert_rowid(),
+            access_token: display.to_string(),
             app_name: app_name.to_string(),
             date_created: now,
         })
     }
 
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyRow>, sqlx::Error> {
-        sqlx::query_as::<_, ApiKeyRow>("SELECT * FROM api_keys ORDER BY date_created DESC")
-            .fetch_all(self.pool())
-            .await
+        sqlx::query_as::<_, ApiKeyRow>(
+            "SELECT id, access_token, app_name, date_created FROM api_keys
+             ORDER BY date_created DESC",
+        )
+        .fetch_all(self.pool())
+        .await
     }
 
-    pub async fn get_api_key(&self, token: &str) -> Result<Option<ApiKeyRow>, sqlx::Error> {
-        sqlx::query_as::<_, ApiKeyRow>("SELECT * FROM api_keys WHERE access_token = ?")
-            .bind(token)
-            .fetch_optional(self.pool())
-            .await
+    pub async fn get_api_key_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<ApiKeyRow>, sqlx::Error> {
+        sqlx::query_as::<_, ApiKeyRow>(
+            "SELECT id, access_token, app_name, date_created FROM api_keys WHERE token_hash = ?",
+        )
+        .bind(token_hash)
+        .fetch_optional(self.pool())
+        .await
     }
 
-    pub async fn delete_api_key(&self, token: &str) -> Result<bool, sqlx::Error> {
-        let res = sqlx::query("DELETE FROM api_keys WHERE access_token = ?")
-            .bind(token)
+    /// Rows not hashed yet; their `access_token` still holds the full key.
+    pub async fn list_unhashed_api_keys(&self) -> Result<Vec<ApiKeyRow>, sqlx::Error> {
+        sqlx::query_as::<_, ApiKeyRow>(
+            "SELECT id, access_token, app_name, date_created FROM api_keys
+             WHERE token_hash IS NULL",
+        )
+        .fetch_all(self.pool())
+        .await
+    }
+
+    /// Sets the hash and masked display value of a row that is not hashed yet.
+    pub async fn set_api_key_hash(
+        &self,
+        id: i64,
+        token_hash: &str,
+        display: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "UPDATE api_keys SET token_hash = ?, access_token = ?
+             WHERE id = ? AND token_hash IS NULL",
+        )
+        .bind(token_hash)
+        .bind(display)
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_api_key_by_hash(&self, token_hash: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM api_keys WHERE token_hash = ?")
+            .bind(token_hash)
             .execute(self.pool())
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_api_key_by_id(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM api_keys WHERE id = ?")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Deletes the key with this masked display value if exactly one key has it. Returns how
+    /// many keys have it; with more than one, nothing is deleted. Rows not hashed yet are
+    /// skipped: their display column still holds the full key.
+    pub async fn delete_api_key_by_display(&self, display: &str) -> Result<usize, sqlx::Error> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM api_keys WHERE access_token = ? AND token_hash IS NOT NULL",
+        )
+        .bind(display)
+        .fetch_all(self.pool())
+        .await?;
+        if let [id] = ids.as_slice() {
+            self.delete_api_key_by_id(*id).await?;
+        }
+        Ok(ids.len())
     }
 
     // ---- Activity Log ----
@@ -782,10 +852,14 @@ mod tests {
     #[tokio::test]
     async fn api_keys_activity_log_and_playlists_crud() {
         let db = connect_in_memory().await.unwrap();
-        let key = db.create_api_key("Sonarr", "tok_sonarr_1").await.unwrap();
+        let key = db.create_api_key("Sonarr", "hash_sonarr_1", "tok_…").await.unwrap();
         assert_eq!(key.app_name, "Sonarr");
-        assert!(db.get_api_key("tok_sonarr_1").await.unwrap().is_some());
-        assert!(db.delete_api_key("tok_sonarr_1").await.unwrap());
+        assert_eq!(key.id, 1);
+        let found = db.get_api_key_by_hash("hash_sonarr_1").await.unwrap().unwrap();
+        assert_eq!((found.id, found.access_token.as_str()), (key.id, "tok_…"));
+        assert!(!db.delete_api_key_by_hash("no_such_hash").await.unwrap());
+        assert!(db.delete_api_key_by_id(key.id).await.unwrap());
+        assert!(db.get_api_key_by_hash("hash_sonarr_1").await.unwrap().is_none());
 
         db.add_activity_log("User login", "AuthenticationSucceeded", None, None, Some("admin"))
             .await

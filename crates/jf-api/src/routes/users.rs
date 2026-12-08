@@ -392,24 +392,37 @@ async fn create_api_key(
     auth: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<CreateKeyQuery>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    let token = jf_auth::generate_token();
-    state.db.create_api_key(&q.app, &token).await?;
-    Ok(StatusCode::NO_CONTENT)
+    // Upstream answers 204; the full key is returned here once because only its hash is kept.
+    let key = jf_auth::create_api_key(&state.db, &q.app).await?;
+    Ok(Json(json!({ "AccessToken": key })))
 }
 
+/// Revokes a key given, in this order: the full key, its numeric row id (`Id` in
+/// `GET /Auth/Keys`), or the masked value listed as `AccessToken`, which upstream clients
+/// revoke by.
 async fn revoke_api_key(
     auth: AuthUser,
     State(state): State<AppState>,
-    Path(key): Path<String>,
+    Path(value): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    state.db.delete_api_key(&key).await?;
+    let db = &state.db;
+    let mut deleted = db.delete_api_key_by_hash(&jf_auth::hash_token(&value)).await?;
+    if !deleted && let Ok(id) = value.parse::<i64>() {
+        deleted = db.delete_api_key_by_id(id).await?;
+    }
+    if !deleted && db.delete_api_key_by_display(&value).await? > 1 {
+        return Err(ApiError::BadRequest(
+            "Several API keys are listed with this value; delete by Id".to_string(),
+        ));
+    }
+    // A value that matches no key gets 204 as upstream.
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -143,8 +143,8 @@ async fn users_auth_api_keys_devices_and_display_prefs() {
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // API Keys CRUD + auth using API key
-    let (st, _) = h
+    // API Keys CRUD + auth using API key (the full key is only in the create response)
+    let (st, created) = h
         .json_req(
             Method::POST,
             "/Auth/Keys?app=IntegrationTest",
@@ -152,13 +152,14 @@ async fn users_auth_api_keys_devices_and_display_prefs() {
             None,
         )
         .await;
-    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(st, StatusCode::OK);
+    let api_key = created["AccessToken"].as_str().unwrap().to_string();
 
     let (st, keys) = h
         .json_req(Method::GET, "/Auth/Keys", Some(&admin_token), None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    let api_key = keys["Items"][0]["AccessToken"].as_str().unwrap().to_string();
+    assert_eq!(keys["Items"][0]["AppName"], "IntegrationTest");
 
     // Authenticate an admin endpoint with the generated API key
     let (st, _) = h

@@ -99,6 +99,17 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         .await?
         .unwrap_or_else(jf_db::new_id);
 
+    // Keys from earlier versions are in plain text and authenticate only once hashed. A failure
+    // stops startup rather than leaving them in the database.
+    let hashed = jf_auth::ensure_api_keys_hashed(&db).await?;
+    if hashed > 0 {
+        info!(count = hashed, "hashed API keys stored in plain text");
+        // The old values stay in freed pages of the file until it is rewritten.
+        if let Err(e) = db.vacuum().await {
+            warn!(error = %e, "could not compact the database; old API keys may remain on disk");
+        }
+    }
+
     let user_plugins = cfg.data_dir.join("plugins");
     let bundled_plugins = cfg.bundled_plugins_dir();
     let found = jf_plugins::discover(bundled_plugins.as_deref(), &user_plugins);

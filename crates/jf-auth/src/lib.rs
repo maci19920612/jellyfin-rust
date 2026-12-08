@@ -103,6 +103,37 @@ pub fn generate_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The stored display value of an API key: its first 4 characters + `…`.
+fn mask_api_key(key: &str) -> String {
+    let prefix: String = key.chars().take(4).collect();
+    format!("{prefix}…")
+}
+
+/// Creates an API key and returns it. Only its hash and masked display value are stored, so
+/// the full key cannot be retrieved again.
+pub async fn create_api_key(db: &Db, app_name: &str) -> Result<String, AuthError> {
+    let key = generate_token();
+    db.create_api_key(app_name, &hash_token(&key), &mask_api_key(&key))
+        .await?;
+    Ok(key)
+}
+
+/// Hashes API keys that earlier versions stored in plain text and masks the stored value.
+/// Idempotent; returns the number of keys hashed.
+pub async fn ensure_api_keys_hashed(db: &Db) -> Result<u64, AuthError> {
+    let mut hashed = 0;
+    for row in db.list_unhashed_api_keys().await? {
+        let key = &row.access_token;
+        if db
+            .set_api_key_hash(row.id, &hash_token(key), &mask_api_key(key))
+            .await?
+        {
+            hashed += 1;
+        }
+    }
+    Ok(hashed)
+}
+
 pub async fn create_user(
     db: &Db,
     name: &str,
@@ -232,13 +263,16 @@ pub async fn authenticate_token(
         return Ok((user, session));
     }
 
-    // Also accept valid admin API keys (matching Jellyfin ApiKey authentication)
-    if let Some(api_key) = db.get_api_key(token).await? {
+    // Also accept valid admin API keys (matching Jellyfin ApiKey authentication), looked up
+    // by hash only.
+    if let Some(api_key) = db.get_api_key_by_hash(&hashed).await? {
         let users = db.list_users().await?;
         if let Some(admin) = users.into_iter().find(|u| u.is_admin && !u.is_disabled) {
             let synthetic = SessionRow {
                 id: format!("apikey-{}", api_key.app_name),
-                token: api_key.access_token,
+                // The key as the client sent it (kept in memory only), so HLS playlists can
+                // pass it on as `api_key` like before.
+                token: token.to_string(),
                 user_id: admin.id.clone(),
                 client: api_key.app_name,
                 device_name: "API Key".to_string(),

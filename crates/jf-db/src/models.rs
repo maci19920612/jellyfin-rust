@@ -47,6 +47,10 @@ pub struct SessionRow {
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ApiKeyRow {
+    /// Numeric like upstream's `AuthenticationInfo.Id` (int64).
+    pub id: i64,
+    /// Display value: the key's first 4 characters + `…`. Only rows written before keys were
+    /// hashed hold the full key here, until `jf_auth::ensure_api_keys_hashed` runs at startup.
     pub access_token: String,
     pub app_name: String,
     pub date_created: String,

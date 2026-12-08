@@ -23,6 +23,16 @@ impl Db {
         &self.pool
     }
 
+    /// Rewrites the database file without free pages and empties the WAL, so replaced or
+    /// dropped content (such as plain-text API keys) does not linger on disk.
+    pub async fn vacuum(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("VACUUM").execute(&self.pool).await?;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn ensure_defaults(&self) -> Result<(), sqlx::Error> {
         let defaults = [
             ("server_id", new_id()),
