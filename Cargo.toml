@@ -34,7 +34,7 @@ ffmpeg-next = "7"
 futures = "0.3"
 http = "1"
 mime_guess = "2"
-quick-xml = "0.37"
+quick-xml = "0.42"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
