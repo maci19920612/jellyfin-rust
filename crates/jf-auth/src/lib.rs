@@ -1,6 +1,7 @@
 pub mod header;
 pub mod limiter;
 pub mod password;
+pub mod stream_token;
 
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
@@ -270,9 +271,9 @@ pub async fn authenticate_token(
         if let Some(admin) = users.into_iter().find(|u| u.is_admin && !u.is_disabled) {
             let synthetic = SessionRow {
                 id: format!("apikey-{}", api_key.app_name),
-                // The key as the client sent it (kept in memory only), so HLS playlists can
-                // pass it on as `api_key` like before.
-                token: token.to_string(),
+                // The key is never copied into the session: playlists and media URLs carry
+                // stream tokens, and a stored key could end up in a response or a log.
+                token: String::new(),
                 user_id: admin.id.clone(),
                 client: api_key.app_name,
                 device_name: "API Key".to_string(),

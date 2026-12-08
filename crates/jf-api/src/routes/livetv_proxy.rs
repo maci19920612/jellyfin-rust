@@ -17,7 +17,7 @@ use reqwest::redirect::Policy;
 use reqwest::Url;
 
 use crate::error::ApiError;
-use crate::extractors::AuthUser;
+use crate::extractors::MediaAuth;
 use crate::state::AppState;
 
 const MAX_REDIRECTS: usize = 5;
@@ -104,10 +104,11 @@ async fn validate_upstream(raw: &str) -> Result<(Url, Option<(String, Vec<Socket
 }
 
 pub async fn stream_channel(
-    _auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path(channel_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    auth.authorize_channel(&state, &channel_id).await?;
     let ch = state
         .db
         .get_live_tv_channel(&channel_id)

@@ -30,7 +30,10 @@ impl TestHarness {
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db = jf_db::connect_in_memory().await.expect("in-memory db");
-        let state = AppState::new(db, tmp_dir.clone());
+        let secret = jf_auth::stream_token::load_or_create_secret(&db)
+            .await
+            .expect("stream token secret");
+        let state = AppState::new(db, tmp_dir.clone()).with_stream_token_secret(secret);
         let app = build_router(state.clone());
         Self {
             app,
@@ -56,7 +59,12 @@ impl TestHarness {
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db = jf_db::connect_in_memory().await.expect("in-memory db");
-        let state = AppState::new(db, tmp_dir.clone()).with_media_dir(media_dir);
+        let secret = jf_auth::stream_token::load_or_create_secret(&db)
+            .await
+            .expect("stream token secret");
+        let state = AppState::new(db, tmp_dir.clone())
+            .with_media_dir(media_dir)
+            .with_stream_token_secret(secret);
         let app = build_router(state.clone());
         Self {
             app,

@@ -1174,7 +1174,9 @@ name = "jf-auth"
 version = "12.4.0"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "chrono",
+ "hmac",
  "jf-db",
  "rand 0.8.8",
  "sha2",

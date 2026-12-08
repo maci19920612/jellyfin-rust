@@ -699,6 +699,15 @@ pub struct QueryResult<T> {
     pub start_index: i64,
 }
 
+/// A stream token and its lifetime, from `POST /Items/{id}/StreamToken` or
+/// `POST /Auth/ImageToken`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct StreamTokenDto {
+    pub stream_token: String,
+    pub expires_in_seconds: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PlaybackInfoResponseDto {

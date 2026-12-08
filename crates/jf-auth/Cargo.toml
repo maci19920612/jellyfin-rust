@@ -5,7 +5,9 @@ edition.workspace = true
 
 [dependencies]
 argon2.workspace = true
+base64 = "0.22"
 chrono.workspace = true
+hmac = "0.12"
 jf-db.workspace = true
 rand.workspace = true
 sha2 = "0.10"

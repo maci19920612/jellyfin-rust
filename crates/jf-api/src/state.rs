@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
+use jf_auth::stream_token::StreamScope;
 use jf_db::{Db, ItemAccess, ItemRow, UserRow};
 use jf_media::{HwAccel, TranscodeLimits, TranscodeManager};
 use serde_json::json;
@@ -39,6 +41,9 @@ pub struct AppState {
     pub image_fetcher: Arc<dyn crate::net::ImageFetcher>,
     /// Image URLs recently offered to admins in the image picker, the only ones it downloads.
     pub offered_images: Arc<crate::routes::remote::OfferedImages>,
+    /// Signs and verifies stream tokens (see `jf_auth::stream_token`). Random per process
+    /// unless set with [`Self::with_stream_token_secret`].
+    pub stream_token_secret: Arc<[u8]>,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -88,6 +93,7 @@ impl AppState {
             login_limiter: Arc::new(jf_auth::LoginLimiter::default()),
             trusted_proxies: Default::default(),
             setup_token: None,
+            stream_token_secret: Arc::from(jf_auth::stream_token::generate_secret()),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -134,9 +140,20 @@ impl AppState {
         self
     }
 
+    /// Uses the server's stored secret, so stream tokens outlive a restart.
+    pub fn with_stream_token_secret(mut self, secret: [u8; 32]) -> Self {
+        self.stream_token_secret = Arc::from(secret);
+        self
+    }
+
     pub fn with_media_dir(mut self, media_dir: PathBuf) -> Self {
         self.media_dir = media_dir;
         self
+    }
+
+    /// A stream token for `user_id` and `scope` that lasts `ttl`.
+    pub fn mint_stream_token(&self, user_id: &str, scope: &StreamScope, ttl: Duration) -> String {
+        jf_auth::stream_token::mint(&self.stream_token_secret, user_id, scope, ttl)
     }
 
     /// The item if `user` may see it. A hidden item is `NotFound`, the same as a

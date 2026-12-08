@@ -1,23 +1,25 @@
 use std::path::Path as FsPath;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http::{header, HeaderMap, StatusCode};
-use jf_db::{new_id, UserRow};
+use jf_auth::stream_token::{StreamScope, ITEM_TOKEN_TTL};
+use jf_db::new_id;
 use jf_media::{
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
-    shift_vtt_timestamps, HlsParams, TranscodeError,
+    shift_vtt_timestamps, HlsParams, SessionDenied, SessionRequester, TranscodeError,
 };
 use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::dto::{build_media_source, PlaybackInfoResponseDto};
+use crate::dto::{build_media_source, PlaybackInfoResponseDto, StreamTokenDto};
 use crate::error::ApiError;
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, MediaAuth};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -26,6 +28,7 @@ pub fn routes() -> Router<AppState> {
             "/Items/{item_id}/PlaybackInfo",
             get(playback_info).post(playback_info),
         )
+        .route("/Items/{item_id}/StreamToken", post(create_stream_token))
         .route("/Videos/{item_id}/stream", get(stream_video))
         .route("/Videos/{item_id}/stream.{container}", get(stream_video_ext))
         .route("/Videos/{item_id}/transcode.mp4", get(transcode_fmp4))
@@ -63,8 +66,6 @@ struct HlsQuery {
     audio_stream_index: Option<usize>,
     #[serde(default, alias = "AllowHevc")]
     allow_hevc: bool,
-    #[serde(alias = "api_key", alias = "ApiKey", alias = "token")]
-    api_key: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -83,7 +84,16 @@ fn transcode_error(e: TranscodeError) -> ApiError {
         TranscodeError::JobFailed => ApiError::NotFound(
             "The transcode of this play session failed, start a new one".to_string(),
         ),
+        TranscodeError::Denied(denied) => session_denied(denied),
         other => ApiError::Internal(anyhow::anyhow!(other)),
+    }
+}
+
+/// Another item's play session does not exist for this item; another user's is forbidden.
+fn session_denied(denied: SessionDenied) -> ApiError {
+    match denied {
+        SessionDenied::OtherItem => ApiError::NotFound("Play session not found".to_string()),
+        SessionDenied::OtherUser => ApiError::Forbidden,
     }
 }
 
@@ -106,13 +116,39 @@ async fn playback_info(
     }))
 }
 
-async fn transcode_fmp4(
+/// A token for fetching the media of an item, or of a Live TV channel, by URL.
+async fn create_stream_token(
     auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<StreamTokenDto>, ApiError> {
+    let id = match state.get_accessible_item(&auth.user, &item_id).await {
+        Ok(item) => item.id,
+        // Every signed-in user may watch every channel (see `livetv_proxy`).
+        Err(ApiError::NotFound(msg)) => match state.db.get_live_tv_channel(&item_id).await? {
+            Some(channel) => channel.id,
+            None => return Err(ApiError::NotFound(msg)),
+        },
+        Err(e) => return Err(e),
+    };
+    Ok(Json(StreamTokenDto {
+        stream_token: item_stream_token(&state, &auth.user.id, id, ITEM_TOKEN_TTL),
+        expires_in_seconds: ITEM_TOKEN_TTL.as_secs(),
+    }))
+}
+
+fn item_stream_token(state: &AppState, user_id: &str, item_id: String, ttl: Duration) -> String {
+    state.mint_stream_token(user_id, &StreamScope::Item(item_id), ttl)
+}
+
+async fn transcode_fmp4(
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     Query(q): Query<HlsQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    let user = auth.authorize_item(&state, &item_id).await?;
+    let item = state.get_accessible_item(&user, &item_id).await?;
     let input_path = item
         .path
         .as_deref()
@@ -136,7 +172,7 @@ async fn transcode_fmp4(
     let rx = state
         .transcode
         .start_fmp4_stream(
-            &auth.user.id,
+            &user.id,
             &input_path,
             can_copy_video,
             state.transcode.default_hwaccel(),
@@ -159,12 +195,13 @@ async fn transcode_fmp4(
 }
 
 async fn hls_master_playlist(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     Query(q): Query<HlsQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    let user = auth.authorize_item(&state, &item_id).await?;
+    let item = state.get_accessible_item(&user, &item_id).await?;
     // Opens nothing: the main.m3u8 request resolves the file when it starts the transcode.
     let _ = item
         .path
@@ -175,15 +212,11 @@ async fn hls_master_playlist(
     if !jf_media::transcode::is_valid_session_id(&play_session_id) {
         return Err(ApiError::BadRequest("Invalid play session ID".to_string()));
     }
-    let effective_token = q
-        .api_key
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&auth.session.token);
-    let mut query_parts: Vec<String> = Vec::new();
-    if !effective_token.is_empty() {
-        query_parts.push(format!("api_key={effective_token}"));
-    }
+    // Players fetch the variant playlist by its URL alone, so it carries a token for this item
+    // (never the session token, which would end up in logs and history).
+    let ttl = auth.derived_ttl(ITEM_TOKEN_TTL);
+    let token = item_stream_token(&state, &user.id, item.id.clone(), ttl);
+    let mut query_parts = vec![format!("stream_token={token}")];
     if let Some(vb) = q.video_bitrate {
         query_parts.push(format!("videoBitrate={vb}"));
     }
@@ -234,12 +267,8 @@ async fn hls_master_playlist(
         out_h,
         has_audio,
     );
-    let playlist = if query_parts.is_empty() {
-        base_playlist
-    } else {
-        let qs = query_parts.join("&");
-        base_playlist.replace("/main.m3u8\n", &format!("/main.m3u8?{qs}\n"))
-    };
+    let qs = query_parts.join("&");
+    let playlist = base_playlist.replace("/main.m3u8\n", &format!("/main.m3u8?{qs}\n"));
     Ok((
         StatusCode::OK,
         [
@@ -256,7 +285,7 @@ async fn hls_master_playlist(
 }
 
 async fn hls_file(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path((item_id, play_session_id, filename)): Path<(String, String, String)>,
     Query(q): Query<HlsQuery>,
@@ -267,14 +296,20 @@ async fn hls_file(
     {
         return Err(ApiError::BadRequest("Invalid HLS session or filename".to_string()));
     }
-    if !state
+    let user = auth.authorize_item(&state, &item_id).await?;
+    let item = state.get_accessible_item(&user, &item_id).await?;
+    // A play session serves one item to one user. Only an admin signed in with a session may
+    // use another user's; a stream token never can.
+    let who = SessionRequester {
+        user_id: &user.id,
+        item_id: &item.id,
+        any_owner: user.is_admin && matches!(auth, MediaAuth::Session(_)),
+    };
+    state
         .transcode
-        .is_session_accessible(&play_session_id, &auth.user.id, auth.user.is_admin)
+        .check_session_access(&play_session_id, &who)
         .await
-    {
-        return Err(ApiError::Forbidden);
-    }
-    let item = state.get_accessible_item(&auth.user, &item_id).await?;
+        .map_err(session_denied)?;
     let input_path = item
         .path
         .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
@@ -296,12 +331,7 @@ async fn hls_file(
         };
         state
             .transcode
-            .ensure_hls_session_for_user(
-                &play_session_id,
-                &auth.user.id,
-                &input_path,
-                &params,
-            )
+            .ensure_hls_session_for(&play_session_id, &who, &input_path, &params)
             .await
             .map_err(transcode_error)?;
     }
@@ -325,28 +355,11 @@ async fn hls_file(
         let raw = read_worker_playlist(&file_path)
             .await
             .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
-        let effective_token = q
-            .api_key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&auth.session.token);
-        // Append api_key to segment URIs so Safari/iOS AVPlayer authenticates every .ts request
-        let body = if !effective_token.is_empty() {
-            raw.lines()
-                .map(|line| {
-                    let trimmed = line.trim();
-                    if trimmed.ends_with(".ts") && !trimmed.starts_with('#') {
-                        format!("{trimmed}?api_key={effective_token}")
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n"
-        } else {
-            raw
-        };
+        // Safari/iOS AVPlayer fetches segments by URL alone, so each carries a fresh token for
+        // this item (never the session token).
+        let ttl = auth.derived_ttl(ITEM_TOKEN_TTL);
+        let token = item_stream_token(&state, &user.id, item.id, ttl);
+        let body = sanitize_worker_playlist(&raw, &token);
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header(
@@ -372,6 +385,51 @@ async fn hls_file(
         http::HeaderValue::from_static("private, max-age=3600"),
     );
     Ok(resp)
+}
+
+/// Rewrites a playlist the media worker wrote for serving: a known set of tags and bare segment
+/// file names pass, each segment gets `stream_token`, everything else is dropped. The worker's
+/// output is untrusted, so it cannot point a player (and the token) at another location.
+fn sanitize_worker_playlist(raw: &str, token: &str) -> String {
+    let mut body = String::new();
+    for line in raw.lines().map(str::trim) {
+        let keep = if let Some(tag) = line.strip_prefix('#') {
+            is_allowed_playlist_tag(tag)
+        } else if line.ends_with(".ts") && jf_media::transcode::is_valid_hls_filename(line) {
+            body.push_str(line);
+            body.push_str("?stream_token=");
+            body.push_str(token);
+            body.push('\n');
+            continue;
+        } else {
+            false
+        };
+        if keep {
+            body.push_str(line);
+            body.push('\n');
+        } else if !line.is_empty() {
+            tracing::debug!("dropped a line of a worker-written HLS playlist");
+        }
+    }
+    body
+}
+
+/// The tags (without the leading `#`) an HLS media playlist from the transcoder may contain.
+fn is_allowed_playlist_tag(tag: &str) -> bool {
+    let digits = |v: &str| !v.is_empty() && v.len() <= 10 && v.bytes().all(|b| b.is_ascii_digit());
+    match tag.split_once(':') {
+        None => matches!(
+            tag,
+            "EXTM3U" | "EXT-X-INDEPENDENT-SEGMENTS" | "EXT-X-DISCONTINUITY" | "EXT-X-ENDLIST"
+        ),
+        Some(("EXT-X-VERSION" | "EXT-X-TARGETDURATION" | "EXT-X-MEDIA-SEQUENCE", v)) => digits(v),
+        Some(("EXT-X-PLAYLIST-TYPE", v)) => matches!(v, "EVENT" | "VOD"),
+        Some(("EXTINF", v)) => v.strip_suffix(',').is_some_and(|d| {
+            let (int, frac) = d.split_once('.').unwrap_or((d, "0"));
+            digits(int) && digits(frac)
+        }),
+        Some(_) => false,
+    }
 }
 
 async fn read_worker_playlist(path: &FsPath) -> std::io::Result<String> {
@@ -411,12 +469,13 @@ struct SubtitleQuery {
 }
 
 async fn get_subtitle(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path((item_id, _media_source_id, index, _format)): Path<(String, String, i32, String)>,
     Query(q): Query<SubtitleQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    let user = auth.authorize_item(&state, &item_id).await?;
+    let item = state.get_accessible_item(&user, &item_id).await?;
     let path_str = item
         .path
         .as_deref()
@@ -481,11 +540,12 @@ async fn get_subtitle(
 
 async fn stream_item(
     state: &AppState,
-    user: &UserRow,
+    auth: &MediaAuth,
     item_id: &str,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let item = state.get_accessible_item(user, item_id).await?;
+    let user = auth.authorize_item(state, item_id).await?;
+    let item = state.get_accessible_item(&user, item_id).await?;
     let path_str = item
         .path
         .ok_or_else(|| ApiError::NotFound("Item has no playable media file".to_string()))?;
@@ -501,37 +561,69 @@ async fn stream_item(
 }
 
 async fn stream_video(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &auth.user, &item_id, &headers).await
+    stream_item(&state, &auth, &item_id, &headers).await
 }
 
 async fn stream_video_ext(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path((item_id, _container)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &auth.user, &item_id, &headers).await
+    stream_item(&state, &auth, &item_id, &headers).await
 }
 
 async fn stream_audio(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &auth.user, &item_id, &headers).await
+    stream_item(&state, &auth, &item_id, &headers).await
 }
 
 async fn stream_audio_ext(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path((item_id, _container)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    stream_item(&state, &auth.user, &item_id, &headers).await
+    stream_item(&state, &auth, &item_id, &headers).await
+}
+
+#[cfg(test)]
+mod playlist_tests {
+    use super::sanitize_worker_playlist;
+
+    const NORMAL: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n\
+        #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.000000,\nseg_00000.ts\n\
+        #EXT-X-DISCONTINUITY\n#EXTINF:3.5,\nseg_00001.ts\n#EXT-X-ENDLIST\n";
+
+    #[test]
+    fn a_normal_playlist_only_gains_tokens() {
+        let out = sanitize_worker_playlist(NORMAL, "T");
+        let expected = NORMAL
+            .replace("seg_00000.ts", "seg_00000.ts?stream_token=T")
+            .replace("seg_00001.ts", "seg_00001.ts?stream_token=T");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn foreign_lines_are_dropped() {
+        let raw = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://evil.example/k\"\n\
+            #EXTINF:4.0,\nhttps://evil.example/x.ts\n#EXTINF:4.0,\n../seg_00000.ts\n\
+            #EXTINF:4.0,\n//evil.example/y.ts\n#EXTINF:4.0,\n/abs/z.ts\n\
+            #EXT-X-MAP:URI=\"http://evil.example/i\"\n#EXTINF:x,\nseg_00002.ts\n";
+        let out = sanitize_worker_playlist(raw, "T");
+        assert!(!out.contains("evil"), "{out}");
+        assert!(!out.contains(".."), "{out}");
+        assert!(!out.contains("/abs"), "{out}");
+        assert!(!out.contains("EXT-X-KEY") && !out.contains("EXT-X-MAP"), "{out}");
+        assert!(out.contains("seg_00002.ts?stream_token=T"));
+    }
 }

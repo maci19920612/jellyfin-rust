@@ -214,6 +214,18 @@ async fn person_image_is_served() {
     assert_eq!(&bytes[..], &png[..]);
     let (_, dto) = h.json_req(Method::GET, "/Persons/Ada%20Example", Some(&token), None).await;
     assert!(dto["ImageTags"]["Primary"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // The web client fetches images with an image token instead of its session token.
+    let (st, body) = h.json_req(Method::POST, "/Auth/ImageToken", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let image_token = body["StreamToken"].as_str().expect("StreamToken");
+    let req = http::Request::builder()
+        .uri(format!("{uri}?stream_token={image_token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (st, _, bytes) = h.send(req).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&bytes[..], &png[..]);
 }
 
 #[tokio::test]

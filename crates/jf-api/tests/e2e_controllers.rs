@@ -1600,8 +1600,8 @@ async fn safari_and_ios_hls_api_key_chain_and_byte_ranges_e2e() {
         .expect("child playlist URI missing")
         .to_string();
     assert!(
-        child_url.contains(&format!("api_key={token}")),
-        "master.m3u8 must forward api_key to main.m3u8, got: {child_url}"
+        child_url.contains("stream_token=") && !child_url.contains(&token),
+        "master.m3u8 must pass a stream token, not the session, to main.m3u8, got: {child_url}"
     );
 
     // 2. AVPlayer follows child playlist URI with NO Authorization header
@@ -1620,8 +1620,8 @@ async fn safari_and_ios_hls_api_key_chain_and_byte_ranges_e2e() {
         .expect("segment URI missing")
         .to_string();
     assert!(
-        seg_uri.contains(&format!("?api_key={token}")),
-        "main.m3u8 must append api_key to every .ts segment, got: {seg_uri}"
+        seg_uri.contains("?stream_token=") && !seg_uri.contains(&token),
+        "main.m3u8 must append a stream token to every .ts segment, got: {seg_uri}"
     );
 
     // 3. AVPlayer fetches .ts segment with Range header and NO Authorization header

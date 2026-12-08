@@ -111,6 +111,8 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         }
     }
 
+    let stream_token_secret = jf_auth::stream_token::load_or_create_secret(&db).await?;
+
     let user_plugins = cfg.data_dir.join("plugins");
     let bundled_plugins = cfg.bundled_plugins_dir();
     let found = jf_plugins::discover(bundled_plugins.as_deref(), &user_plugins);
@@ -183,7 +185,8 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_dlna_enabled(cfg.enable_dlna)
     .with_trusted_proxies(cfg.parsed_trusted_proxies()?)
     .with_transcode_limits(cfg.transcode_limits())
-    .with_setup_token(setup_token);
+    .with_setup_token(setup_token)
+    .with_stream_token_secret(stream_token_secret);
 
     // Stops idle HLS sessions and keeps the transcode directory under its cap until exit.
     state.transcode.spawn_background_reaper();
