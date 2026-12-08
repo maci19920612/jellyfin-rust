@@ -117,6 +117,7 @@ async fn transcode_fmp4(
         .path
         .as_deref()
         .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
+    let input_path = state.resolve_media_file(input_path)?;
 
     let can_copy_video = item.media_streams().iter().any(|s| {
         s.stream_type == "Video"
@@ -136,7 +137,7 @@ async fn transcode_fmp4(
         .transcode
         .start_fmp4_stream(
             &auth.user.id,
-            FsPath::new(input_path),
+            &input_path,
             can_copy_video,
             state.transcode.default_hwaccel(),
             start_secs,
@@ -164,6 +165,7 @@ async fn hls_master_playlist(
     Query(q): Query<HlsQuery>,
 ) -> Result<Response, ApiError> {
     let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    // Opens nothing: the main.m3u8 request resolves the file when it starts the transcode.
     let _ = item
         .path
         .as_deref()
@@ -278,6 +280,7 @@ async fn hls_file(
         .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
 
     if filename == "main.m3u8" {
+        let input_path = state.resolve_media_file(&input_path)?;
         let params = HlsParams {
             video_bitrate: q.video_bitrate.unwrap_or(4_000_000).clamp(150_000, 40_000_000),
             audio_bitrate: q.audio_bitrate.unwrap_or(192_000).clamp(64_000, 512_000),
@@ -296,7 +299,7 @@ async fn hls_file(
             .ensure_hls_session_for_user(
                 &play_session_id,
                 &auth.user.id,
-                FsPath::new(&input_path),
+                &input_path,
                 &params,
             )
             .await
@@ -418,7 +421,7 @@ async fn get_subtitle(
         .path
         .as_deref()
         .ok_or_else(|| ApiError::NotFound("Item has no media file".to_string()))?;
-    let media_path = FsPath::new(path_str);
+    let media_path = state.resolve_media_file(path_str)?;
 
     let embedded_streams = item.media_streams();
     let base_ext_idx = embedded_streams
@@ -429,15 +432,16 @@ async fn get_subtitle(
         .unwrap_or(0);
 
     let vtt = if index >= base_ext_idx {
-        let externals = discover_external_subtitles(media_path);
+        let externals = discover_external_subtitles(&media_path);
         let sub = externals
             .get((index - base_ext_idx) as usize)
             .ok_or_else(|| ApiError::NotFound("Subtitle track not found".to_string()))?;
-        load_external_subtitle_vtt(&sub.path)
+        let sub_path = state.resolve_media_file(&sub.path.to_string_lossy())?;
+        load_external_subtitle_vtt(&sub_path)
             .await
             .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
     } else {
-        extract_embedded_subtitle_vtt(media_path, index)
+        extract_embedded_subtitle_vtt(&media_path, index)
             .await
             .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
     };
@@ -448,7 +452,7 @@ async fn get_subtitle(
         .unwrap_or(0.0);
     let user_offset = q.offset_seconds.unwrap_or(0.0);
     let base_shift = if start_secs > 0.0 {
-        resolve_actual_start_secs(media_path, start_secs).await
+        resolve_actual_start_secs(&media_path, start_secs).await
     } else {
         0.0
     };
@@ -485,7 +489,8 @@ async fn stream_item(
     let path_str = item
         .path
         .ok_or_else(|| ApiError::NotFound("Item has no playable media file".to_string()))?;
-    let mut resp = jf_media::stream_file(FsPath::new(&path_str), headers)
+    let path = state.resolve_media_file(&path_str)?;
+    let mut resp = jf_media::stream_file(&path, headers)
         .await
         .map_err(|_| ApiError::NotFound("Media file not found on disk".to_string()))?;
     resp.headers_mut().insert(

@@ -1,5 +1,3 @@
-use std::path::Path as FsPath;
-
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -421,8 +419,12 @@ pub async fn pregenerate_missing_thumbnails(state: &AppState, library_id: Option
         if thumb_path.is_file() {
             continue;
         }
-        let video_path = FsPath::new(path_str);
-        if video_path.is_file() && jf_media::extract_thumbnail_jpeg(video_path, &thumb_path).await {
+        let Ok(video_path) = state.resolve_media_file(path_str) else {
+            continue;
+        };
+        if video_path.is_file()
+            && jf_media::extract_thumbnail_jpeg(&video_path, &thumb_path).await
+        {
             generated += 1;
         }
     }

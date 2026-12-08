@@ -194,6 +194,32 @@ impl Drop for TestHarness {
     }
 }
 
+/// A new directory under the system temp dir, removed with its contents when dropped. Holds
+/// what a test keeps outside the harness's data dir, such as a media dir.
+pub struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "jf_scratch_{}_{}",
+            name,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The ffmpeg command line tool: Homebrew's on macOS, otherwise the one on PATH.
 pub fn ffmpeg_bin() -> &'static str {
     if std::path::Path::new("/opt/homebrew/bin/ffmpeg").exists() {

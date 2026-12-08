@@ -22,11 +22,11 @@ pub struct ScanSummary {
     pub items_removed: u64,
 }
 
-pub async fn scan_all_libraries(db: &Db) -> anyhow::Result<ScanSummary> {
+pub async fn scan_all_libraries(db: &Db, media_dir: &Path) -> anyhow::Result<ScanSummary> {
     let libraries = db.list_libraries().await?;
     let mut total = ScanSummary::default();
     for lib in libraries {
-        let s = scan_library(db, &lib).await?;
+        let s = scan_library(db, &lib, media_dir).await?;
         total.libraries_scanned += 1;
         total.items_upserted += s.items_upserted;
         total.items_removed += s.items_removed;
@@ -42,19 +42,42 @@ fn should_descend(root: &Path, dir: &Path) -> bool {
     !dir.join(".ignore").is_file()
 }
 
-pub async fn scan_library(db: &Db, lib: &LibraryRow) -> anyhow::Result<ScanSummary> {
+/// Scans each library root, skipping one that resolves outside `media_dir` (swapped for a symlink
+/// out of it, or left out by a narrower media dir) but keeping its items. Items keep paths under
+/// the root as stored, so their ids survive; files are checked again when they are opened. The
+/// walk follows no symlinks below the root.
+pub async fn scan_library(
+    db: &Db,
+    lib: &LibraryRow,
+    media_dir: &Path,
+) -> anyhow::Result<ScanSummary> {
     let mut summary = ScanSummary {
         libraries_scanned: 1,
         ..Default::default()
     };
     let mut seen_paths = Vec::new();
+    let mut kept_roots = Vec::new();
+    let media_root = std::fs::canonicalize(media_dir).ok();
 
     for root_str in lib.paths() {
-        let root = Path::new(&root_str);
-        if !root.exists() {
+        let Ok(canonical_root) = std::fs::canonicalize(&root_str) else {
             warn!(library = %lib.name, path = %root_str, "library path does not exist");
             continue;
+        };
+        if !media_root
+            .as_ref()
+            .is_some_and(|media| canonical_root.starts_with(media))
+        {
+            warn!(
+                library = %lib.name,
+                path = %root_str,
+                resolved = %canonical_root.display(),
+                "skipping library path that resolves outside the media dir, keeping its items"
+            );
+            kept_roots.push(root_str);
+            continue;
         }
+        let root = Path::new(&root_str);
         // If root itself contains `.ignore`, skip everything (matching DotIgnoreLibraryRootTests)
         if root.join(".ignore").is_file() {
             info!(library = %lib.name, path = %root_str, "skipping library root due to .ignore");
@@ -111,7 +134,9 @@ pub async fn scan_library(db: &Db, lib: &LibraryRow) -> anyhow::Result<ScanSumma
         }
     }
 
-    summary.items_removed = db.delete_missing_paths(&lib.id, &seen_paths).await?;
+    summary.items_removed = db
+        .delete_missing_paths(&lib.id, &seen_paths, &kept_roots)
+        .await?;
     // Link the casts of newly scanned items (from their NFO files) to people.
     db.migrate_people_json().await?;
     info!(
@@ -801,7 +826,7 @@ mod tests {
             .create_library("Movies", "movies", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
         (db, lib, dir, file)
     }
 
@@ -817,7 +842,7 @@ mod tests {
         item.overview = Some("Edited overview".into());
         db.upsert_item(&item).await.unwrap();
 
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
         let after = item_at(&db, &file).await;
         assert_eq!(after.id, item.id);
         assert_eq!(after.name, "Edited Name");
@@ -830,7 +855,7 @@ mod tests {
         let (db, lib, dir, file) = scanned_movie("nfo").await;
         let nfo = file.with_extension("nfo");
         std::fs::write(&nfo, "<movie><title>New Title</title></movie>").unwrap();
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
         let item = item_at(&db, &file).await;
         assert_eq!(item.name, "New Title");
 
@@ -840,7 +865,7 @@ mod tests {
         };
         db.set_item_locks(&item.id, &locks).await.unwrap();
         std::fs::write(&nfo, "<movie><title>Newer Title</title></movie>").unwrap();
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
         assert_eq!(item_at(&db, &file).await.name, "New Title");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -856,7 +881,7 @@ mod tests {
             .unwrap();
         std::fs::write(file.parent().unwrap().join("poster.jpg"), b"img").unwrap();
 
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
         let primary = db.get_item_image(&item.id, "Primary").await.unwrap().unwrap();
         assert_eq!(primary.path, chosen.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
@@ -872,7 +897,7 @@ mod tests {
         let poster = file.parent().unwrap().join("poster.jpg");
         std::fs::write(&poster, b"img").unwrap();
 
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
         let primary = db.get_item_image(&item.id, "Primary").await.unwrap().unwrap();
         assert_eq!(primary.path, poster.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
@@ -889,7 +914,7 @@ mod tests {
         db.set_item_locks(&item.id, &locks).await.unwrap();
         std::fs::write(file.parent().unwrap().join("poster.jpg"), b"img").unwrap();
 
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
         assert!(db.get_item_image(&item.id, "Primary").await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -910,7 +935,7 @@ mod tests {
             .create_library("Shows", "tvshows", &[dir.join("shows").to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &shows).await.unwrap();
+        scan_library(&db, &shows, std::path::Path::new("/")).await.unwrap();
         let series = db.find_items_by_provider_id("Series", "Tvdb", "123").await.unwrap();
         assert_eq!(series.len(), 1, "series ids from the folder name");
 
@@ -918,7 +943,7 @@ mod tests {
             .create_library("Movies", "movies", &[dir.join("movies").to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &movies).await.unwrap();
+        scan_library(&db, &movies, std::path::Path::new("/")).await.unwrap();
         let movie = db.get_item_by_path(&movie_path.to_string_lossy()).await.unwrap().unwrap();
         let ids = movie.provider_ids();
         assert_eq!(ids.get("Tmdb").map(String::as_str), Some("55"), "{ids:?}");
@@ -931,7 +956,7 @@ mod tests {
         enriched.set_provider_ids(&more);
         enriched.tagline = Some("A tagline".into());
         db.upsert_item(&enriched).await.unwrap();
-        scan_library(&db, &movies).await.unwrap();
+        scan_library(&db, &movies, std::path::Path::new("/")).await.unwrap();
         let again = db.get_item_by_path(&movie_path.to_string_lossy()).await.unwrap().unwrap();
         assert_eq!(again.provider_ids().get("Tvdb").map(String::as_str), Some("9"));
         assert_eq!(again.provider_ids().get("Tmdb").map(String::as_str), Some("55"));
@@ -957,12 +982,12 @@ mod tests {
             .create_library("Movies", "movies", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        let summary = scan_library(&db, &lib).await.unwrap();
+        let summary = scan_library(&db, &lib, &dir).await.unwrap();
         assert_eq!(summary.items_upserted, 1);
 
         // Now place .ignore in root — should skip entire library root and prune existing
         std::fs::write(dir.join(".ignore"), b"").unwrap();
-        let summary2 = scan_library(&db, &lib).await.unwrap();
+        let summary2 = scan_library(&db, &lib, &dir).await.unwrap();
         assert_eq!(summary2.items_upserted, 0);
         assert_eq!(summary2.items_removed, 1);
 
@@ -988,7 +1013,7 @@ mod tests {
             .create_library("Shows", "tvshows", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &lib).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
 
         for (file, expected) in &files {
             let path = season.join(file).to_string_lossy().to_string();
@@ -996,5 +1021,90 @@ mod tests {
             assert_eq!(item.name, *expected, "file={file}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skips_library_roots_outside_media_dir() {
+        let db = connect_in_memory().await.unwrap();
+        let base = std::env::temp_dir().join(format!("jf-root-test-{}", new_id()));
+        let media = base.join("media");
+        for dir in [&media.join("real"), &base.join("outside")] {
+            let movie = dir.join("Movie (2024)");
+            std::fs::create_dir_all(&movie).unwrap();
+            std::fs::write(movie.join("Movie (2024).mp4"), b"dummy").unwrap();
+        }
+        // Two roots that are symlinks: one to a folder in the media dir, one out of it.
+        let inside = media.join("inside-link");
+        let escape = media.join("escape-link");
+        std::os::unix::fs::symlink(media.join("real"), &inside).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), &escape).unwrap();
+        let roots = [&inside, &escape].map(|p| p.to_string_lossy().to_string());
+        let lib = db.create_library("Movies", "movies", &roots).await.unwrap();
+
+        let summary = scan_library(&db, &lib, &media).await.unwrap();
+        assert_eq!(summary.items_upserted, 1);
+        let stored = inside.join("Movie (2024)").join("Movie (2024).mp4");
+        let item = db.get_item_by_path(&stored.to_string_lossy()).await.unwrap();
+        assert!(item.is_some(), "the item is stored under the library's own root");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keeps_stored_item_paths_for_non_canonical_root() {
+        let db = connect_in_memory().await.unwrap();
+        let base = std::env::temp_dir().join(format!("jf-root-keep-{}", new_id()));
+        let media = base.join("media");
+        let movie = media.join("disk1").join("movies").join("Movie (2024)");
+        std::fs::create_dir_all(&movie).unwrap();
+        std::fs::write(movie.join("Movie (2024).mp4"), b"dummy").unwrap();
+        // The library root was stored through a symlinked parent directory.
+        std::os::unix::fs::symlink(media.join("disk1"), media.join("current")).unwrap();
+        let root = media.join("current").join("movies");
+        let lib = db
+            .create_library("Movies", "movies", &[root.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        let stored = root.join("Movie (2024)").join("Movie (2024).mp4");
+        let stored = stored.to_string_lossy();
+
+        scan_library(&db, &lib, &media).await.unwrap();
+        let first = db.get_item_by_path(&stored).await.unwrap();
+        let first = first.expect("the item is stored under the library's own root");
+        let rescan = scan_library(&db, &lib, &media).await.unwrap();
+        assert_eq!(rescan.items_removed, 0);
+        let second = db.get_item_by_path(&stored).await.unwrap().unwrap();
+        assert_eq!(second.id, first.id);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn keeps_items_of_root_outside_media_dir() {
+        let db = connect_in_memory().await.unwrap();
+        let base = std::env::temp_dir().join(format!("jf-root-kept-{}", new_id()));
+        let roots = [base.join("media").join("a"), base.join("other").join("b")];
+        for (root, name) in roots.iter().zip(["Movie A (2024)", "Movie B (2024)"]) {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join(format!("{name}.mp4")), b"dummy").unwrap();
+        }
+        let paths = roots.clone().map(|p| p.to_string_lossy().to_string());
+        let lib = db.create_library("Movies", "movies", &paths).await.unwrap();
+        let summary = scan_library(&db, &lib, &base).await.unwrap();
+        assert_eq!(summary.items_upserted, 2);
+        let b_path = roots[1].join("Movie B (2024)").join("Movie B (2024).mp4");
+        let b_path = b_path.to_string_lossy();
+        let b = db.get_item_by_path(&b_path).await.unwrap().unwrap();
+
+        // The media dir is narrowed so root b falls outside it, and a file of root a is gone.
+        std::fs::remove_dir_all(roots[0].join("Movie A (2024)")).unwrap();
+        let summary = scan_library(&db, &lib, &base.join("media")).await.unwrap();
+        assert_eq!(summary.items_removed, 1, "only root a's missing item is removed");
+        let kept = db.get_item_by_path(&b_path).await.unwrap();
+        assert_eq!(kept.map(|item| item.id), Some(b.id));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

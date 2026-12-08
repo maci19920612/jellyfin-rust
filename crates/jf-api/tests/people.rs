@@ -17,7 +17,7 @@ async fn movie_library(h: &TestHarness, name: &str, title: &str, people: Value) 
     let lib = h.state.db.create_library(name, "movies", &[dir.to_string_lossy().to_string()]).await.unwrap();
     let options = json!({ "DisabledMetadataFetchers": OFFLINE, "DisabledImageFetchers": OFFLINE });
     h.state.db.set_library_options(&lib.id, &options.to_string()).await.unwrap();
-    jf_library::scan_library(&h.state.db, &lib).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir).await.unwrap();
     let (rows, _) = h
         .state
         .db
@@ -190,7 +190,9 @@ async fn person_image_is_served() {
     let (st, _) = h.json_req(Method::GET, &uri, Some(&token), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "no photo yet");
 
-    let photo = h.tmp_dir.join("ada.png");
+    // Where the server keeps people's photos; it serves images from no other part of its data dir.
+    std::fs::create_dir_all(h.tmp_dir.join("people")).unwrap();
+    let photo = h.tmp_dir.join("people").join("ada.png");
     // A 1x1 PNG.
     let png: [u8; 67] = [
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,

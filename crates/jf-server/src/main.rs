@@ -92,6 +92,7 @@ async fn import_jellyfin(cfg: &ServerConfig, import: &ImportArgs) -> anyhow::Res
 
 async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cfg.data_dir)?;
+    config::check_media_and_data_dirs(&cfg.media_dir, &cfg.data_dir)?;
     let db_path = cfg.data_dir.join("jellyfin.db");
     let db = jf_db::connect(&db_path).await?;
     let server_id = db

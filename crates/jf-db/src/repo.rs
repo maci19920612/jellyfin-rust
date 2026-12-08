@@ -919,10 +919,13 @@ impl Db {
         qb.build_query_as().fetch_all(&self.pool).await
     }
 
+    /// Deletes the library's items whose path is not in `present_paths`, except those under one
+    /// of `kept_roots`: library roots a scan skipped without finding them gone.
     pub async fn delete_missing_paths(
         &self,
         library_id: &str,
         present_paths: &[String],
+        kept_roots: &[String],
     ) -> Result<u64, sqlx::Error> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT id, path FROM items WHERE library_id = ? AND path IS NOT NULL AND is_virtual = 0")
@@ -933,7 +936,10 @@ impl Db {
             present_paths.iter().map(|s| s.as_str()).collect();
         let mut removed = 0u64;
         for (id, path) in rows {
-            if !present.contains(path.as_str()) {
+            let kept = kept_roots
+                .iter()
+                .any(|root| std::path::Path::new(&path).starts_with(root));
+            if !present.contains(path.as_str()) && !kept {
                 sqlx::query("DELETE FROM items WHERE id = ?")
                     .bind(&id)
                     .execute(&self.pool)

@@ -3,19 +3,20 @@
 mod common;
 
 use common::test_plugin::{item_of, tv_library, OFFLINE};
-use common::{mk_item_row, TestHarness};
+use common::{mk_item_row, ScratchDir, TestHarness};
 use http::{Method, StatusCode};
 use serde_json::json;
 
 /// An episode whose file and NFO live in the harness's temp folder.
-async fn episode_with_nfo(h: &TestHarness, id: &str) -> std::path::PathBuf {
+/// An episode with an NFO in `media`: the server opens media files only outside its data dir.
+async fn episode_with_nfo(h: &TestHarness, media: &ScratchDir, id: &str) -> std::path::PathBuf {
     let lib = h
         .state
         .db
-        .create_library("Shows", "tvshows", &[h.tmp_dir.to_string_lossy().to_string()])
+        .create_library("Shows", "tvshows", &[media.path().to_string_lossy().to_string()])
         .await
         .unwrap();
-    let file = h.tmp_dir.join(format!("{id}.mkv"));
+    let file = media.path().join(format!("{id}.mkv"));
     std::fs::write(&file, b"dummy").unwrap();
     std::fs::write(
         file.with_extension("nfo"),
@@ -33,7 +34,8 @@ async fn episode_with_nfo(h: &TestHarness, id: &str) -> std::path::PathBuf {
 async fn edit_sets_and_returns_lock_data() {
     let h = TestHarness::new("locks_edit").await;
     let (token, _) = h.complete_setup_and_login().await;
-    episode_with_nfo(&h, "aa01").await;
+    let media = ScratchDir::new("locks_edit");
+    episode_with_nfo(&h, &media, "aa01").await;
 
     let (st, item) = h.json_req(Method::GET, "/Items/aa01", Some(&token), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -62,7 +64,8 @@ async fn edit_sets_and_returns_lock_data() {
 async fn edit_on_locked_item_still_saves() {
     let h = TestHarness::new("locks_edit_locked").await;
     let (token, _) = h.complete_setup_and_login().await;
-    episode_with_nfo(&h, "aa02").await;
+    let media = ScratchDir::new("locks_edit_locked");
+    episode_with_nfo(&h, &media, "aa02").await;
     let locks = jf_db::ItemLocks {
         is_locked: true,
         locked_fields: vec!["Name".into()],
@@ -82,8 +85,9 @@ async fn edit_on_locked_item_still_saves() {
 async fn refresh_leaves_locked_item_untouched() {
     let h = TestHarness::new("locks_refresh").await;
     let (token, _) = h.complete_setup_and_login().await;
-    let file = episode_with_nfo(&h, "aa03").await;
-    std::fs::write(h.tmp_dir.join("aa03-thumb.jpg"), b"img").unwrap();
+    let media = ScratchDir::new("locks_refresh");
+    let file = episode_with_nfo(&h, &media, "aa03").await;
+    std::fs::write(media.path().join("aa03-thumb.jpg"), b"img").unwrap();
     let mut row = h.state.db.get_item_by_id("aa03").await.unwrap().unwrap();
     row.overview = None;
     h.state.db.upsert_item(&row).await.unwrap();
@@ -112,12 +116,13 @@ async fn refresh_leaves_locked_item_untouched() {
 async fn full_refresh_keeps_locked_field() {
     let h = TestHarness::new("locks_full_refresh").await;
     let (token, _) = h.complete_setup_and_login().await;
-    episode_with_nfo(&h, "aa04").await;
+    let media = ScratchDir::new("locks_full_refresh");
+    episode_with_nfo(&h, &media, "aa04").await;
     let mut row = h.state.db.get_item_by_id("aa04").await.unwrap().unwrap();
     row.production_year = Some(1999);
     h.state.db.upsert_item(&row).await.unwrap();
     std::fs::write(
-        h.tmp_dir.join("aa04.nfo"),
+        media.path().join("aa04.nfo"),
         "<episodedetails><plot>NFO overview</plot><year>2005</year></episodedetails>",
     )
     .unwrap();

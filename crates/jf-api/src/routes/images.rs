@@ -153,7 +153,8 @@ async fn get_cast_image(
 /// Who wrote an image file the server serves.
 #[derive(Clone, Copy)]
 enum ImageOrigin {
-    /// Library artwork, or a download of the server's own: symlinks are followed.
+    /// Library artwork, or a download of the server's own: opened at its canonical path, which
+    /// must lie in the media dir or the server's image dirs (see `AppState::resolve_image_file`).
     Trusted,
     /// A thumbnail or resized image a media worker wrote: served only as a regular file (see
     /// `jf_media::open_worker_output`).
@@ -284,6 +285,11 @@ async fn serve_file_with_resize_cache(
     req_headers: &HeaderMap,
     q: &ImageQuery,
 ) -> Option<Response> {
+    let src_path = match src_origin {
+        ImageOrigin::Trusted => state.resolve_image_file(&src_path.to_string_lossy()).ok()?,
+        ImageOrigin::Worker => src_path.to_path_buf(),
+    };
+    let src_path = src_path.as_path();
     let (_, src_meta_hash) = file_meta_tag(src_path, src_origin).await?;
     let eff_w = bucket_dimension(q.max_width);
     let eff_h = bucket_dimension(q.max_height);
@@ -409,8 +415,9 @@ async fn serve_image(
         let thumb_path = state.data_dir.join("thumbs").join(format!("{norm_id}.jpg"));
         if !thumb_path.is_file()
             && let Some(video_path) = resolve_video_path_for_thumb(state, &item).await?
+            && let Ok(video_path) = state.resolve_media_file(&video_path)
         {
-            let _ = jf_media::extract_thumbnail_jpeg(FsPath::new(&video_path), &thumb_path).await;
+            let _ = jf_media::extract_thumbnail_jpeg(&video_path, &thumb_path).await;
         }
         if thumb_path.is_file()
             && let Some(resp) = serve_file_with_resize_cache(

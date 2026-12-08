@@ -639,6 +639,7 @@ fn build_media_source_with_streams(
             .max()
             .map(|m| m + 1)
             .unwrap_or(0);
+        // Only lists the sidecars' names; `get_subtitle` resolves the one it opens.
         for (offset, ext_sub) in
             jf_media::discover_external_subtitles(std::path::Path::new(path_str))
                 .into_iter()
