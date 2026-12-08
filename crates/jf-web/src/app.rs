@@ -3523,7 +3523,7 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                                             <tr>
                                                 <td>{&g.group_name}</td>
                                                 <td>{&g.state}</td>
-                                                <td>{g.participants.len()}</td>
+                                                <td>{g.participant_total()}</td>
                                             </tr>
                                         })
                                     }

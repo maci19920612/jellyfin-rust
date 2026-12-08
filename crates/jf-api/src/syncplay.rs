@@ -22,18 +22,59 @@ pub struct SyncPlayGroupDto {
     pub group_name: String,
     pub state: String,
     pub participants: Vec<String>,
+    #[serde(default)]
+    pub participant_count: usize,
     pub last_updated_at: String,
     pub position_ticks: i64,
     pub playlist: Vec<String>,
     pub playing_item_index: usize,
 }
 
+/// Upper bound on concurrently existing groups.
+pub const MAX_GROUPS: usize = 100;
+
 #[derive(Clone, Default)]
 pub struct SyncPlayManager {
     groups: Arc<RwLock<HashMap<String, SyncPlayGroupDto>>>,
-    user_group: Arc<RwLock<HashMap<String, String>>>,
     /// Member user ids per group id (internal; used to address WebSocket events).
+    /// Lock order: `groups`, then `member_ids`.
     member_ids: Arc<RwLock<HashMap<String, Vec<String>>>>,
+}
+
+/// Result of creating or joining a group.
+pub struct GroupChange {
+    pub group: SyncPlayGroupDto,
+    /// The group the user was removed from, if any (it may no longer exist).
+    pub left: Option<String>,
+    /// False when the user was already a member (nothing changed).
+    pub changed: bool,
+}
+
+/// Removes the user from their current group; deletes the group when it becomes empty.
+fn leave_locked(
+    groups: &mut HashMap<String, SyncPlayGroupDto>,
+    ids: &mut HashMap<String, Vec<String>>,
+    user_id: &str,
+    user_name: &str,
+) -> Option<String> {
+    let gid = ids
+        .iter()
+        .find(|(_, m)| m.iter().any(|m| m == user_id))
+        .map(|(g, _)| g.clone())?;
+    let members = ids.get_mut(&gid)?;
+    members.retain(|m| m != user_id);
+    let empty = members.is_empty();
+    if empty {
+        ids.remove(&gid);
+    }
+    if let Some(g) = groups.get_mut(&gid) {
+        g.participants.retain(|p| p != user_name);
+        g.participant_count = g.participants.len();
+        if empty || g.participants.is_empty() {
+            groups.remove(&gid);
+        }
+    }
+    Some(gid)
 }
 
 impl SyncPlayManager {
@@ -41,8 +82,23 @@ impl SyncPlayManager {
         Self::default()
     }
 
-    pub async fn list_groups(&self) -> Vec<SyncPlayGroupDto> {
-        self.groups.read().await.values().cloned().collect()
+    /// Lists groups. Only members see a group's participant names; everyone sees the count.
+    pub async fn list_groups(&self, viewer: &str) -> Vec<SyncPlayGroupDto> {
+        let groups = self.groups.read().await;
+        let ids = self.member_ids.read().await;
+        groups
+            .values()
+            .map(|g| {
+                let mut g = g.clone();
+                let member = ids
+                    .get(&g.group_id)
+                    .is_some_and(|m| m.iter().any(|m| m == viewer));
+                if !member {
+                    g.participants.clear();
+                }
+                g
+            })
+            .collect()
     }
 
     pub async fn members(&self, group_id: &str) -> Vec<String> {
@@ -54,86 +110,89 @@ impl SyncPlayManager {
             .unwrap_or_default()
     }
 
+    /// Creates a group, first leaving the user's current one. Fails with 503 at the cap.
     pub async fn create_group(
         &self,
         user_id: &str,
         user_name: &str,
         group_name: Option<String>,
-    ) -> SyncPlayGroupDto {
+    ) -> Result<GroupChange, ApiError> {
+        let mut groups = self.groups.write().await;
+        let mut ids = self.member_ids.write().await;
+        let frees_one = ids
+            .values()
+            .any(|m| m.len() == 1 && m[0] == user_id);
+        if groups.len() - usize::from(frees_one) >= MAX_GROUPS {
+            return Err(ApiError::ServiceUnavailable(
+                "Too many SyncPlay groups".to_string(),
+            ));
+        }
+        let left = leave_locked(&mut groups, &mut ids, user_id, user_name);
         let group_id = new_id();
         let group = SyncPlayGroupDto {
             group_id: group_id.clone(),
             group_name: group_name.unwrap_or_else(|| format!("{user_name}'s Group")),
             state: "Idle".to_string(),
             participants: vec![user_name.to_string()],
+            participant_count: 1,
             last_updated_at: Utc::now().to_rfc3339(),
             position_ticks: 0,
             playlist: vec![],
             playing_item_index: 0,
         };
-        self.groups.write().await.insert(group_id.clone(), group.clone());
-        self.member_ids
-            .write()
-            .await
-            .insert(group_id.clone(), vec![user_id.to_string()]);
-        self.user_group
-            .write()
-            .await
-            .insert(user_name.to_string(), group_id);
-        group
+        groups.insert(group_id.clone(), group.clone());
+        ids.insert(group_id, vec![user_id.to_string()]);
+        Ok(GroupChange { group, left, changed: true })
     }
 
+    /// Joins a group, first leaving the user's current one. `None` if the group is unknown.
     pub async fn join_group(
         &self,
         user_id: &str,
         user_name: &str,
         group_id: &str,
-    ) -> Option<SyncPlayGroupDto> {
+    ) -> Option<GroupChange> {
         let mut groups = self.groups.write().await;
-        let group = groups.get_mut(group_id)?;
-        if !group.participants.iter().any(|p| p == user_name) {
-            group.participants.push(user_name.to_string());
-        }
-        group.last_updated_at = Utc::now().to_rfc3339();
-        let cloned = group.clone();
         let mut ids = self.member_ids.write().await;
-        let members = ids.entry(group_id.to_string()).or_default();
-        if !members.iter().any(|m| m == user_id) {
-            members.push(user_id.to_string());
+        let target = groups.get(group_id)?;
+        if ids
+            .get(group_id)
+            .is_some_and(|m| m.iter().any(|m| m == user_id))
+        {
+            return Some(GroupChange { group: target.clone(), left: None, changed: false });
         }
-        drop(ids);
-        self.user_group
-            .write()
-            .await
-            .insert(user_name.to_string(), group_id.to_string());
-        Some(cloned)
+        let left = leave_locked(&mut groups, &mut ids, user_id, user_name);
+        // The group we just left may have been the target only if the user was a member,
+        // which was handled above, so the target still exists.
+        let group = groups.get_mut(group_id)?;
+        group.participants.push(user_name.to_string());
+        group.participant_count = group.participants.len();
+        group.last_updated_at = Utc::now().to_rfc3339();
+        let group = group.clone();
+        ids.entry(group_id.to_string())
+            .or_default()
+            .push(user_id.to_string());
+        Some(GroupChange { group, left, changed: true })
     }
 
     pub async fn leave_group(&self, user_id: &str, user_name: &str) -> Option<String> {
-        let group_id = self.user_group.write().await.remove(user_name)?;
         let mut groups = self.groups.write().await;
-        if let Some(g) = groups.get_mut(&group_id) {
-            g.participants.retain(|p| p != user_name);
-            if g.participants.is_empty() {
-                groups.remove(&group_id);
-            }
-        }
         let mut ids = self.member_ids.write().await;
-        if let Some(members) = ids.get_mut(&group_id) {
-            members.retain(|m| m != user_id);
-            if members.is_empty() {
-                ids.remove(&group_id);
-            }
-        }
-        Some(group_id)
+        leave_locked(&mut groups, &mut ids, user_id, user_name)
     }
 
-    pub async fn update_user_group<F>(&self, user_name: &str, f: F) -> Option<SyncPlayGroupDto>
+    /// Applies `f` to the group the user belongs to; `None` if they are in no group.
+    pub async fn update_user_group<F>(&self, user_id: &str, f: F) -> Option<SyncPlayGroupDto>
     where
         F: FnOnce(&mut SyncPlayGroupDto),
     {
-        let group_id = self.user_group.read().await.get(user_name)?.clone();
         let mut groups = self.groups.write().await;
+        let ids = self.member_ids.read().await;
+        let group_id = ids
+            .iter()
+            .find(|(_, m)| m.iter().any(|m| m == user_id))
+            .map(|(g, _)| g.clone())?;
+        drop(ids);
         let group = groups.get_mut(&group_id)?;
         f(group);
         group.last_updated_at = Utc::now().to_rfc3339();
@@ -201,17 +260,22 @@ struct SetQueueBody {
     start_position_ticks: i64,
 }
 
-async fn list_groups(_auth: AuthUser, State(state): State<AppState>) -> Json<Vec<SyncPlayGroupDto>> {
-    Json(state.syncplay.list_groups().await)
+async fn list_groups(auth: AuthUser, State(state): State<AppState>) -> Json<Vec<SyncPlayGroupDto>> {
+    Json(state.syncplay.list_groups(&auth.user.id).await)
 }
 
 async fn new_group(
     auth: AuthUser,
     State(state): State<AppState>,
     body: Option<Json<NewGroupBody>>,
-) -> Json<SyncPlayGroupDto> {
+) -> Result<Json<SyncPlayGroupDto>, ApiError> {
     let name = body.and_then(|b| b.0.group_name);
-    let group = state.syncplay.create_group(&auth.user.id, &auth.user.name, name).await;
+    let change = state
+        .syncplay
+        .create_group(&auth.user.id, &auth.user.name, name)
+        .await?;
+    notify_left(&state, &auth, change.left.as_deref()).await;
+    let group = change.group;
     notify_group(
         &state,
         &group.group_id,
@@ -219,7 +283,20 @@ async fn new_group(
         "SyncPlayGroupUpdate",
         Some(json!({ "GroupId": group.group_id, "Type": "GroupJoined", "Data": group })),
     ).await;
-    Json(group)
+    Ok(Json(group))
+}
+
+/// Tells the remaining members of the group the user just left (if any) that they left.
+async fn notify_left(state: &AppState, auth: &AuthUser, left: Option<&str>) {
+    if let Some(gid) = left {
+        notify_group(
+            state,
+            gid,
+            &[],
+            "SyncPlayGroupUpdate",
+            Some(json!({ "GroupId": gid, "Type": "UserLeft", "Data": auth.user.name })),
+        ).await;
+    }
 }
 
 async fn join_group(
@@ -227,11 +304,16 @@ async fn join_group(
     State(state): State<AppState>,
     Json(body): Json<JoinGroupBody>,
 ) -> Result<StatusCode, ApiError> {
-    let group = state
+    let change = state
         .syncplay
         .join_group(&auth.user.id, &auth.user.name, &body.group_id)
         .await
         .ok_or_else(|| ApiError::NotFound("SyncPlay group not found".to_string()))?;
+    if !change.changed {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    notify_left(&state, &auth, change.left.as_deref()).await;
+    let group = change.group;
     notify_group(
         &state,
         &group.group_id,
@@ -258,7 +340,7 @@ async fn leave_group(auth: AuthUser, State(state): State<AppState>) -> StatusCod
 async fn pause_group(auth: AuthUser, State(state): State<AppState>) -> Result<StatusCode, ApiError> {
     let group = state
         .syncplay
-        .update_user_group(&auth.user.name, |g| g.state = "Paused".to_string())
+        .update_user_group(&auth.user.id, |g| g.state = "Paused".to_string())
         .await
         .ok_or_else(|| ApiError::NotFound("User is not in a SyncPlay group".to_string()))?;
     notify_group(
@@ -277,7 +359,7 @@ async fn unpause_group(
 ) -> Result<StatusCode, ApiError> {
     let group = state
         .syncplay
-        .update_user_group(&auth.user.name, |g| g.state = "Playing".to_string())
+        .update_user_group(&auth.user.id, |g| g.state = "Playing".to_string())
         .await
         .ok_or_else(|| ApiError::NotFound("User is not in a SyncPlay group".to_string()))?;
     notify_group(
@@ -297,7 +379,7 @@ async fn seek_group(
 ) -> Result<StatusCode, ApiError> {
     let group = state
         .syncplay
-        .update_user_group(&auth.user.name, |g| g.position_ticks = body.position_ticks)
+        .update_user_group(&auth.user.id, |g| g.position_ticks = body.position_ticks)
         .await
         .ok_or_else(|| ApiError::NotFound("User is not in a SyncPlay group".to_string()))?;
     notify_group(
@@ -317,7 +399,7 @@ async fn set_queue(
 ) -> Result<StatusCode, ApiError> {
     let group = state
         .syncplay
-        .update_user_group(&auth.user.name, |g| {
+        .update_user_group(&auth.user.id, |g| {
             g.playlist = body.playing_queue;
             g.playing_item_index = body.playing_item_position;
             g.position_ticks = body.start_position_ticks;
@@ -337,4 +419,82 @@ async fn set_queue(
 
 async fn ping_noop(_auth: AuthUser) -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn create(m: &SyncPlayManager, user: &str) -> Result<GroupChange, ApiError> {
+        m.create_group(user, user, None).await
+    }
+
+    #[tokio::test]
+    async fn repeated_new_group_keeps_one() {
+        let m = SyncPlayManager::new();
+        for _ in 0..10 {
+            create(&m, "u1").await.unwrap();
+        }
+        assert_eq!(m.list_groups("u1").await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn group_cap_enforced() {
+        let m = SyncPlayManager::new();
+        for i in 0..MAX_GROUPS {
+            create(&m, &format!("u{i}")).await.unwrap();
+        }
+        assert!(matches!(
+            create(&m, "extra").await,
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+        // Re-creating one's own group at the cap succeeds.
+        create(&m, "u0").await.unwrap();
+        assert_eq!(m.list_groups("u0").await.len(), MAX_GROUPS);
+    }
+
+    #[tokio::test]
+    async fn cap_failure_leaves_user_in_group() {
+        let m = SyncPlayManager::new();
+        let first = create(&m, "u0").await.unwrap().group;
+        m.join_group("guest", "guest", &first.group_id).await.unwrap();
+        for i in 1..MAX_GROUPS {
+            create(&m, &format!("u{i}")).await.unwrap();
+        }
+        assert!(create(&m, "guest").await.is_err());
+        assert_eq!(m.members(&first.group_id).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn non_member_cannot_see_participants() {
+        let m = SyncPlayManager::new();
+        create(&m, "alice").await.unwrap();
+        let seen = m.list_groups("bob").await;
+        assert!(seen[0].participants.is_empty());
+        assert_eq!(seen[0].participant_count, 1);
+        assert_eq!(m.list_groups("alice").await[0].participants, vec!["alice"]);
+    }
+
+    #[tokio::test]
+    async fn non_member_cannot_control() {
+        let m = SyncPlayManager::new();
+        create(&m, "alice").await.unwrap();
+        assert!(m.update_user_group("bob", |g| g.state = "Paused".into()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn join_leaves_previous_group_and_frees_empty_one() {
+        let m = SyncPlayManager::new();
+        let a = create(&m, "alice").await.unwrap().group;
+        let b = create(&m, "bob").await.unwrap().group;
+        let change = m.join_group("alice", "alice", &b.group_id).await.unwrap();
+        assert_eq!(change.left.as_deref(), Some(a.group_id.as_str()));
+        let groups = m.list_groups("alice").await;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].participant_count, 2);
+        // Joining the current group again is a no-op.
+        let again = m.join_group("alice", "alice", &b.group_id).await.unwrap();
+        assert!(!again.changed && again.left.is_none());
+        assert_eq!(m.members(&b.group_id).await.len(), 2);
+    }
 }

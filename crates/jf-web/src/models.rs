@@ -569,6 +569,17 @@ pub struct SyncPlayGroupDto {
     pub state: String,
     #[serde(default)]
     pub participants: Vec<String>,
+    /// Sent by the server for every group; `Participants` is empty for non-members.
+    #[serde(default)]
+    pub participant_count: Option<usize>,
+}
+
+impl SyncPlayGroupDto {
+    /// The number of participants, also for groups the viewer isn't in. Older servers send only
+    /// the list.
+    pub fn participant_total(&self) -> usize {
+        self.participant_count.unwrap_or(self.participants.len())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
@@ -658,6 +669,22 @@ pub struct PluginManifestView {
 
 #[cfg(test)]
 mod tests {
+    use super::SyncPlayGroupDto;
+
+    #[test]
+    fn syncplay_group_count_survives_hidden_participants() {
+        let hidden: SyncPlayGroupDto = serde_json::from_str(
+            r#"{"GroupId":"g","GroupName":"n","Participants":[],"ParticipantCount":3}"#,
+        )
+        .unwrap();
+        assert_eq!(hidden.participant_total(), 3);
+        let old: SyncPlayGroupDto = serde_json::from_str(
+            r#"{"GroupId":"g","GroupName":"n","Participants":["a","b"]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.participant_total(), 2);
+    }
+
     use super::*;
 
     #[test]
