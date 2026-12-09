@@ -115,7 +115,7 @@ The manifest lives in the plugin's folder. The server reads it when it starts.
 | `providerIds` | optional | Provider id keys the plugin understands, with a display name and the kinds they apply to. They are shown in the metadata editor and Identify dialog. |
 | `displayOrders` | optional | Episode orders the plugin can list episodes in. `id` is sent back as `displayOrder`; `name` is shown in the series' "Episode order" select. |
 | `externalUrls` | optional | Link templates shown on item pages; see below. |
-| `tasks` | optional | Scheduled tasks; see [`tasks.run`](#tasksrun). `defaultIntervalHours` (or `null` for "only when run by hand") sets the default trigger. |
+| `tasks` | optional | Scheduled tasks; see [`tasks.run`](#tasksrun). `defaultIntervalHours` (or `null` for "only when run by hand") sets the trigger shown in Dashboard → Scheduled Tasks. The server does not run tasks on their interval yet: admins start them there. |
 | `settings` | optional | The settings form; see below. |
 
 The server rejects a manifest (status *Malfunctioned*, reason on the card) when the `id` is not a
@@ -337,8 +337,10 @@ placeholder first.
 
 ### `tasks.run`
 
-Server → plugin, request. Runs one of the manifest's `tasks`. No time limit; the admin can cancel
-it, which sends `$/cancelRequest`. `lastRunUtc` is when it last finished (`null` the first time).
+Server → plugin, request. Runs one of the manifest's `tasks` when an admin starts it in
+Dashboard → Scheduled Tasks. No time limit: a task runs until it answers, or until the plugin is
+stopped (`shutdown`, `exit`).
+`lastRunUtc` is when its last successful run started (`null` the first time).
 
 ```json
 {"jsonrpc": "2.0", "id": 6, "method": "tasks.run", "params": {
@@ -359,7 +361,8 @@ While it runs, report progress (0 to 100) with the token:
 }}
 ```
 
-The server fully refreshes every library item whose provider ids match an entry of `refresh`.
+The server shows the progress as 0–90 % of the task, then fully refreshes every library item (or
+person, for `"kind": "Person"`) whose provider ids match an entry of `refresh`.
 
 ### `$/cancelRequest`
 

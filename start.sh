@@ -90,6 +90,14 @@ echo "==> Building Rust WASM frontend (crates/jf-web)..."
 echo "==> Building jf-server (release)..."
 cargo build --release --bin jf-server
 
+echo "==> Building the bundled TheTVDB plugin (release)..."
+cargo build --release -p jellyfin-rust-plugin-tvdb
+BUNDLED_DIR="$ROOT_DIR/target/release/bundled-plugins"
+rm -rf "$BUNDLED_DIR/tvdb"
+mkdir -p "$BUNDLED_DIR/tvdb"
+cp "$ROOT_DIR/plugins/tvdb/plugin.json" "$ROOT_DIR/plugins/tvdb/LICENSE" "$BUNDLED_DIR/tvdb/"
+cp "$ROOT_DIR/target/release/jellyfin-rust-plugin-tvdb" "$BUNDLED_DIR/tvdb/"
+
 echo "==> Starting Jellyfin Rust server on http://${HOST}:${PORT} ..."
 DLNA_ARGS=()
 if [ "$ENABLE_DLNA" = "1" ]; then
@@ -101,6 +109,7 @@ fi
   --data-dir "$APP_DATA_DIR" \
   --media-dir "$MEDIA_DIR" \
   --web-dir "$ROOT_DIR/crates/jf-web/dist" \
+  --bundled-plugins-dir "$BUNDLED_DIR" \
   --hwaccel "$HWACCEL" \
   ${DLNA_ARGS[@]+"${DLNA_ARGS[@]}"} &
 SERVER_PID=$!
