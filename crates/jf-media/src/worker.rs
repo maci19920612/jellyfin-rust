@@ -131,9 +131,28 @@ impl WorkerRequest {
         }
     }
 
+    /// The hardware backend the job uses and the device it was told to use.
+    fn hwaccel(&self) -> (HwAccel, Option<&str>) {
+        match self {
+            Self::Hls {
+                params,
+                hwaccel_device,
+                ..
+            } => (params.hwaccel, hwaccel_device.as_deref()),
+            Self::Fmp4 {
+                hwaccel,
+                hwaccel_device,
+                ..
+            } => (*hwaccel, hwaccel_device.as_deref()),
+            Self::HwAccelProbe { hwaccel, device } => (*hwaccel, device.as_deref()),
+            _ => (HwAccel::None, None),
+        }
+    }
+
     /// What the job's worker may use: its input read-only (that file only, not the directory
-    /// around it), the directory it writes its output into, and CPU time for jobs that end on
-    /// their own. Transcodes run as long as the client watches.
+    /// around it), the directory it writes its output into, CPU time for jobs that end on
+    /// their own (transcodes run as long as the client watches) and, for a GPU backend, its
+    /// devices.
     pub fn sandbox_policy(&self) -> SandboxPolicy {
         let (input, _) = self.paths();
         let write_paths = match self {
@@ -161,28 +180,26 @@ impl WorkerRequest {
             Self::ExtractSubtitle { .. } => Some(120),
             Self::Hls { .. } | Self::Fmp4 { .. } => None,
         };
-        let nvenc = matches!(
-            self,
-            Self::Hls {
-                params: HlsParams {
-                    hwaccel: HwAccel::Nvenc,
-                    ..
-                },
-                ..
-            } | Self::Fmp4 {
-                hwaccel: HwAccel::Nvenc,
-                ..
-            } | Self::HwAccelProbe {
-                hwaccel: HwAccel::Nvenc,
-                ..
-            }
-        );
+        let (hwaccel, device) = self.hwaccel();
+        let nvenc = hwaccel == HwAccel::Nvenc;
+        let device_paths = match hwaccel {
+            // CUDA opens the NVIDIA device nodes (its device is an index, not a path).
+            HwAccel::Nvenc => nvidia_devices(),
+            // `/dev/dri` is granted to every worker; a render node chosen elsewhere is added.
+            HwAccel::Vaapi | HwAccel::Qsv => device
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .into_iter()
+                .collect(),
+            HwAccel::None | HwAccel::VideoToolbox => Vec::new(),
+        };
         SandboxPolicy {
             read_paths: input.map(Path::to_path_buf).into_iter().collect(),
             write_paths,
             cpu_secs,
-            // CUDA opens the NVIDIA device nodes and reserves a lot of address space.
-            device_paths: if nvenc { nvidia_devices() } else { Vec::new() },
+            device_paths,
+            gpu: hwaccel.uses_device_nodes(),
+            // CUDA reserves a lot of address space.
             unlimited_address_space: nvenc,
         }
     }
@@ -520,16 +537,16 @@ mod tests {
         let (input, output) = back.paths();
         assert_eq!(input, Some(Path::new("/media/a.mkv")));
         assert_eq!(output, Some(Path::new("/data/transcodes/s1")));
-        let WorkerRequest::Hls { hwaccel_device, .. } = &back else {
-            panic!("{back:?}");
-        };
-        assert_eq!(hwaccel_device.as_deref(), Some("/dev/dri/renderD129"));
+        assert_eq!(
+            back.hwaccel(),
+            (HwAccel::None, Some("/dev/dri/renderD129"))
+        );
 
         // A request without a device, as one from before devices could be chosen.
         let line = line.replace(r#""hwaccel_device":"/dev/dri/renderD129","#, "");
         assert!(!line.contains("hwaccel_device"), "{line}");
         let back: WorkerRequest = serde_json::from_str(&line).unwrap();
-        assert!(matches!(back, WorkerRequest::Hls { hwaccel_device: None, .. }));
+        assert_eq!(back.hwaccel(), (HwAccel::None, None));
     }
 
     #[test]
@@ -546,6 +563,7 @@ mod tests {
         assert!(policy.read_paths.is_empty());
         assert!(policy.write_paths.is_empty());
         assert_eq!(policy.cpu_secs, Some(60));
+        assert!(policy.gpu);
     }
 
     #[test]
@@ -656,6 +674,40 @@ mod tests {
             assert!(!p.unlimited_address_space);
             assert!(p.device_paths.is_empty());
         }
+        // Jobs on a GPU may read what its drivers read to identify it.
+        for (request, gpu) in [
+            (hls(HwAccel::Vaapi), true),
+            (hls(HwAccel::Qsv), true),
+            (fmp4(HwAccel::Nvenc), true),
+            (hls(HwAccel::VideoToolbox), false),
+            (fmp4(HwAccel::None), false),
+        ] {
+            assert_eq!(request.sandbox_policy().gpu, gpu, "{request:?}");
+        }
+        // A chosen render node is granted besides /dev/dri; a CUDA device index is no path.
+        let with_device = |hwaccel, device: &str| WorkerRequest::Fmp4 {
+            input: media(),
+            copy_video: false,
+            hwaccel,
+            hwaccel_device: Some(device.to_string()),
+            start_secs: None,
+            max_height: None,
+            video_bitrate: None,
+            audio_stream_index: None,
+        };
+        let node = "/dev/dri/by-path/pci-0000:00:02.0-render";
+        for hwaccel in [HwAccel::Vaapi, HwAccel::Qsv] {
+            assert_eq!(
+                with_device(hwaccel, node).sandbox_policy().device_paths,
+                vec![PathBuf::from(node)]
+            );
+        }
+        let p = with_device(HwAccel::Nvenc, "1").sandbox_policy();
+        assert!(p.device_paths.iter().all(nvidia_node), "{:?}", p.device_paths);
+        assert!(with_device(HwAccel::VideoToolbox, node)
+            .sandbox_policy()
+            .device_paths
+            .is_empty());
         assert!(!WorkerRequest::Probe { path: media() }
             .sandbox_policy()
             .unlimited_address_space);
