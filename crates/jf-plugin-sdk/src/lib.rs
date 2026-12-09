@@ -5,6 +5,10 @@
 //! Licensed `MIT OR Apache-2.0` so plugins under any license can link it.
 
 pub mod codec;
+pub mod manifest;
 pub mod protocol;
+pub mod settings;
 
+pub use manifest::*;
 pub use protocol::*;
+pub use settings::*;
