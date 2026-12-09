@@ -320,6 +320,73 @@ pub struct BaseItemDto {
     pub is_missing: bool,
 }
 
+/// What the metadata editor offers for an item (`GET /Items/{id}/MetadataEditor`).
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct MetadataEditorInfo {
+    #[serde(default)]
+    pub external_id_infos: Vec<ExternalIdInfo>,
+    #[serde(default)]
+    pub display_orders: Vec<DisplayOrderInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExternalIdInfo {
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct DisplayOrderInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub provider: String,
+}
+
+/// One provider id field of the metadata editor.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProviderIdRow {
+    pub key: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// The editor's provider id fields, filled with the item's current ids.
+pub fn provider_id_rows(
+    info: &MetadataEditorInfo,
+    current: &std::collections::BTreeMap<String, String>,
+) -> Vec<ProviderIdRow> {
+    info.external_id_infos
+        .iter()
+        .map(|i| ProviderIdRow {
+            key: i.key.clone(),
+            name: i.name.clone(),
+            value: current.get(&i.key).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The `ProviderIds` to save: the server replaces the whole set, so ids the editor does not show
+/// are sent back unchanged; cleared fields are left out.
+pub fn provider_ids_payload(
+    current: &std::collections::BTreeMap<String, String>,
+    rows: &[ProviderIdRow],
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = current.clone();
+    for row in rows {
+        let value = row.value.trim();
+        if value.is_empty() {
+            out.remove(&row.key);
+        } else {
+            out.insert(row.key.clone(), value.to_owned());
+        }
+    }
+    out
+}
+
 /// A link to the item on another site.
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
@@ -521,6 +588,33 @@ pub struct PluginManifestView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_editor_rows_and_payload() {
+        let info: MetadataEditorInfo = serde_json::from_value(serde_json::json!({
+            "ExternalIdInfos": [
+                { "Name": "IMDb", "Key": "Imdb", "Type": "Series" },
+                { "Name": "TheTVDB", "Key": "Tvdb", "Type": "Series" }
+            ],
+            "DisplayOrders": [ { "Id": "dvd", "Name": "DVD", "Provider": "TheTVDB" } ]
+        }))
+        .unwrap();
+        assert_eq!(info.display_orders[0].id, "dvd");
+        let current: std::collections::BTreeMap<String, String> =
+            [("Tvdb", "1001"), ("TvdbSlug", "synthetic-show"), ("Imdb", "tt1")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+        let mut rows = provider_id_rows(&info, &current);
+        let keys: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.value.as_str())).collect();
+        assert_eq!(keys, [("Imdb", "IMDb", "tt1"), ("Tvdb", "TheTVDB", "1001")]);
+        rows[0].value = " ".into();
+        rows[1].value = "2002".into();
+        let payload = provider_ids_payload(&current, &rows);
+        let sent: Vec<(&str, &str)> = payload.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        // Cleared ids go, edited ids change, ids the form does not show stay.
+        assert_eq!(sent, [("Tvdb", "2002"), ("TvdbSlug", "synthetic-show")]);
+    }
 
     #[test]
     fn item_parses_external_urls_and_provider_ids() {

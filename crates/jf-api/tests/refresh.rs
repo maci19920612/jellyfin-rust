@@ -110,3 +110,100 @@ async fn a_failing_provider_does_not_stop_the_refresh() {
     refresh(&h, &token, &episode.id).await;
     h.state.plugins.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn display_order_round_trips_and_triggers_refresh() {
+    let h = TestHarness::new("refresh_display_order").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    tv_library(&h, json!({}), &OFFLINE).await;
+    let series = item_of(&h, "Series").await;
+    let episode = item_of(&h, "Episode").await;
+    refresh(&h, &token, &episode.id).await;
+    let before = h.state.db.get_item_by_id(&episode.id).await.unwrap().unwrap();
+    assert_eq!(before.tags(), ["order:default"]);
+
+    let (st, _) = h
+        .json_req(Method::POST, &format!("/Items/{}", series.id), Some(&token), Some(json!({ "DisplayOrder": "dvd" })))
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, dto) = h.json_req(Method::GET, &format!("/Items/{}", series.id), Some(&token), None).await;
+    assert_eq!(dto["DisplayOrder"], "dvd");
+
+    // The series' episodes are refreshed in the background with the new order.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let e = h.state.db.get_item_by_id(&episode.id).await.unwrap().unwrap();
+        if e.tags() == ["order:dvd"] {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "episode not refreshed: {:?}", e.tags());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Back to the provider's default.
+    let (st, _) = h
+        .json_req(Method::POST, &format!("/Items/{}", series.id), Some(&token), Some(json!({ "DisplayOrder": "" })))
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.state.db.get_item_by_id(&series.id).await.unwrap().unwrap().display_order, None);
+    h.state.plugins.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn metadata_editor_lists_plugin_ids_and_orders() {
+    let h = TestHarness::new("metadata_editor").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    tv_library(&h, json!({}), &OFFLINE).await;
+    let series = item_of(&h, "Series").await;
+    let (st, info) = h.json_req(Method::GET, &format!("/Items/{}/MetadataEditor", series.id), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let keys: Vec<(&str, &str)> = info["ExternalIdInfos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["Key"].as_str().unwrap(), i["Name"].as_str().unwrap()))
+        .collect();
+    assert_eq!(keys, [("Imdb", "IMDb"), ("Tmdb", "TheMovieDb"), ("TvMaze", "TVMaze"), ("Test", "Test")]);
+    assert_eq!(info["ExternalIdInfos"][3]["Type"], "Series");
+    assert_eq!(
+        info["DisplayOrders"],
+        json!([
+            { "Id": "official", "Name": "Aired", "Provider": "Test provider" },
+            { "Id": "dvd", "Name": "DVD", "Provider": "Test provider" }
+        ])
+    );
+    // Episodes have no episode order to pick, and the test plugin's id applies to them too.
+    let episode = item_of(&h, "Episode").await;
+    let (_, info) = h.json_req(Method::GET, &format!("/Items/{}/MetadataEditor", episode.id), Some(&token), None).await;
+    assert_eq!(info["DisplayOrders"], json!([]));
+    assert!(info["ExternalIdInfos"].as_array().unwrap().iter().any(|i| i["Key"] == "Test"));
+    h.state.plugins.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn provider_ids_can_be_edited() {
+    let h = TestHarness::new("provider_ids_edit").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    tv_library(&h, json!({}), &OFFLINE).await;
+    let series = item_of(&h, "Series").await;
+    let url = format!("/Items/{}", series.id);
+    let (st, _) = h
+        .json_req(Method::POST, &url, Some(&token), Some(json!({ "ProviderIds": { "Tvdb": " 1001 ", "Imdb": "tt0000001" } })))
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let ids = h.state.db.get_item_by_id(&series.id).await.unwrap().unwrap().provider_ids();
+    assert_eq!(ids.get("Tvdb").map(String::as_str), Some("1001"));
+    assert_eq!(ids.get("Imdb").map(String::as_str), Some("tt0000001"));
+    // An empty value removes the id.
+    let (st, _) = h
+        .json_req(Method::POST, &url, Some(&token), Some(json!({ "ProviderIds": { "Tvdb": "1001", "Imdb": "" } })))
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let ids = h.state.db.get_item_by_id(&series.id).await.unwrap().unwrap().provider_ids();
+    assert!(!ids.contains_key("Imdb"));
+    let (st, _) = h
+        .json_req(Method::POST, &url, Some(&token), Some(json!({ "ProviderIds": { "bad key": "1" } })))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    h.state.plugins.shutdown_all().await;
+}

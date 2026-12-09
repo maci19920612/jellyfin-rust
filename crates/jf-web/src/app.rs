@@ -1694,6 +1694,9 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let edit_rating = use_state(String::new);
     let edit_genres = use_state(String::new);
     let edit_locked = use_state(|| false);
+    let edit_display_order = use_state(String::new);
+    let edit_ids = use_state(Vec::<crate::models::ProviderIdRow>::new);
+    let edit_orders = use_state(Vec::<crate::models::DisplayOrderInfo>::new);
 
     // Edit images form state
     let img_url_input = use_state(String::new);
@@ -2109,6 +2112,10 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     let edit_rating = edit_rating.clone();
                                                     let edit_genres = edit_genres.clone();
                                                     let edit_locked = edit_locked.clone();
+                                                    let edit_display_order = edit_display_order.clone();
+                                                    let edit_ids = edit_ids.clone();
+                                                    let edit_orders = edit_orders.clone();
+                                                    let auth_edit = props.auth.clone();
                                                     let more_open_img = more_open.clone();
                                                     let modal_img = modal.clone();
                                                     let more_open_ref = more_open.clone();
@@ -2125,7 +2132,23 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     edit_rating.set(cur_for_edit.community_rating.map(|r| format!("{r:.1}")).unwrap_or_default());
                                                                     edit_genres.set(cur_for_edit.genres.join(", "));
                                                                     edit_locked.set(cur_for_edit.lock_data.unwrap_or(false));
+                                                                    edit_display_order.set(cur_for_edit.display_order.clone().unwrap_or_default());
+                                                                    edit_ids.set(Vec::new());
+                                                                    edit_orders.set(Vec::new());
                                                                     modal_edit.set(DetailModal::EditMetadata);
+                                                                    // The id fields and episode orders come from the server.
+                                                                    let token = auth_edit.token.clone();
+                                                                    let item_id = cur_for_edit.id.clone();
+                                                                    let current = cur_for_edit.provider_ids.clone();
+                                                                    let edit_ids = edit_ids.clone();
+                                                                    let edit_orders = edit_orders.clone();
+                                                                    spawn_local(async move {
+                                                                        let url = format!("/Items/{item_id}/MetadataEditor");
+                                                                        if let Ok(info) = api::get_json::<crate::models::MetadataEditorInfo>(&url, Some(&token)).await {
+                                                                            edit_ids.set(crate::models::provider_id_rows(&info, &current));
+                                                                            edit_orders.set(info.display_orders);
+                                                                        }
+                                                                    });
                                                                 })}
                                                             >{icons::edit(18)}<span>{"Edit metadata"}</span></button>
                                                             <button
@@ -2288,6 +2311,13 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 let edit_year_cb = edit_year.clone();
                                 let edit_rating_cb = edit_rating.clone();
                                 let edit_genres_cb = edit_genres.clone();
+                                let is_series = cur.item_type == "Series";
+                                let order_v = (*edit_display_order).clone();
+                                let order_cb = edit_display_order.clone();
+                                let orders_v = (*edit_orders).clone();
+                                let ids_v = (*edit_ids).clone();
+                                let current_ids = cur.provider_ids.clone();
+                                let item_type = cur.item_type.clone();
                                 html! {
                                     <div class="jf-modal-backdrop">
                                         <div class="jf-modal">
@@ -2332,6 +2362,66 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     edit_genres_cb.set(i.value());
                                                 })} />
                                             </div>
+                                            {
+                                                if is_series {
+                                                    let known = order_v.is_empty() || orders_v.iter().any(|o| o.id == order_v);
+                                                    html! {
+                                                        <div class="jf-field">
+                                                            <label for="jf-edit-display-order">{"Episode order"}</label>
+                                                            <select id="jf-edit-display-order" class="jf-select" onchange={Callback::from(move |e: Event| {
+                                                                let s: HtmlSelectElement = e.target_unchecked_into();
+                                                                order_cb.set(s.value());
+                                                            })}>
+                                                                <option value="" selected={order_v.is_empty()}>{"Default"}</option>
+                                                                { for orders_v.iter().map(|o| html! {
+                                                                    <option value={o.id.clone()} selected={o.id == order_v}>
+                                                                        { format!("{} ({})", o.name, o.provider) }
+                                                                    </option>
+                                                                }) }
+                                                                {
+                                                                    if known {
+                                                                        html! {}
+                                                                    } else {
+                                                                        html! { <option value={order_v.clone()} selected=true>{order_v.clone()}</option> }
+                                                                    }
+                                                                }
+                                                            </select>
+                                                        </div>
+                                                    }
+                                                } else {
+                                                    html! {}
+                                                }
+                                            }
+                                            {
+                                                if ids_v.is_empty() {
+                                                    html! {}
+                                                } else {
+                                                    html! {
+                                                        <div class="jf-edit-ids">
+                                                            <div class="jf-edit-ids-title">{"External IDs"}</div>
+                                                            {
+                                                                for ids_v.iter().enumerate().map(|(n, row)| {
+                                                                    let edit_ids = edit_ids.clone();
+                                                                    let input_id = format!("jf-edit-id-{}", row.key);
+                                                                    html! {
+                                                                        <div class="jf-field">
+                                                                            <label for={input_id.clone()}>{ format!("{} {} ID", row.name, item_type) }</label>
+                                                                            <input id={input_id} class="jf-input" value={row.value.clone()} oninput={Callback::from(move |e: InputEvent| {
+                                                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                                                let mut rows = (*edit_ids).clone();
+                                                                                if let Some(r) = rows.get_mut(n) {
+                                                                                    r.value = i.value();
+                                                                                }
+                                                                                edit_ids.set(rows);
+                                                                            })} />
+                                                                        </div>
+                                                                    }
+                                                                })
+                                                            }
+                                                        </div>
+                                                    }
+                                                }
+                                            }
                                             <label class="jf-field" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
                                                 <input type="checkbox" checked={edit_locked_v} onchange={Callback::from(move |e: Event| {
                                                     let i: HtmlInputElement = e.target_unchecked_into();
@@ -2347,7 +2437,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 <button class="jf-btn-primary" onclick={Callback::from(move |_| {
                                                     let auth = auth.clone();
                                                     let id = id.clone();
-                                                    let body = edit_metadata_body(
+                                                    let mut body = edit_metadata_body(
                                                         &edit_name_v,
                                                         &edit_overview_v,
                                                         &edit_year_v,
@@ -2355,6 +2445,13 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                         &edit_genres_v,
                                                         edit_locked_v,
                                                     );
+                                                    if is_series {
+                                                        body["DisplayOrder"] = json!(order_v);
+                                                    }
+                                                    // Only once the editor's id fields have loaded.
+                                                    if !ids_v.is_empty() {
+                                                        body["ProviderIds"] = json!(crate::models::provider_ids_payload(&current_ids, &ids_v));
+                                                    }
                                                     let modal_save = modal_save.clone();
                                                     let reload_tick_cb = reload_tick_cb.clone();
                                                     let on_toast = on_toast.clone();

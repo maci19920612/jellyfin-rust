@@ -148,6 +148,14 @@ impl Plugin for TestPlugin {
                 name: Some(format!("{} (test)", params.lookup.name)),
                 overview: Some("From the test plugin".into()),
                 genres: vec!["Testing".into()],
+                // Shows the episode order the server sent, for items under a series.
+                tags: params
+                    .lookup
+                    .series
+                    .as_ref()
+                    .map(|s| format!("order:{}", s.display_order.as_deref().unwrap_or("default")))
+                    .into_iter()
+                    .collect(),
                 provider_ids: [("Test".to_owned(), "42".to_owned())].into(),
                 ..Default::default()
             }),

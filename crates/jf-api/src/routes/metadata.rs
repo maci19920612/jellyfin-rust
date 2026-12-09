@@ -1,14 +1,14 @@
 use std::path::Path as FsPath;
 
 use axum::extract::{Path, Query, State};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use http::StatusCode;
 use jf_db::ItemQuery;
 use jf_metadata::{MusicBrainzProvider, RemoteSearchResult, TmdbProvider, TvMazeProvider};
 use jf_model::make_sort_name;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
@@ -21,6 +21,7 @@ pub fn routes() -> Router<AppState> {
         .route("/Items/RemoteSearch/MusicArtist", post(search_artist))
         .route("/Items/RemoteSearch/MusicAlbum", post(search_album))
         .route("/Items/{item_id}/Refresh", post(refresh_item))
+        .route("/Items/{item_id}/MetadataEditor", get(metadata_editor))
         .route(
             "/Items/{item_id}/Images/{image_type}/Url",
             post(set_item_image_url),
@@ -73,6 +74,12 @@ pub struct UpdateMetadataBody {
     lock_data: Option<bool>,
     #[serde(alias = "lockedFields")]
     locked_fields: Option<Vec<String>>,
+    /// Series: the episode order (a plugin's display order id); empty for the default.
+    #[serde(alias = "displayOrder")]
+    display_order: Option<String>,
+    /// Replaces the item's provider ids; empty values are dropped.
+    #[serde(alias = "providerIds")]
+    provider_ids: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +176,30 @@ pub async fn update_item_metadata(
     if let Some(genres) = body.genres {
         item.genres_json = serde_json::to_string(&genres).unwrap_or_else(|_| "[]".into());
     }
+    if let Some(ids) = body.provider_ids {
+        let mut clean = std::collections::BTreeMap::new();
+        for (key, value) in ids {
+            let key = key.trim().to_owned();
+            if key.is_empty() || key.len() > 50 || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err(ApiError::BadRequest(format!("invalid provider id key {key:?}")));
+            }
+            if let Some(value) = value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+                if value.len() > 200 {
+                    return Err(ApiError::BadRequest(format!("provider id {key} is too long")));
+                }
+                clean.insert(key, value);
+            }
+        }
+        item.set_provider_ids(&clean);
+    }
+    let mut order_changed = false;
+    if let Some(order) = body.display_order
+        && item.item_type == "Series"
+    {
+        let order = Some(order.trim().to_owned()).filter(|o| !o.is_empty());
+        order_changed = order != item.display_order;
+        item.display_order = order;
+    }
     item.date_modified = Utc::now().to_rfc3339();
     state.db.upsert_item(&item).await?;
     if body.lock_data.is_some() || body.locked_fields.is_some() {
@@ -181,7 +212,107 @@ pub async fn update_item_metadata(
         }
         state.db.set_item_locks(&item.id, &locks).await?;
     }
+    if order_changed {
+        refresh_series_children(state.clone(), item.id.clone());
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Fully refreshes a series' seasons and episodes in the background (after its episode order
+/// changed, their numbers mean other episodes).
+fn refresh_series_children(state: AppState, series_id: String) {
+    tokio::spawn(async move {
+        let children = state
+            .db
+            .query_items(&ItemQuery {
+                series_id: Some(series_id.clone()),
+                include_item_types: vec!["Season".to_string(), "Episode".to_string()],
+                limit: Some(100_000),
+                ..Default::default()
+            })
+            .await;
+        let Ok((children, _)) = children else { return };
+        let opts = crate::refresh::RefreshOptions { full_refresh: true, replace_images: false };
+        for child in children {
+            if let Err(e) = crate::refresh::refresh_item(&state, &child.id, opts).await {
+                tracing::warn!(item = %child.id, error = %e, "refresh after an episode order change failed");
+            }
+        }
+    });
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ExternalIdInfo {
+    name: String,
+    key: String,
+    #[serde(rename = "Type")]
+    kind: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct DisplayOrderInfo {
+    id: String,
+    name: String,
+    provider: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct MetadataEditorInfo {
+    external_id_infos: Vec<ExternalIdInfo>,
+    display_orders: Vec<DisplayOrderInfo>,
+}
+
+/// What the metadata editor offers for an item: the provider ids it can carry (built-in ones and
+/// the active plugins') and, for series, the episode orders the plugins know.
+async fn metadata_editor(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<MetadataEditorInfo>, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    let builtin: &[(&str, &str)] = match item.item_type.as_str() {
+        "Series" => &[("Imdb", "IMDb"), ("Tmdb", "TheMovieDb"), ("TvMaze", "TVMaze")],
+        "Movie" | "Person" => &[("Imdb", "IMDb"), ("Tmdb", "TheMovieDb")],
+        "Episode" => &[("Imdb", "IMDb")],
+        "BoxSet" => &[("Tmdb", "TheMovieDb")],
+        _ => &[],
+    };
+    let mut ids: Vec<ExternalIdInfo> = builtin
+        .iter()
+        .map(|(key, name)| ExternalIdInfo { name: name.to_string(), key: key.to_string(), kind: item.item_type.clone() })
+        .collect();
+    let mut orders: Vec<DisplayOrderInfo> = Vec::new();
+    let kind = jf_plugin_sdk::ItemKind::parse(&item.item_type);
+    for plugin in state.plugins.active().await {
+        for decl in &plugin.manifest.provider_ids {
+            let applies = decl.kinds.is_empty() || kind.is_some_and(|k| decl.kinds.contains(&k));
+            if applies && !ids.iter().any(|i| i.key == decl.key) {
+                ids.push(ExternalIdInfo { name: decl.name.clone(), key: decl.key.clone(), kind: item.item_type.clone() });
+            }
+        }
+        if item.item_type == "Series" {
+            for order in &plugin.manifest.display_orders {
+                if !orders.iter().any(|o| o.id == order.id) {
+                    orders.push(DisplayOrderInfo {
+                        id: order.id.clone(),
+                        name: order.name.clone(),
+                        provider: plugin.provider_name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(Json(MetadataEditorInfo { external_id_infos: ids, display_orders: orders }))
 }
 
 fn validate_safe_item_id(raw: &str) -> Result<String, ApiError> {
