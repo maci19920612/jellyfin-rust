@@ -487,6 +487,7 @@ async fn sandbox_sets_core_and_nofile_limits() {
         input: media,
         out_dir: dir.join("session"),
         params: HlsParams::default(),
+        hwaccel_device: None,
         max_ahead_segments: 10,
     });
     assert_eq!(hls["core"], 0, "{hls}");

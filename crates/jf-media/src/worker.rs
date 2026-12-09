@@ -30,7 +30,8 @@ use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::sandbox::SandboxPolicy;
-use crate::transcode::{HlsPacer, HlsParams, HwAccel};
+use crate::hwaccel::HwAccel;
+use crate::transcode::{HlsPacer, HlsParams};
 
 mod host;
 
@@ -72,6 +73,9 @@ pub enum WorkerRequest {
         input: PathBuf,
         out_dir: PathBuf,
         params: HlsParams,
+        /// The GPU a hardware transcode uses, `None` for the backend's default.
+        #[serde(default)]
+        hwaccel_device: Option<String>,
         /// How many segments the job may get ahead of the client's `pos`.
         max_ahead_segments: u64,
     },
@@ -79,6 +83,9 @@ pub enum WorkerRequest {
         input: PathBuf,
         copy_video: bool,
         hwaccel: HwAccel,
+        /// The GPU a hardware transcode uses, `None` for the backend's default.
+        #[serde(default)]
+        hwaccel_device: Option<String>,
         start_secs: Option<f64>,
         max_height: Option<u32>,
         video_bitrate: Option<u32>,
@@ -325,12 +332,20 @@ fn run(request: WorkerRequest) -> i32 {
             input,
             out_dir,
             params,
+            hwaccel_device,
             max_ahead_segments,
-        } => run_hls(&input, &out_dir, &params, max_ahead_segments),
+        } => run_hls(
+            &input,
+            &out_dir,
+            &params,
+            hwaccel_device.as_deref(),
+            max_ahead_segments,
+        ),
         WorkerRequest::Fmp4 {
             input,
             copy_video,
             hwaccel,
+            hwaccel_device,
             start_secs,
             max_height,
             video_bitrate,
@@ -339,6 +354,7 @@ fn run(request: WorkerRequest) -> i32 {
             &input,
             copy_video,
             hwaccel,
+            hwaccel_device.as_deref(),
             start_secs,
             max_height,
             video_bitrate,
@@ -367,7 +383,13 @@ fn respond<T: Serialize>(result: Result<T, String>) -> i32 {
     }
 }
 
-fn run_hls(input: &Path, out_dir: &Path, params: &HlsParams, max_ahead_segments: u64) -> i32 {
+fn run_hls(
+    input: &Path,
+    out_dir: &Path,
+    params: &HlsParams,
+    hwaccel_device: Option<&str>,
+    max_ahead_segments: u64,
+) -> i32 {
     let cancel = Arc::new(AtomicBool::new(false));
     let client_segment = Arc::new(AtomicU64::new(0));
     {
@@ -385,7 +407,14 @@ fn run_hls(input: &Path, out_dir: &Path, params: &HlsParams, max_ahead_segments:
         });
     }
     let pacer = HlsPacer::new(&client_segment, max_ahead_segments);
-    match crate::transcode::run_hls_transcode_sync(input, out_dir, params, &cancel, pacer) {
+    match crate::transcode::run_hls_transcode_sync(
+        input,
+        out_dir,
+        params,
+        hwaccel_device,
+        &cancel,
+        pacer,
+    ) {
         Ok(()) => 0,
         Err(e) => {
             error!(error = %e, "HLS transcode failed");
@@ -394,10 +423,12 @@ fn run_hls(input: &Path, out_dir: &Path, params: &HlsParams, max_ahead_segments:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fmp4(
     input: &Path,
     copy_video: bool,
     hwaccel: HwAccel,
+    hwaccel_device: Option<&str>,
     start_secs: Option<f64>,
     max_height: Option<u32>,
     video_bitrate: Option<u32>,
@@ -417,6 +448,7 @@ fn run_fmp4(
         input,
         copy_video,
         hwaccel,
+        hwaccel_device,
         start_secs,
         max_height,
         video_bitrate,
@@ -459,6 +491,7 @@ mod tests {
             input: "/media/a.mkv".into(),
             out_dir: "/data/transcodes/s1".into(),
             params: HlsParams::default(),
+            hwaccel_device: Some("/dev/dri/renderD129".into()),
             max_ahead_segments: 10,
         };
         let line = serde_json::to_string(&request).unwrap();
@@ -468,6 +501,16 @@ mod tests {
         let (input, output) = back.paths();
         assert_eq!(input, Path::new("/media/a.mkv"));
         assert_eq!(output, Some(Path::new("/data/transcodes/s1")));
+        let WorkerRequest::Hls { hwaccel_device, .. } = &back else {
+            panic!("{back:?}");
+        };
+        assert_eq!(hwaccel_device.as_deref(), Some("/dev/dri/renderD129"));
+
+        // A request without a device, as one from before devices could be chosen.
+        let line = line.replace(r#""hwaccel_device":"/dev/dri/renderD129","#, "");
+        assert!(!line.contains("hwaccel_device"), "{line}");
+        let back: WorkerRequest = serde_json::from_str(&line).unwrap();
+        assert!(matches!(back, WorkerRequest::Hls { hwaccel_device: None, .. }));
     }
 
     #[test]
@@ -523,6 +566,7 @@ mod tests {
                 input: media(),
                 out_dir: "/data/transcodes/s1".into(),
                 params: HlsParams::default(),
+                hwaccel_device: None,
                 max_ahead_segments: 10,
             }),
             (read(), vec![PathBuf::from("/data/transcodes/s1")], None)
@@ -532,6 +576,7 @@ mod tests {
                 input: media(),
                 copy_video: true,
                 hwaccel: HwAccel::None,
+                hwaccel_device: None,
                 start_secs: None,
                 max_height: None,
                 video_bitrate: None,
@@ -547,12 +592,14 @@ mod tests {
                 hwaccel,
                 ..HlsParams::default()
             },
+            hwaccel_device: None,
             max_ahead_segments: 10,
         };
         let fmp4 = |hwaccel| WorkerRequest::Fmp4 {
             input: media(),
             copy_video: false,
             hwaccel,
+            hwaccel_device: None,
             start_secs: None,
             max_height: None,
             video_bitrate: None,
