@@ -1,6 +1,7 @@
 pub mod models;
 pub mod repo;
 pub mod repo_extended;
+pub mod repo_people;
 
 use std::path::Path;
 use std::time::Duration;

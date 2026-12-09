@@ -277,6 +277,32 @@ pub struct PersonDto {
     pub person_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_url: Option<String>,
+    /// The person's item id (`/Items/{Id}`, `/Persons/{Name}`), when the cast is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_image_tag: Option<String>,
+}
+
+/// The image tag of a person's stored photo.
+pub fn person_image_tag(person: &jf_db::PersonRow) -> Option<String> {
+    person
+        .primary_image_path
+        .as_deref()
+        .map(|path| jf_model::stable_tag_hash(&format!("{path}:{}", person.date_modified)))
+}
+
+/// Adds person ids to a cast list built from `people_json`: entry `n` gets the person linked at
+/// position `n` when the names match.
+pub fn link_people(people: &mut [PersonDto], links: &[(jf_db::ItemPersonRow, jf_db::PersonRow)]) {
+    for (link, person) in links {
+        if let Some(dto) = usize::try_from(link.sort_order).ok().and_then(|n| people.get_mut(n))
+            && dto.name.trim().eq_ignore_ascii_case(person.name.trim())
+        {
+            dto.id = Some(person.id.clone());
+            dto.primary_image_tag = person_image_tag(person);
+        }
+    }
 }
 
 fn default_actor_type() -> String {
@@ -295,6 +321,8 @@ fn parse_people_json(raw: &str) -> Vec<PersonDto> {
             role: None,
             person_type: "Actor".to_string(),
             image_url: None,
+            id: None,
+            primary_image_tag: None,
         })
         .collect()
 }
@@ -691,6 +719,46 @@ fn image_file_tag(path: &str) -> String {
         return stable_tag_hash(&format!("{path}:{len}:{mtime}"));
     }
     stable_tag_hash(path)
+}
+
+impl BaseItemDto {
+    /// A person as an item: biography, birth date (`PremiereDate`), death date (`EndDate`),
+    /// birthplace (`ProductionLocations`), ids and photo.
+    pub fn from_person(person: &jf_db::PersonRow, server_id: &str) -> Self {
+        let row = ItemRow {
+            id: person.id.clone(),
+            library_id: String::new(),
+            item_type: "Person".to_string(),
+            name: person.name.clone(),
+            sort_name: person.sort_name.clone(),
+            overview: person.overview.clone(),
+            premiere_date: person.birth_date.clone(),
+            production_year: person.birth_date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok()),
+            end_date: person.death_date.clone(),
+            production_locations_json: person.production_locations_json.clone(),
+            provider_ids_json: person.provider_ids_json.clone(),
+            date_created: person.date_modified.clone(),
+            date_modified: person.date_modified.clone(),
+            ..Default::default()
+        };
+        let mut dto = BaseItemDto::from_item(&row, server_id, None, None, false);
+        dto.is_folder = false;
+        if let Some(tag) = person_image_tag(person) {
+            dto.image_tags.insert("Primary".to_string(), tag);
+        }
+        dto
+    }
+
+    /// The person as an item row, for helpers that take items (external links).
+    pub fn person_row(person: &jf_db::PersonRow) -> ItemRow {
+        ItemRow {
+            id: person.id.clone(),
+            item_type: "Person".to_string(),
+            name: person.name.clone(),
+            provider_ids_json: person.provider_ids_json.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]

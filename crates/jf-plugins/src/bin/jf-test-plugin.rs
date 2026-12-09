@@ -157,6 +157,8 @@ impl Plugin for TestPlugin {
                     .into_iter()
                     .collect(),
                 provider_ids: [("Test".to_owned(), "42".to_owned())].into(),
+                // Cast and crew from the settings, for the people tests.
+                people: self.setting("people").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default(),
                 ..Default::default()
             }),
         })

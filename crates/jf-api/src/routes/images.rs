@@ -94,6 +94,27 @@ pub async fn ensure_cached_person_image(
     None
 }
 
+/// A person's stored photo (`Primary` only), when the user may see an item they appear in.
+async fn serve_person_image(
+    state: &AppState,
+    user: &UserRow,
+    person_id: &str,
+    image_type: &str,
+    req_headers: &HeaderMap,
+    q: &ImageQuery,
+    not_found: String,
+) -> Result<Response, ApiError> {
+    let person = state.db.get_person(person_id).await?;
+    let person = crate::routes::persons::visible(state, user, person).await?.ok_or(ApiError::NotFound(not_found))?;
+    let path = person
+        .primary_image_path
+        .filter(|_| image_type.eq_ignore_ascii_case("primary"))
+        .ok_or_else(|| ApiError::NotFound("Person has no photo".to_string()))?;
+    serve_file_with_resize_cache(state, person_id, "Primary", FsPath::new(&path), ImageOrigin::Trusted, req_headers, q)
+        .await
+        .ok_or_else(|| ApiError::NotFound("Person photo unavailable".to_string()))
+}
+
 async fn get_cast_image(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -341,7 +362,11 @@ async fn serve_image(
     ) {
         return Err(ApiError::BadRequest("Invalid image type".to_string()));
     }
-    let item = state.get_accessible_item(user, &norm_id).await?;
+    let item = match state.get_accessible_item(user, &norm_id).await {
+        Ok(item) => item,
+        Err(ApiError::NotFound(msg)) => return serve_person_image(state, user, &norm_id, image_type, req_headers, q, msg).await,
+        Err(e) => return Err(e),
+    };
 
     if let Some(img) = state.db.get_item_image(item_id, image_type).await? {
         let path = FsPath::new(&img.path);

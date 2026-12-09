@@ -127,6 +127,11 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "could not check for accounts without a password"),
     }
 
+    match db.migrate_people_json().await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("linked the cast of {n} items to people"),
+        Err(e) => tracing::warn!("could not link casts to people: {e}"),
+    }
     match db.backfill_parental_rating_values().await {
         Ok(n) if n > 0 => info!(count = n, "backfilled parental rating values"),
         Ok(_) => {}

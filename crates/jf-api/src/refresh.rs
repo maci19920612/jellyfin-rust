@@ -50,6 +50,8 @@ pub async fn refresh_item(state: &AppState, item_id: &str, opts: RefreshOptions)
 
     let kind = ItemKind::parse(&item.item_type)
         .filter(|k| matches!(k, ItemKind::Series | ItemKind::Season | ItemKind::Episode | ItemKind::Movie));
+    // The provider cast that became the item's, for the people's provider ids.
+    let mut cast: Option<Vec<PersonInfo>> = None;
     if let (Some(kind), Some(library)) = (kind, state.db.get_library(&item.library_id).await?) {
         let series = match &item.series_id {
             Some(id) if kind != ItemKind::Series => state.db.get_item_by_id(id).await?,
@@ -57,7 +59,7 @@ pub async fn refresh_item(state: &AppState, item_id: &str, opts: RefreshOptions)
         };
         let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
         let mut online = Online::new(state, language);
-        refresh_metadata(&mut online, &library, kind, &mut item, series.as_ref(), opts.full_refresh).await;
+        cast = refresh_metadata(&mut online, &library, kind, &mut item, series.as_ref(), opts.full_refresh).await;
         refresh_images(&mut online, &library, kind, &item, series.as_ref(), opts.replace_images).await;
 
         // Replacing a series' images replaces its seasons' too.
@@ -94,6 +96,8 @@ pub async fn refresh_item(state: &AppState, item_id: &str, opts: RefreshOptions)
     locks.restore_locked(&mut item, &original);
     item.date_modified = Utc::now().to_rfc3339();
     state.db.upsert_item(&item).await?;
+    let ids: Vec<_> = cast.unwrap_or_default().into_iter().map(|p| p.provider_ids).collect();
+    state.db.link_item_people(&item, &ids).await?;
 
     if item.item_type == "Series" {
         let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
@@ -301,16 +305,20 @@ async fn refresh_metadata(
     item: &mut ItemRow,
     series: Option<&ItemRow>,
     full_refresh: bool,
-) {
+) -> Option<Vec<PersonInfo>> {
     let mut first = true;
+    let mut cast = None;
     for source in providers::metadata_sources(online.state, library, kind).await {
         let Some(meta) = online.metadata(&source, kind, item, series).await else { continue };
         if first {
             apply_name(item, &meta);
         }
-        merge_metadata(item, &meta, first && full_refresh);
+        if merge_metadata(item, &meta, first && full_refresh) {
+            cast = Some(meta.people.clone());
+        }
         first = false;
     }
+    cast
 }
 
 /// For each image type the item lacks (or all, when replacing), the first image source in
@@ -431,7 +439,8 @@ fn fill_list(field: &mut String, value: &[String], replace: bool) {
 /// Merges a provider's metadata into the item. With `replace`, fields the provider has values for
 /// are replaced; otherwise only empty fields are filled. Provider ids are always merged, keeping
 /// the item's own value for a key both have. The runtime of a file is never replaced.
-pub fn merge_metadata(item: &mut ItemRow, meta: &ItemMetadata, replace: bool) {
+/// Returns whether the provider's cast became the item's cast.
+pub fn merge_metadata(item: &mut ItemRow, meta: &ItemMetadata, replace: bool) -> bool {
     fill(&mut item.original_title, &meta.original_title, replace);
     fill(&mut item.overview, &meta.overview, replace);
     fill(&mut item.tagline, &meta.tagline, replace);
@@ -452,13 +461,15 @@ pub fn merge_metadata(item: &mut ItemRow, meta: &ItemMetadata, replace: bool) {
     fill_list(&mut item.production_locations_json, &meta.production_locations, replace);
     fill_list(&mut item.air_days_json, &meta.air_days, replace);
     let people_empty = serde_json::from_str::<Vec<serde_json::Value>>(&item.people_json).map(|v| v.is_empty()).unwrap_or(true);
-    if !meta.people.is_empty() && (replace || people_empty) {
+    let took_cast = !meta.people.is_empty() && (replace || people_empty);
+    if took_cast {
         let cast: Vec<TvMazeCastMember> = meta.people.iter().map(person_to_cast).collect();
         item.people_json = serde_json::to_string(&cast).unwrap_or_else(|_| "[]".into());
     }
     let mut ids = meta.provider_ids.clone();
     ids.extend(item.provider_ids());
     item.set_provider_ids(&ids);
+    took_cast
 }
 
 fn person_to_cast(p: &PersonInfo) -> TvMazeCastMember {

@@ -5,6 +5,7 @@ pub mod library;
 pub mod livetv;
 pub mod livetv_proxy;
 pub mod metadata;
+pub mod persons;
 pub mod playback;
 pub mod plugins;
 pub mod sessions;
@@ -26,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .merge(users::routes())
         .merge(library::routes())
         .merge(items::routes())
+        .merge(persons::routes())
         .merge(shows::routes())
         .merge(images::routes())
         .merge(playback::routes())

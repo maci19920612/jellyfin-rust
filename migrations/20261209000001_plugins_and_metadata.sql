@@ -26,3 +26,30 @@ ALTER TABLE libraries ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}';
 
 -- Per-user: show missing-episode placeholders within seasons (off by default, as upstream).
 ALTER TABLE users ADD COLUMN display_missing_episodes INTEGER NOT NULL DEFAULT 0;
+
+-- People: one row per person (by name, ignoring case), linked to the items they appear in.
+-- items.people_json stays the cast list shown in responses; item_people follows its order.
+CREATE TABLE IF NOT EXISTS persons (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    sort_name TEXT NOT NULL,
+    overview TEXT,
+    birth_date TEXT,
+    death_date TEXT,
+    production_locations_json TEXT NOT NULL DEFAULT '[]',
+    provider_ids_json TEXT NOT NULL DEFAULT '{}',
+    primary_image_path TEXT,
+    date_modified TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_persons_name ON persons(name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS item_people (
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    person_id TEXT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    role TEXT,
+    -- The position in the item's cast list.
+    sort_order INTEGER NOT NULL,
+    PRIMARY KEY (item_id, sort_order)
+);
+CREATE INDEX IF NOT EXISTS idx_item_people_person ON item_people(person_id);

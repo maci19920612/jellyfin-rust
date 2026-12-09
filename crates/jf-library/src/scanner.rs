@@ -112,6 +112,8 @@ pub async fn scan_library(db: &Db, lib: &LibraryRow) -> anyhow::Result<ScanSumma
     }
 
     summary.items_removed = db.delete_missing_paths(&lib.id, &seen_paths).await?;
+    // Link the casts of newly scanned items (from their NFO files) to people.
+    db.migrate_people_json().await?;
     info!(
         library = %lib.name,
         upserted = summary.items_upserted,

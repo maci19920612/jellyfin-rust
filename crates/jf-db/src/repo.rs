@@ -1263,6 +1263,14 @@ pub(crate) fn push_access_filter(qb: &mut QueryBuilder<'_, Sqlite>, access: &Ite
 }
 
 fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
+    if !q.person_ids.is_empty() {
+        qb.push(" AND i.id IN (SELECT ip.item_id FROM item_people ip WHERE ip.person_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in &q.person_ids {
+            sep.push_bind(normalize_id(id));
+        }
+        qb.push("))");
+    }
     match q.virtual_items {
         VirtualItems::Hide => {
             qb.push(" AND i.is_virtual = 0");

@@ -24,10 +24,12 @@ pub fn external_urls(item: &ItemRow, series: Option<&ItemRow>, plugins: &[Active
     let tmdb_kind = match item.item_type.as_str() {
         "Movie" => Some("movie"),
         "Series" => Some("tv"),
+        "Person" => Some("person"),
         _ => None,
     };
     if let Some(id) = ids.get("Imdb").filter(|v| !v.is_empty()) {
-        push("IMDb", format!("https://www.imdb.com/title/{id}"));
+        let kind = if item.item_type == "Person" { "name" } else { "title" };
+        push("IMDb", format!("https://www.imdb.com/{kind}/{id}"));
     }
     if let (Some(id), Some(kind)) = (ids.get("Tmdb").filter(|v| !v.is_empty()), tmdb_kind) {
         push("TheMovieDb", format!("https://www.themoviedb.org/{kind}/{id}"));

@@ -377,6 +377,54 @@ impl ItemAccess {
     }
 }
 
+/// A person: an actor, director, writer, producer or guest star.
+#[derive(Debug, Clone, Default, FromRow, Serialize, Deserialize, PartialEq)]
+pub struct PersonRow {
+    pub id: String,
+    pub name: String,
+    pub sort_name: String,
+    pub overview: Option<String>,
+    pub birth_date: Option<String>,
+    pub death_date: Option<String>,
+    /// JSON array (birthplace).
+    pub production_locations_json: String,
+    /// JSON object, as on items.
+    pub provider_ids_json: String,
+    pub primary_image_path: Option<String>,
+    pub date_modified: String,
+}
+
+impl PersonRow {
+    pub fn provider_ids(&self) -> std::collections::BTreeMap<String, String> {
+        serde_json::from_str(&self.provider_ids_json).unwrap_or_default()
+    }
+
+    pub fn production_locations(&self) -> Vec<String> {
+        serde_json::from_str(&self.production_locations_json).unwrap_or_default()
+    }
+}
+
+/// A person's place in an item's cast list.
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize, PartialEq)]
+pub struct ItemPersonRow {
+    pub item_id: String,
+    pub person_id: String,
+    /// `Actor`, `GuestStar`, `Director`, `Writer` or `Producer`.
+    pub kind: String,
+    pub role: Option<String>,
+    pub sort_order: i64,
+}
+
+/// One entry of an item's cast list to store.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NewItemPerson {
+    pub name: String,
+    pub kind: String,
+    pub role: Option<String>,
+    /// Ids the provider knows the person by; added to the person's ids it does not have yet.
+    pub provider_ids: std::collections::BTreeMap<String, String>,
+}
+
 /// Which items a query returns by whether they are missing-episode placeholders.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VirtualItems {
@@ -412,6 +460,8 @@ pub struct ItemQuery {
     /// Per-user restrictions; `None` returns every matching item.
     pub access: Option<ItemAccess>,
     pub virtual_items: VirtualItems,
+    /// Only items any of these people appear in.
+    pub person_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
