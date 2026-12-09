@@ -198,6 +198,9 @@ pub struct VirtualFolderInfoDto {
     pub collection_type: Option<String>,
     pub item_id: String,
     pub refresh_status: String,
+    /// The provider order and disabled providers, in effective order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_options: Option<crate::providers::ProviderOptions>,
 }
 
 impl VirtualFolderInfoDto {
@@ -208,6 +211,7 @@ impl VirtualFolderInfoDto {
             collection_type: Some(lib.collection_type.clone()),
             item_id: lib.id.clone(),
             refresh_status: "Idle".to_string(),
+            library_options: None,
         }
     }
 }

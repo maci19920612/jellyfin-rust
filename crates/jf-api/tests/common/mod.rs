@@ -12,6 +12,8 @@ use jf_api::{build_router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+pub mod test_plugin;
+
 pub struct TestHarness {
     pub app: Router,
     pub state: AppState,

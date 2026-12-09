@@ -73,6 +73,8 @@ pub struct LibraryRow {
     pub collection_type: String,
     pub paths_json: String,
     pub created_at: String,
+    /// Library options as JSON (provider order and disabled providers).
+    pub options_json: String,
 }
 
 impl LibraryRow {

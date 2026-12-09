@@ -20,3 +20,6 @@ ALTER TABLE items ADD COLUMN airs_after_season_number INTEGER;
 ALTER TABLE items ADD COLUMN tagline TEXT;
 ALTER TABLE collections ADD COLUMN provider_ids_json TEXT NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS idx_items_is_virtual ON items(series_id, is_virtual);
+
+-- Per-library options: the order of metadata and image providers, and the disabled ones.
+ALTER TABLE libraries ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}';

@@ -386,6 +386,23 @@ impl Db {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
+    pub async fn get_library(&self, id: &str) -> Result<Option<LibraryRow>, sqlx::Error> {
+        sqlx::query_as::<_, LibraryRow>("SELECT * FROM libraries WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Replaces the library's options JSON. False when there is no such library.
+    pub async fn set_library_options(&self, id: &str, options_json: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("UPDATE libraries SET options_json = ? WHERE id = ?")
+            .bind(options_json)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn list_libraries(&self) -> Result<Vec<LibraryRow>, sqlx::Error> {
         sqlx::query_as::<_, LibraryRow>("SELECT * FROM libraries ORDER BY name ASC")
             .fetch_all(&self.pool)
