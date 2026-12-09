@@ -51,6 +51,8 @@ pub mod error_codes {
 pub enum Id {
     Num(i64),
     Str(String),
+    /// Only in error responses to messages that could not be read.
+    Null,
 }
 
 /// A JSON-RPC error object.
@@ -157,6 +159,11 @@ impl<'de> Deserialize<'de> for Message {
                 Some(id) => Message::Request { id, method, params },
                 None => Message::Notification { method, params },
             });
+        }
+        if id.is_none() && obj.contains_key("error") {
+            let err = serde_json::from_value::<RpcError>(obj.remove("error").unwrap_or_default())
+                .map_err(D::Error::custom)?;
+            return Ok(Message::Response { id: Id::Null, result: Err(err) });
         }
         let id = id.ok_or_else(|| D::Error::custom("a response needs an id"))?;
         if let Some(err) = obj.remove("error") {

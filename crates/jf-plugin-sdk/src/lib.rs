@@ -4,10 +4,13 @@
 //!
 //! Licensed `MIT OR Apache-2.0` so plugins under any license can link it.
 
+pub mod client;
 pub mod codec;
 pub mod manifest;
 pub mod protocol;
+pub mod serve;
 pub mod settings;
+pub mod testing;
 
 pub use manifest::*;
 pub use protocol::*;
