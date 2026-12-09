@@ -3321,3 +3321,20 @@ button,
   opacity: 0.3;
   cursor: default;
 }
+
+/* Detail page: links to other sites */
+.jf-detail-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.jf-detail-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.jf-detail-link:hover,
+.jf-detail-link:focus-visible {
+  text-decoration: underline;
+}

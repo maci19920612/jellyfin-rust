@@ -297,6 +297,35 @@ pub struct BaseItemDto {
     pub user_data: Option<UserItemDataDto>,
     #[serde(default)]
     pub child_count: Option<i64>,
+    #[serde(default)]
+    pub provider_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub external_urls: Vec<ExternalUrlDto>,
+    /// `FileSystem`, or `Virtual` for a missing season or episode.
+    #[serde(default)]
+    pub location_type: Option<String>,
+    #[serde(default)]
+    pub display_order: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub air_days: Vec<String>,
+    #[serde(default)]
+    pub air_time: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub is_missing: bool,
+}
+
+/// A link to the item on another site.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExternalUrlDto {
+    pub name: String,
+    pub url: String,
 }
 
 impl BaseItemDto {
@@ -492,6 +521,31 @@ pub struct PluginManifestView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_parses_external_urls_and_provider_ids() {
+        let item: BaseItemDto = serde_json::from_value(serde_json::json!({
+            "Id": "s1", "Name": "Synthetic Show", "Type": "Series",
+            "ProviderIds": { "Tvdb": "1001", "Imdb": "tt0000001" },
+            "ExternalUrls": [ { "Name": "TheTVDB", "Url": "https://www.thetvdb.com/series/synthetic-show" } ],
+            "LocationType": "FileSystem", "DisplayOrder": "dvd", "Status": "Ended",
+            "AirDays": ["Monday"], "AirTime": "20:00", "EndDate": "2004-05-20", "Tags": ["Sitcom"]
+        }))
+        .unwrap();
+        assert_eq!(item.provider_ids.get("Tvdb").map(String::as_str), Some("1001"));
+        assert_eq!(item.external_urls[0].name, "TheTVDB");
+        assert_eq!(item.external_urls[0].url, "https://www.thetvdb.com/series/synthetic-show");
+        assert_eq!(item.display_order.as_deref(), Some("dvd"));
+        assert_eq!(item.status.as_deref(), Some("Ended"));
+        assert_eq!(item.air_days, ["Monday"]);
+        assert!(!item.is_missing);
+        let missing: BaseItemDto = serde_json::from_value(serde_json::json!({
+            "Id": "e1", "Name": "x", "LocationType": "Virtual", "IsMissing": true
+        }))
+        .unwrap();
+        assert!(missing.is_missing);
+        assert_eq!(missing.location_type.as_deref(), Some("Virtual"));
+    }
 
     #[test]
     fn user_policy_parses_access_fields() {

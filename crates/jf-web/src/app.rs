@@ -2661,8 +2661,11 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             html! {}
                                         }
                                     }
+                                    { render_links(&cur.external_urls) }
                                 </div>
                             }
+                        } else if !cur.external_urls.is_empty() {
+                            html! { <div class="jf-meta-table">{ render_links(&cur.external_urls) }</div> }
                         } else {
                             html! {}
                         }
@@ -3327,6 +3330,29 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                 }
             </div>
         </main>
+    }
+}
+
+/// The "Links" row of a detail page: each link opens the other site in a new tab.
+fn render_links(links: &[crate::models::ExternalUrlDto]) -> Html {
+    let safe: Vec<&crate::models::ExternalUrlDto> = links
+        .iter()
+        .filter(|l| l.url.starts_with("https://") || l.url.starts_with("http://"))
+        .collect();
+    if safe.is_empty() {
+        return html! {};
+    }
+    html! {
+        <>
+            <div class="jf-stream-label">{"Links"}</div>
+            <div class="jf-detail-links">
+                {
+                    for safe.iter().map(|l| html! {
+                        <a class="jf-detail-link" href={l.url.clone()} target="_blank" rel="noopener noreferrer">{&l.name}</a>
+                    })
+                }
+            </div>
+        </>
     }
 }
 
