@@ -12,6 +12,7 @@ members = [
     "crates/jf-import",
     "crates/jf-api",
     "crates/jf-server",
+    "crates/jf-plugin-sdk",
 ]
 
 [workspace.package]
@@ -59,6 +60,7 @@ jf-metadata = { path = "crates/jf-metadata" }
 jf-library = { path = "crates/jf-library" }
 jf-import = { path = "crates/jf-import" }
 jf-api = { path = "crates/jf-api" }
+jf-plugin-sdk = { path = "crates/jf-plugin-sdk" }
 
 [profile.release]
 lto = "thin"
