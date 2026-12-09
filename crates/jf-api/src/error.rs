@@ -14,6 +14,8 @@ pub enum ApiError {
     NotFound(String),
     #[error("bad request: {0}")]
     BadRequest(String),
+    #[error("bad gateway: {0}")]
+    BadGateway(String),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("auth error: {0}")]
@@ -42,6 +44,7 @@ impl IntoResponse for ApiError {
             ApiError::Forbidden => (StatusCode::FORBIDDEN, self.to_string()),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
+            ApiError::BadGateway(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             ApiError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
             ApiError::Auth(jf_auth::AuthError::InvalidCredentials) => {
                 (StatusCode::UNAUTHORIZED, "Invalid username or password".to_string())

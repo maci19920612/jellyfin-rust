@@ -586,6 +586,39 @@ fn copy_to_clipboard(text: &str) -> bool {
     write.call1(&clipboard, &JsValue::from_str(text)).is_ok()
 }
 
+const PARENTAL_RATINGS: &[(&str, &str)] = &[
+    ("Unrestricted", "Unrestricted"),
+    ("0", "G"),
+    ("7", "TV-Y7"),
+    ("10", "PG"),
+    ("13", "PG-13"),
+    ("14", "TV-14"),
+    ("17", "R"),
+];
+
+/// Shown under the parental rating select: the limit hides only items that have a rating.
+const PARENTAL_RATING_HELP: &str = "Items without a rating — no <mpaa> in an NFO — stay \
+    visible. Use Library Access for strict separation.";
+
+fn admin_check_disabled(label: &str, checked: bool, disabled: bool, on_toggle: Callback<bool>) -> Html {
+    html! {
+        <div class="jf-check-field">
+            <label class="jf-check-row">
+                <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={disabled}
+                    onchange={Callback::from(move |e: Event| {
+                        let i: HtmlInputElement = e.target_unchecked_into();
+                        on_toggle.emit(i.checked());
+                    })}
+                />
+                <span>{label}</span>
+            </label>
+        </div>
+    }
+}
+
 fn admin_check(label: &str, checked: bool, help: Option<&str>, on_toggle: Callback<bool>) -> Html {
     html! {
         <div class="jf-check-field">
@@ -664,6 +697,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     let user_edit_admin = use_state(|| false);
     let user_edit_disabled = use_state(|| false);
     let user_edit_hidden = use_state(|| false);
+    let user_edit_policy = use_state(UserPolicy::default);
     let one_time_password = use_state(|| Option::<String>::None);
     let user_new_pw = use_state(String::new);
     let user_confirm_pw = use_state(String::new);
@@ -1103,6 +1137,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                             &user_edit_admin,
                             &user_edit_disabled,
                             &user_edit_hidden,
+                            &user_edit_policy,
                             &one_time_password,
                             &user_new_pw,
                             &user_confirm_pw,
@@ -1619,6 +1654,7 @@ fn render_users(
     user_edit_admin: &UseStateHandle<bool>,
     user_edit_disabled: &UseStateHandle<bool>,
     user_edit_hidden: &UseStateHandle<bool>,
+    user_edit_policy: &UseStateHandle<UserPolicy>,
     one_time_password: &UseStateHandle<Option<String>>,
     user_new_pw: &UseStateHandle<String>,
     user_confirm_pw: &UseStateHandle<String>,
@@ -1678,6 +1714,51 @@ fn render_users(
                         Ok(_) => {
                             save_server_config.emit("User profile & permissions saved");
                             reload_tick.set(*reload_tick + 1);
+                        }
+                        Err(err) => on_toast.emit(format!("Save failed: {err}")),
+                    }
+                });
+            })
+        };
+
+        let on_save_access = {
+            let auth = auth.clone();
+            let uid = uid.clone();
+            let edit = (**user_edit_policy).clone();
+            let library_ids: Vec<String> = libraries.iter().map(|l| l.item_id.clone()).collect();
+            let user_edit_policy = user_edit_policy.clone();
+            let selected_user = selected_user.clone();
+            let reload_tick = reload_tick.clone();
+            let on_toast = on_toast.clone();
+            Callback::from(move |_: MouseEvent| {
+                let auth = auth.clone();
+                let uid = uid.clone();
+                let library_ids = library_ids.clone();
+                let mut edit = edit.clone();
+                edit.enabled_folders = retain_known_folders(&edit.enabled_folders, &library_ids);
+                let body = policy_update_body(&edit);
+                let user_edit_policy = user_edit_policy.clone();
+                let selected_user = selected_user.clone();
+                let reload_tick = reload_tick.clone();
+                let on_toast = on_toast.clone();
+                spawn_local(async move {
+                    match api::post_empty(
+                        &format!("/Users/{uid}/Policy"),
+                        Some(&auth.token),
+                        Some(&body),
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            // Re-fetch so the UI shows what the server stored.
+                            if let Ok(fresh) =
+                                api::get_json::<UserDto>(&format!("/Users/{uid}"), Some(&auth.token)).await
+                            {
+                                user_edit_policy.set(fresh.policy.clone());
+                                selected_user.set(Some(fresh));
+                            }
+                            reload_tick.set(*reload_tick + 1);
+                            on_toast.emit("Library access and parental control saved".to_string());
                         }
                         Err(err) => on_toast.emit(format!("Save failed: {err}")),
                     }
@@ -1852,44 +1933,83 @@ fn render_users(
                                 <div class="jf-field-help">{"Generates a one-time password and signs the user out of other devices."}</div>
                             </form>
                         },
-                        "access" => html! {
-                            <div class="jf-settings-form">
-                                <h2 class="jf-settings-section-title">{"Library Access"}</h2>
-                                <div class="jf-admin-card">
-                                    {admin_check("Enable access to all libraries", true, None, Callback::noop())}
-                                    {
-                                        for libraries.iter().map(|l| admin_check(&l.name, true, None, Callback::noop()))
-                                    }
+                        "access" => {
+                            let edit = (**user_edit_policy).clone();
+                            let enabled: Vec<String> = edit
+                                .enabled_folders
+                                .iter()
+                                .map(|f| normalize_library_id(f))
+                                .collect();
+                            html! {
+                                <div class="jf-settings-form">
+                                    <h2 class="jf-settings-section-title">{"Library Access"}</h2>
+                                    <div class="jf-field-help">{"Administrators can always see every library."}</div>
+                                    <div class="jf-admin-card">
+                                        {admin_check("Enable access to all libraries", edit.enable_all_folders, None, Callback::from({
+                                            let user_edit_policy = user_edit_policy.clone();
+                                            move |v: bool| {
+                                                let mut next = (*user_edit_policy).clone();
+                                                next.enable_all_folders = v;
+                                                user_edit_policy.set(next);
+                                            }
+                                        }))}
+                                        {
+                                            for libraries.iter().map(|l| {
+                                                let lib_id = normalize_library_id(&l.item_id);
+                                                let checked = edit.enable_all_folders || enabled.contains(&lib_id);
+                                                let user_edit_policy = user_edit_policy.clone();
+                                                let current = enabled.clone();
+                                                admin_check_disabled(&l.name, checked, edit.enable_all_folders, Callback::from(move |v: bool| {
+                                                    let mut next = (*user_edit_policy).clone();
+                                                    let mut ids = current.clone();
+                                                    ids.retain(|i| *i != lib_id);
+                                                    if v {
+                                                        ids.push(lib_id.clone());
+                                                    }
+                                                    next.enabled_folders = ids;
+                                                    user_edit_policy.set(next);
+                                                }))
+                                            })
+                                        }
+                                    </div>
+                                    <button type="button" class="jf-btn jf-btn-primary jf-save-full" onclick={on_save_access.clone()}>{"Save"}</button>
                                 </div>
-                                <button
-                                    type="button"
-                                    class="jf-btn jf-btn-primary jf-save-full"
-                                    onclick={Callback::from({
-                                        let save_server_config = save_server_config.clone();
-                                        move |_| save_server_config.emit("Library access saved")
-                                    })}
-                                >{"Save"}</button>
-                            </div>
+                            }
                         },
-                        "parental" => html! {
-                            <div class="jf-settings-form">
-                                <h2 class="jf-settings-section-title">{"Parental Control"}</h2>
-                                {admin_select(
-                                    "Maximum allowed parental rating",
-                                    "Unrestricted",
-                                    &[("Unrestricted", "Unrestricted"), ("PG", "PG"), ("PG-13", "PG-13"), ("TV-14", "TV-14"), ("R", "R")],
-                                    None,
-                                    Callback::noop(),
-                                )}
-                                <button
-                                    type="button"
-                                    class="jf-btn jf-btn-primary jf-save-full"
-                                    onclick={Callback::from({
-                                        let save_server_config = save_server_config.clone();
-                                        move |_| save_server_config.emit("Parental control settings saved")
-                                    })}
-                                >{"Save"}</button>
-                            </div>
+                        "parental" => {
+                            let rating = user_edit_policy.max_parental_rating;
+                            let mut options: Vec<(String, String)> = PARENTAL_RATINGS
+                                .iter()
+                                .map(|(v, l)| ((*v).to_string(), (*l).to_string()))
+                                .collect();
+                            if let Some(n) = rating {
+                                if !PARENTAL_RATINGS.iter().any(|(v, _)| *v == n.to_string()) {
+                                    options.push((n.to_string(), format!("Custom ({n})")));
+                                }
+                            }
+                            let opts: Vec<(&str, &str)> =
+                                options.iter().map(|(v, l)| (v.as_str(), l.as_str())).collect();
+                            html! {
+                                <div class="jf-settings-form">
+                                    <h2 class="jf-settings-section-title">{"Parental Control"}</h2>
+                                    <div class="jf-field-help">{"Administrators can always see every library."}</div>
+                                    {admin_select(
+                                        "Maximum allowed parental rating",
+                                        &rating.map(|n| n.to_string()).unwrap_or_else(|| "Unrestricted".to_string()),
+                                        &opts,
+                                        Some(PARENTAL_RATING_HELP),
+                                        Callback::from({
+                                            let user_edit_policy = user_edit_policy.clone();
+                                            move |v: String| {
+                                                let mut next = (*user_edit_policy).clone();
+                                                next.max_parental_rating = v.parse::<i32>().ok();
+                                                user_edit_policy.set(next);
+                                            }
+                                        }),
+                                    )}
+                                    <button type="button" class="jf-btn jf-btn-primary jf-save-full" onclick={on_save_access.clone()}>{"Save"}</button>
+                                </div>
+                            }
                         },
                         _ => html! {
                             <form class="jf-settings-form" onsubmit={on_save_user}>
@@ -2150,8 +2270,10 @@ fn render_users(
                             let user_edit_admin = user_edit_admin.clone();
                             let user_edit_disabled = user_edit_disabled.clone();
                             let user_edit_hidden = user_edit_hidden.clone();
+                            let user_edit_policy = user_edit_policy.clone();
                             let user_menu_open = user_menu_open.clone();
                             Callback::from(move |_| {
+                                user_edit_policy.set(u_open.policy.clone());
                                 user_edit_admin.set(u_open.policy.is_administrator);
                                 user_edit_disabled.set(u_open.policy.is_disabled);
                                 user_edit_hidden.set(u_open.policy.is_hidden);

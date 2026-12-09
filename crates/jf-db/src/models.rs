@@ -10,9 +10,20 @@ pub struct UserRow {
     pub is_admin: bool,
     pub is_disabled: bool,
     pub is_hidden: bool,
+    pub enable_all_folders: bool,
+    /// JSON array of library ids (only meaningful when `enable_all_folders` is false).
+    pub enabled_folders: String,
+    pub max_parental_rating: Option<i32>,
     pub created_at: String,
     pub last_login_date: Option<String>,
     pub last_activity_date: Option<String>,
+}
+
+impl UserRow {
+    /// Library ids this user may access; empty for malformed JSON.
+    pub fn enabled_folder_ids(&self) -> Vec<String> {
+        serde_json::from_str(&self.enabled_folders).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
@@ -157,6 +168,40 @@ impl UserItemDataRow {
     }
 }
 
+/// What a restricted user may see. Unrated items (NULL rating) are always visible;
+/// episodes and seasons without their own rating use their series' rating.
+#[derive(Debug, Clone)]
+pub struct ItemAccess {
+    /// Libraries the user may see; `None` means every library.
+    pub library_ids: Option<Vec<String>>,
+    /// Highest parental rating value the user may see; `None` means no limit.
+    pub max_parental_rating: Option<i32>,
+}
+
+impl ItemAccess {
+    /// Restrictions for `u`, or `None` for admins and unrestricted users.
+    pub fn for_user(u: &UserRow) -> Option<ItemAccess> {
+        if u.is_admin {
+            return None;
+        }
+        let library_ids = (!u.enable_all_folders).then(|| u.enabled_folder_ids());
+        if library_ids.is_none() && u.max_parental_rating.is_none() {
+            return None;
+        }
+        Some(ItemAccess {
+            library_ids,
+            max_parental_rating: u.max_parental_rating,
+        })
+    }
+
+    /// Whether the library itself is visible (ratings only apply to items).
+    pub fn allows_library(&self, library_id: &str) -> bool {
+        self.library_ids
+            .as_ref()
+            .is_none_or(|ids| ids.iter().any(|id| id == library_id))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ItemQuery {
     pub library_id: Option<String>,
@@ -177,6 +222,8 @@ pub struct ItemQuery {
     pub sort_order: Option<String>,
     pub start_index: Option<i64>,
     pub limit: Option<i64>,
+    /// Per-user restrictions; `None` returns every matching item.
+    pub access: Option<ItemAccess>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

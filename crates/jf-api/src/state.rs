@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::Utc;
-use jf_db::Db;
+use jf_db::{Db, ItemAccess, ItemRow, UserRow};
 use jf_media::{HwAccel, TranscodeManager};
 use serde_json::json;
 use tracing::{error, info};
 
+use crate::error::ApiError;
 use crate::syncplay::SyncPlayManager;
 use crate::tasks::TaskManager;
 use crate::ws::WsHub;
@@ -87,6 +88,35 @@ impl AppState {
     pub fn with_media_dir(mut self, media_dir: PathBuf) -> Self {
         self.media_dir = media_dir;
         self
+    }
+
+    /// The item if `user` may see it. A hidden item is `NotFound`, the same as a
+    /// missing one, so restricted users cannot probe for item ids.
+    pub async fn get_accessible_item(
+        &self,
+        user: &UserRow,
+        item_id: &str,
+    ) -> Result<ItemRow, ApiError> {
+        let access = ItemAccess::for_user(user);
+        self.db
+            .get_item_with_access(item_id, access.as_ref())
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))
+    }
+
+    /// Drops the rows `user` may not see, keeping their order. Costs one query
+    /// for restricted users and none otherwise.
+    pub async fn filter_accessible(
+        &self,
+        user: &UserRow,
+        rows: Vec<ItemRow>,
+    ) -> Result<Vec<ItemRow>, ApiError> {
+        let Some(access) = ItemAccess::for_user(user) else {
+            return Ok(rows);
+        };
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let allowed = self.db.accessible_item_ids(&ids, &access).await?;
+        Ok(rows.into_iter().filter(|r| allowed.contains(&r.id)).collect())
     }
 
     /// Validates that `raw_path` resolves inside `self.media_dir` (preventing

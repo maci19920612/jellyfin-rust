@@ -2,6 +2,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::{HeaderMap, StatusCode};
+use jf_db::{ItemAccess, UserRow};
 use serde::Deserialize;
 
 use crate::client_ip::ClientIp;
@@ -312,26 +313,32 @@ async fn refresh_library(
 }
 
 async fn user_views(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    build_views(&state).await
+    build_views(&state, &auth.user).await
 }
 
 async fn user_views_for_user(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Path(_user_id): Path<String>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    build_views(&state).await
+    build_views(&state, &auth.user).await
 }
 
-async fn build_views(state: &AppState) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+/// The libraries `user` may access, as view items.
+async fn build_views(
+    state: &AppState,
+    user: &UserRow,
+) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
+    let access = ItemAccess::for_user(user);
     let libs = state.db.list_libraries().await?;
     let items: Vec<BaseItemDto> = libs
         .iter()
-        .map(|l| BaseItemDto::from_library_view(l, &server_id))
+        .filter(|l| access.as_ref().is_none_or(|a| a.allows_library(&l.id)))
+        .map(|l| BaseItemDto::from_library_view(l, &server_id, user.is_admin))
         .collect();
     let total = items.len() as i64;
     Ok(Json(QueryResult {

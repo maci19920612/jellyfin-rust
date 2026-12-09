@@ -1,10 +1,12 @@
 use chrono::Utc;
 use jf_model::MediaSegmentDto;
+use sqlx::{QueryBuilder, Sqlite};
 
 use crate::models::{
-    ActivityLogRow, ApiKeyRow, CollectionRow, EpgProviderRow, LiveTvChannelRow, LiveTvProgramRow,
-    LiveTvRecordingRow, LiveTvTimerRow, PlaylistRow, PluginRow, TunerHostRow,
+    ActivityLogRow, ApiKeyRow, CollectionRow, EpgProviderRow, ItemAccess, LiveTvChannelRow,
+    LiveTvProgramRow, LiveTvRecordingRow, LiveTvTimerRow, PlaylistRow, PluginRow, TunerHostRow,
 };
+use crate::repo::push_access_filter;
 use crate::{new_id, normalize_id, Db};
 
 impl Db {
@@ -276,49 +278,68 @@ impl Db {
 
     // ---- Distinct Facets (Genres / Studios / Years / People) ----
 
-    pub async fn list_distinct_json_field(&self, column: &str) -> Result<Vec<String>, sqlx::Error> {
+    /// Distinct values of a JSON list column over the items `access` allows.
+    pub async fn list_distinct_json_field(
+        &self,
+        column: &str,
+        access: Option<&ItemAccess>,
+    ) -> Result<Vec<String>, sqlx::Error> {
         let sql = match column {
             "genres_json" => {
                 "SELECT DISTINCT TRIM(j.value) AS v \
-                 FROM items, json_each(items.genres_json) AS j \
-                 WHERE items.genres_json != '[]' AND json_valid(items.genres_json) \
-                   AND j.type = 'text' AND TRIM(j.value) != '' \
-                 ORDER BY v"
+                 FROM items i, json_each(i.genres_json) AS j \
+                 WHERE i.genres_json != '[]' AND json_valid(i.genres_json) \
+                   AND j.type = 'text' AND TRIM(j.value) != ''"
             }
             "studios_json" => {
                 "SELECT DISTINCT TRIM(j.value) AS v \
-                 FROM items, json_each(items.studios_json) AS j \
-                 WHERE items.studios_json != '[]' AND json_valid(items.studios_json) \
-                   AND j.type = 'text' AND TRIM(j.value) != '' \
-                 ORDER BY v"
+                 FROM items i, json_each(i.studios_json) AS j \
+                 WHERE i.studios_json != '[]' AND json_valid(i.studios_json) \
+                   AND j.type = 'text' AND TRIM(j.value) != ''"
             }
             "people_json" => {
                 "SELECT DISTINCT TRIM(CASE WHEN j.type = 'text' THEN j.value ELSE json_extract(j.value, '$.Name') END) AS v \
-                 FROM items, json_each(items.people_json) AS j \
-                 WHERE items.people_json != '[]' AND json_valid(items.people_json) \
-                   AND v IS NOT NULL AND v != '' \
-                 ORDER BY v"
+                 FROM items i, json_each(i.people_json) AS j \
+                 WHERE i.people_json != '[]' AND json_valid(i.people_json) \
+                   AND v IS NOT NULL AND v != ''"
             }
             _ => return Ok(vec![]),
         };
-        let rows: Vec<(String,)> = sqlx::query_as(sql).fetch_all(self.pool()).await?;
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(sql);
+        if let Some(access) = access {
+            push_access_filter(&mut qb, access);
+        }
+        qb.push(" ORDER BY v");
+        let rows: Vec<(String,)> = qb.build_query_as().fetch_all(self.pool()).await?;
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
 
-    pub async fn count_items_by_type(&self) -> Result<std::collections::HashMap<String, i64>, sqlx::Error> {
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as("SELECT item_type, COUNT(*) FROM items GROUP BY item_type")
-                .fetch_all(self.pool())
-                .await?;
+    pub async fn count_items_by_type(
+        &self,
+        access: Option<&ItemAccess>,
+    ) -> Result<std::collections::HashMap<String, i64>, sqlx::Error> {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT i.item_type, COUNT(*) FROM items i WHERE 1=1");
+        if let Some(access) = access {
+            push_access_filter(&mut qb, access);
+        }
+        qb.push(" GROUP BY i.item_type");
+        let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(self.pool()).await?;
         Ok(rows.into_iter().collect())
     }
 
-    pub async fn list_distinct_years(&self) -> Result<Vec<i32>, sqlx::Error> {
-        let rows: Vec<(i32,)> = sqlx::query_as(
-            "SELECT DISTINCT production_year FROM items WHERE production_year IS NOT NULL ORDER BY production_year DESC",
-        )
-        .fetch_all(self.pool())
-        .await?;
+    pub async fn list_distinct_years(
+        &self,
+        access: Option<&ItemAccess>,
+    ) -> Result<Vec<i32>, sqlx::Error> {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT DISTINCT i.production_year FROM items i WHERE i.production_year IS NOT NULL",
+        );
+        if let Some(access) = access {
+            push_access_filter(&mut qb, access);
+        }
+        qb.push(" ORDER BY i.production_year DESC");
+        let rows: Vec<(i32,)> = qb.build_query_as().fetch_all(self.pool()).await?;
         Ok(rows.into_iter().map(|r| r.0).collect())
     }
 

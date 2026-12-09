@@ -55,12 +55,27 @@ struct CreateUserBody {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UpdatePolicyBody {
+    /// Absent keeps the stored value (here and in `is_disabled`), like the other fields.
     #[serde(default, alias = "isAdministrator")]
-    is_administrator: bool,
+    is_administrator: Option<bool>,
     #[serde(default, alias = "isDisabled")]
-    is_disabled: bool,
+    is_disabled: Option<bool>,
     #[serde(default, alias = "isHidden")]
     is_hidden: Option<bool>,
+    #[serde(default, alias = "enableAllFolders")]
+    enable_all_folders: Option<bool>,
+    #[serde(default, alias = "enabledFolders")]
+    enabled_folders: Option<Vec<String>>,
+    /// Absent keeps the stored value, `null` clears it, a number sets it.
+    #[serde(default, alias = "maxParentalRating", deserialize_with = "double_option")]
+    max_parental_rating: Option<Option<i32>>,
+}
+
+fn double_option<'de, D>(de: D) -> Result<Option<Option<i32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i32>::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,12 +248,55 @@ async fn update_user_policy(
         .get_user_by_id(&user_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
+    let is_admin = body.is_administrator.unwrap_or(target.is_admin);
+    let is_disabled = body.is_disabled.unwrap_or(target.is_disabled);
     let is_hidden = body.is_hidden.unwrap_or(target.is_hidden);
-    state
+    let enable_all_folders = body.enable_all_folders.unwrap_or(target.enable_all_folders);
+    let enabled_folders = match body.enabled_folders {
+        Some(ids) => {
+            let known: std::collections::HashSet<String> = state
+                .db
+                .list_libraries()
+                .await?
+                .into_iter()
+                .map(|l| l.id)
+                .collect();
+            let mut out: Vec<String> = Vec::new();
+            for raw in ids {
+                let id = jf_db::normalize_id(&raw);
+                if !known.contains(&id) {
+                    return Err(ApiError::BadRequest(format!("Unknown library {raw}")));
+                }
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            out
+        }
+        None => target.enabled_folder_ids(),
+    };
+    let max_parental_rating = body.max_parental_rating.unwrap_or(target.max_parental_rating);
+    let written = state
         .db
-        .update_user_policy(&target.id, body.is_administrator, body.is_disabled, is_hidden)
+        .update_user_policy(
+            &target.id,
+            is_admin,
+            is_disabled,
+            is_hidden,
+            enable_all_folders,
+            &enabled_folders,
+            max_parental_rating,
+        )
         .await?;
+    if !written {
+        return Err(last_admin_conflict());
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Refusal of a policy change or deletion that would leave no enabled administrator.
+fn last_admin_conflict() -> ApiError {
+    ApiError::Conflict("The server needs at least one enabled administrator".to_string())
 }
 
 async fn update_user_password(
@@ -299,8 +357,13 @@ async fn delete_user(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    if !state.db.delete_user(&user_id).await? {
-        return Err(ApiError::NotFound(format!("User {user_id} not found")));
+    let target = state
+        .db
+        .get_user_by_id(&user_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
+    if !state.db.delete_user(&target.id).await? {
+        return Err(last_admin_conflict());
     }
     Ok(StatusCode::NO_CONTENT)
 }

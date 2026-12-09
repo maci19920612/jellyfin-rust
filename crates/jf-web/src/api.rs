@@ -162,6 +162,11 @@ fn auth_header(token: Option<&str>) -> String {
     }
 }
 
+/// True when an error string from the helpers below is an HTTP 404.
+pub fn is_not_found(err: &str) -> bool {
+    err == "HTTP 404" || err.starts_with("HTTP 404:")
+}
+
 pub async fn get_json<T: DeserializeOwned>(url: &str, token: Option<&str>) -> Result<T, String> {
     let mut req = Request::get(url).header("X-Emby-Authorization", &auth_header(token));
     if let Some(t) = token {
@@ -225,7 +230,14 @@ pub async fn post_empty_with_headers(
     };
     if !resp.ok() {
         handle_http_status(resp.status(), token.is_some());
-        return Err(format!("HTTP {}", resp.status()));
+        let status = resp.status();
+        let msg = resp.text().await.unwrap_or_default();
+        let msg = msg.trim();
+        return Err(if msg.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {msg}")
+        });
     }
     Ok(())
 }
@@ -457,6 +469,15 @@ pub fn item_image_url(item: &BaseItemDto, kind: &str, token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_not_found_matches_only_404() {
+        assert!(is_not_found("HTTP 404"));
+        assert!(is_not_found("HTTP 404: not found"));
+        assert!(!is_not_found("HTTP 401"));
+        assert!(!is_not_found("HTTP 4040"));
+        assert!(!is_not_found("network error"));
+    }
 
     fn mk_sub(index: i32, lang: &str, is_default: bool, is_forced: bool) -> MediaStreamDto {
         MediaStreamDto {

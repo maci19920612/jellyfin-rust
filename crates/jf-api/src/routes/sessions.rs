@@ -2,6 +2,7 @@ use axum::extract::{Path, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::StatusCode;
+use jf_db::{ItemAccess, ItemRow, UserRow};
 use serde::Deserialize;
 
 use crate::dto::{SessionInfoDto, UserItemDataDto};
@@ -70,20 +71,66 @@ async fn capabilities_noop(_auth: AuthUser) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// What a playback report's `ItemId` allows us to record. Every case answers 204,
+/// so a report doesn't reveal whether a hidden item exists.
+enum Reported {
+    /// The report has no item id.
+    Nothing,
+    /// A library item the user may see: record now playing and progress.
+    Item(ItemRow),
+    /// Not a library item (e.g. a Live TV channel): record now playing only, as before.
+    Other(String),
+    /// A library item the user may not see: record nothing.
+    Hidden,
+}
+
+impl Reported {
+    /// The id to store as the session's now-playing item.
+    fn now_playing_id(&self) -> Option<&str> {
+        match self {
+            Reported::Item(item) => Some(&item.id),
+            Reported::Other(id) => Some(id),
+            Reported::Nothing | Reported::Hidden => None,
+        }
+    }
+}
+
+async fn classify_report(
+    state: &AppState,
+    user: &UserRow,
+    item_id: Option<&str>,
+) -> Result<Reported, ApiError> {
+    let Some(id) = item_id else {
+        return Ok(Reported::Nothing);
+    };
+    let access = ItemAccess::for_user(user);
+    if let Some(item) = state.db.get_item_with_access(id, access.as_ref()).await? {
+        return Ok(Reported::Item(item));
+    }
+    // Internal: only tells a hidden item from a non-library id; the row is never returned.
+    if access.is_some() && state.db.get_item_by_id(id).await?.is_some() {
+        return Ok(Reported::Hidden);
+    }
+    Ok(Reported::Other(id.to_string()))
+}
+
 async fn report_playing_start(
     auth: AuthUser,
     State(state): State<AppState>,
     Json(body): Json<PlaybackReportBody>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .db
-        .update_session_playback(
-            &auth.session.id,
-            body.item_id.as_deref(),
-            body.position_ticks,
-            body.is_paused,
-        )
-        .await?;
+    let reported = classify_report(&state, &auth.user, body.item_id.as_deref()).await?;
+    if !matches!(reported, Reported::Hidden) {
+        state
+            .db
+            .update_session_playback(
+                &auth.session.id,
+                reported.now_playing_id(),
+                body.position_ticks,
+                body.is_paused,
+            )
+            .await?;
+    }
     if let Some(ref psid) = body.play_session_id {
         let _ = state
             .transcode
@@ -98,24 +145,27 @@ async fn report_playing_progress(
     State(state): State<AppState>,
     Json(body): Json<PlaybackReportBody>,
 ) -> Result<StatusCode, ApiError> {
-    state
-        .db
-        .update_session_playback(
-            &auth.session.id,
-            body.item_id.as_deref(),
-            body.position_ticks,
-            body.is_paused,
-        )
-        .await?;
-    if let Some(ref item_id) = body.item_id {
-        let runtime = state
-            .db
-            .get_item_by_id(item_id)
-            .await?
-            .and_then(|i| i.runtime_ticks);
+    let reported = classify_report(&state, &auth.user, body.item_id.as_deref()).await?;
+    if !matches!(reported, Reported::Hidden) {
         state
             .db
-            .update_playback_position(&auth.user.id, item_id, body.position_ticks, runtime)
+            .update_session_playback(
+                &auth.session.id,
+                reported.now_playing_id(),
+                body.position_ticks,
+                body.is_paused,
+            )
+            .await?;
+    }
+    if let Reported::Item(item) = reported {
+        state
+            .db
+            .update_playback_position(
+                &auth.user.id,
+                &item.id,
+                body.position_ticks,
+                item.runtime_ticks,
+            )
             .await?;
     }
     if let Some(ref psid) = body.play_session_id {
@@ -132,19 +182,20 @@ async fn report_playing_stopped(
     State(state): State<AppState>,
     Json(body): Json<PlaybackReportBody>,
 ) -> Result<StatusCode, ApiError> {
+    let reported = classify_report(&state, &auth.user, body.item_id.as_deref()).await?;
     state
         .db
         .update_session_playback(&auth.session.id, None, 0, false)
         .await?;
-    if let Some(ref item_id) = body.item_id {
-        let runtime = state
-            .db
-            .get_item_by_id(item_id)
-            .await?
-            .and_then(|i| i.runtime_ticks);
+    if let Reported::Item(item) = reported {
         state
             .db
-            .update_playback_position(&auth.user.id, item_id, body.position_ticks, runtime)
+            .update_playback_position(
+                &auth.user.id,
+                &item.id,
+                body.position_ticks,
+                item.runtime_ticks,
+            )
             .await?;
     }
     if let Some(ref psid) = body.play_session_id {
@@ -161,7 +212,8 @@ async fn mark_played(
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
-    let ud = state.db.set_item_played(&auth.user.id, &item_id, true).await?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    let ud = state.db.set_item_played(&auth.user.id, &item.id, true).await?;
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
 
@@ -170,7 +222,8 @@ async fn mark_unplayed(
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
-    let ud = state.db.set_item_played(&auth.user.id, &item_id, false).await?;
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    let ud = state.db.set_item_played(&auth.user.id, &item.id, false).await?;
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
 
@@ -195,9 +248,10 @@ async fn mark_favorite(
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let ud = state
         .db
-        .set_item_favorite(&auth.user.id, &item_id, true)
+        .set_item_favorite(&auth.user.id, &item.id, true)
         .await?;
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
@@ -207,9 +261,10 @@ async fn unmark_favorite(
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<UserItemDataDto>, ApiError> {
+    let item = state.get_accessible_item(&auth.user, &item_id).await?;
     let ud = state
         .db
-        .set_item_favorite(&auth.user.id, &item_id, false)
+        .set_item_favorite(&auth.user.id, &item.id, false)
         .await?;
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
