@@ -3,6 +3,7 @@ pub mod dto;
 pub mod error;
 pub mod providers;
 pub mod refresh;
+pub mod external_urls;
 pub mod extractors;
 pub mod media_delete;
 pub mod net;

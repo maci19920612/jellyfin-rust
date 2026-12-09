@@ -20,6 +20,7 @@ pub fn manifest() -> String {
         "capabilities": ["metadata", "images", "episodeList", "tasks"],
         "kinds": ["Series", "Season", "Episode", "Movie", "Person"],
         "providerIds": [{ "key": "Test", "name": "Test", "kinds": ["Series", "Episode"] }],
+        "externalUrls": [{ "kind": "Series", "name": "Test site", "template": "https://test.example.invalid/series/{Test}" }],
         "settings": [
             { "key": "mode", "label": "Mode", "type": "text", "default": "ok" },
             { "key": "apiKey", "label": "API key", "type": "secret" },

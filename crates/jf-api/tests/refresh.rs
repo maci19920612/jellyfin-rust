@@ -62,6 +62,11 @@ async fn plugin_metadata_fills_series_and_episode() {
     assert_eq!(episode.overview.as_deref(), Some("From the test plugin"));
     assert_eq!(episode.provider_ids().get("Test").map(String::as_str), Some("42"));
     assert_eq!(episode.index_number, Some(1), "numbers stay those of the file");
+
+    // The series page links to the plugin's site, from the id the plugin supplied.
+    let (st, dto) = h.json_req(Method::GET, &format!("/Items/{}", series.id), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dto["ExternalUrls"], json!([{ "Name": "Test site", "Url": "https://test.example.invalid/series/42" }]));
     h.state.plugins.shutdown_all().await;
 }
 

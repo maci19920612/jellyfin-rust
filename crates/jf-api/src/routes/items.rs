@@ -339,10 +339,16 @@ async fn fetch_single_item(
     let imgs = state.db.get_item_images(&item.id).await?;
     let ud = state.db.get_user_item_data(&user.id, &item.id).await?;
     let locks = state.db.get_item_locks(&item.id).await?;
-    Ok(Json(
-        BaseItemDto::from_item(&item, &server_id, Some(&imgs), Some(&ud), user.is_admin)
-            .with_locks(&locks),
-    ))
+    let mut dto = BaseItemDto::from_item(&item, &server_id, Some(&imgs), Some(&ud), user.is_admin)
+        .with_locks(&locks);
+    // Only single items carry links: lists would pay for them on every row.
+    let series = match &item.series_id {
+        Some(id) => state.db.get_item_by_id(id).await?,
+        None => None,
+    };
+    let plugins = state.plugins.active().await;
+    dto.external_urls = crate::external_urls::external_urls(&item, series.as_ref(), &plugins);
+    Ok(Json(dto))
 }
 
 async fn get_item(
