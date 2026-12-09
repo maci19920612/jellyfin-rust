@@ -15,6 +15,7 @@ members = [
     "crates/jf-plugin-sdk",
     "crates/jf-plugins",
     "plugins/example-rust",
+    "plugins/tvdb",
 ]
 
 [workspace.package]

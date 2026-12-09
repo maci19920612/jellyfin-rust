@@ -1,0 +1,29 @@
+[
+  {
+    "objectID": "series-1001", "id": "series-1001", "tvdb_id": "1001", "type": "series",
+    "name": "Synthetic Show", "slug": "synthetic-show", "year": "2001", "first_air_time": "2001-09-14",
+    "image_url": "https://artworks.example.invalid/series/1001/poster.jpg",
+    "overview": "A show invented for tests.",
+    "overviews": { "eng": "A show invented for tests.", "hun": "Egy tesztekhez kitalált sorozat." },
+    "translations": { "eng": "Synthetic Show", "hun": "Szintetikus sorozat" },
+    "primary_language": "eng", "country": "usa", "network": "Example Network",
+    "remote_ids": [ { "id": "tt0000001", "type": 2, "sourceName": "IMDB" }, { "id": "5001", "type": 12, "sourceName": "TheMovieDB.com" } ]
+  },
+  {
+    "objectID": "series-1002", "id": "series-1002", "tvdb_id": "1002", "type": "series",
+    "name": "Synthetic Show Reunion", "slug": "synthetic-show-reunion", "year": "2019",
+    "overview": "A later show with a similar name.", "primary_language": "eng"
+  },
+  {
+    "objectID": "movie-2001", "id": "movie-2001", "tvdb_id": "2001", "type": "movie",
+    "name": "Synthetic Movie", "slug": "synthetic-movie", "year": "2008",
+    "image_url": "https://artworks.example.invalid/movies/2001/poster.jpg",
+    "overview": "A film invented for tests.", "overviews": { "eng": "A film invented for tests." },
+    "translations": { "eng": "Synthetic Movie" }, "primary_language": "eng",
+    "remote_ids": [ { "id": "tt0000002", "type": 2, "sourceName": "IMDB" } ]
+  },
+  {
+    "objectID": "people-3001", "id": "people-3001", "tvdb_id": "3001", "type": "person",
+    "name": "Ada Example", "image_url": "https://artworks.example.invalid/person/3001.jpg"
+  }
+]

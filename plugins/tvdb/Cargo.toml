@@ -1,0 +1,22 @@
+[package]
+name = "jellyfin-rust-plugin-tvdb"
+version = "1.0.0"
+edition.workspace = true
+license = "GPL-3.0-only"
+description = "TheTVDB metadata plugin for jellyfin-rust (a port of jellyfin-plugin-tvdb)"
+publish = false
+
+[dependencies]
+chrono.workspace = true
+jf-plugin-sdk.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
