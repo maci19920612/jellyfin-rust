@@ -137,6 +137,11 @@ impl PluginProcess {
         let _ = self.child.kill().await;
     }
 
+    /// The exit status, if the process exits within `wait`.
+    pub async fn exit_status(&mut self, wait: Duration) -> Option<std::process::ExitStatus> {
+        tokio::time::timeout(wait, self.child.wait()).await.ok()?.ok()
+    }
+
     /// Kills the process at once (after a crash or a broken connection).
     pub async fn kill(mut self) {
         let _ = self.child.kill().await;

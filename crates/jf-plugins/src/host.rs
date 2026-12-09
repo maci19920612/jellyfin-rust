@@ -57,7 +57,8 @@ pub enum RuntimeStatus {
     Stopped,
     Starting,
     Running { ready: bool, message: Option<String> },
-    Backoff { until: Instant },
+    /// Waiting to restart after a crash; `reason` says why it stopped.
+    Backoff { until: Instant, reason: String },
     Malfunctioned { reason: String, stderr_tail: Vec<String> },
 }
 
@@ -108,7 +109,7 @@ enum SlotState {
     Stopped,
     Starting,
     Running(Running),
-    Backoff(Instant),
+    Backoff(Instant, String),
     Malfunctioned(String),
 }
 
@@ -281,7 +282,10 @@ impl PluginHost {
                     return Err(HostError::Unavailable(reason));
                 }
                 RuntimeStatus::Stopped => return Err(HostError::NotRunning),
-                _ => return Err(HostError::Unavailable("the plugin did not start".into())),
+                RuntimeStatus::Backoff { reason, .. } => return Err(HostError::Unavailable(reason)),
+                RuntimeStatus::Starting => {
+                    return Err(HostError::Unavailable("the plugin did not start in time".into()));
+                }
             }
         }
     }
@@ -342,7 +346,9 @@ impl PluginHost {
             SlotState::Running(r) => {
                 RuntimeStatus::Running { ready: r.ready, message: r.message.clone() }
             }
-            SlotState::Backoff(until) => RuntimeStatus::Backoff { until: *until },
+            SlotState::Backoff(until, reason) => {
+                RuntimeStatus::Backoff { until: *until, reason: reason.clone() }
+            }
             SlotState::Malfunctioned(reason) => RuntimeStatus::Malfunctioned {
                 reason: reason.clone(),
                 stderr_tail: slot.tail.lock().unwrap().iter().cloned().collect(),
@@ -481,7 +487,7 @@ impl PluginHost {
             let slots = self.inner.slots.lock().unwrap();
             match slots.get(&id).map(|s| &s.state) {
                 Some(SlotState::Running(r)) => r.clone(),
-                Some(SlotState::Starting) | Some(SlotState::Backoff(_)) => {
+                Some(SlotState::Starting) | Some(SlotState::Backoff(..)) => {
                     return Err(HostError::Unavailable("the plugin is starting".into()));
                 }
                 _ => return Err(HostError::NotRunning),
@@ -641,8 +647,18 @@ async fn supervise(
                         }
                     }
                     Some(Err(e)) => {
+                        let why = match e {
+                            // It went away: say how, from its exit status.
+                            ClientError::Closed | ClientError::Protocol(_) => {
+                                match process.exit_status(Duration::from_secs(1)).await {
+                                    Some(status) => format!("the plugin exited ({status})"),
+                                    None => map_client_error(e).to_string(),
+                                }
+                            }
+                            e => map_client_error(e).to_string(),
+                        };
                         process.kill().await;
-                        format!("the plugin did not initialize: {}", map_client_error(e))
+                        format!("the plugin did not initialize: {why}")
                     }
                 }
             }
@@ -665,7 +681,7 @@ async fn supervise(
         let backoff = &inner.timings.backoff;
         let delay = backoff.get(attempt).or(backoff.last()).copied().unwrap_or(Duration::from_secs(1));
         attempt += 1;
-        set_state(&inner, &id, SlotState::Backoff(Instant::now() + delay));
+        set_state(&inner, &id, SlotState::Backoff(Instant::now() + delay, reason));
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = cancel.cancelled() => {

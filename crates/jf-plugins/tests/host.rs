@@ -165,6 +165,18 @@ async fn crash_restarts_with_backoff() {
 }
 
 #[tokio::test]
+async fn start_says_why_the_plugin_did_not_start() {
+    let (db, root) = setup("startreason", json!({"mode": "crash-on-init"})).await;
+    let host = host(&db, &root, Timings { backoff: vec![Duration::from_secs(30)], ..fast() });
+    match host.start(ID).await {
+        Err(HostError::Unavailable(reason)) => assert!(reason.contains("exited"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(host.runtime_status(ID).await, RuntimeStatus::Backoff { .. }));
+    host.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn three_crashes_in_window_mark_malfunctioned() {
     let (db, root) = setup("crashloop", json!({"mode": "crash-on-init"})).await;
     let host = host(&db, &root, fast());
