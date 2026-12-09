@@ -9,10 +9,13 @@ use jf_plugin_sdk::{methods, InitializeParams, InitializeResult};
 use serde_json::json;
 
 fn temp_dir(name: &str) -> PathBuf {
+    // The clock can repeat between parallel tests, so a counter keeps names apart.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "jf-launch-{name}-{}-{}",
+        "jf-launch-{name}-{}-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir.canonicalize().unwrap()

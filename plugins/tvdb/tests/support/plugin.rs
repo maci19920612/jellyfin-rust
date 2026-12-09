@@ -9,10 +9,13 @@ use serde_json::{json, Value};
 use super::{FakeTvdb, API_KEY};
 
 pub fn temp_dir(name: &str) -> std::path::PathBuf {
+    // The clock can repeat between parallel tests, so a counter keeps names apart.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "jf-tvdb-{name}-{}-{}",
+        "jf-tvdb-{name}-{}-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
