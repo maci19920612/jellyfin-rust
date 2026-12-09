@@ -39,7 +39,9 @@ CREATE TABLE IF NOT EXISTS persons (
     production_locations_json TEXT NOT NULL DEFAULT '[]',
     provider_ids_json TEXT NOT NULL DEFAULT '{}',
     primary_image_path TEXT,
-    date_modified TEXT NOT NULL
+    date_modified TEXT NOT NULL,
+    -- When providers were last asked about the person (NULL: never; a person page then asks).
+    last_refreshed TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_persons_name ON persons(name COLLATE NOCASE);
 

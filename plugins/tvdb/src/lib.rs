@@ -10,6 +10,7 @@ pub mod missing;
 pub mod model;
 pub mod movie;
 pub mod people;
+pub mod person;
 pub mod plugin;
 pub mod season;
 pub mod series;

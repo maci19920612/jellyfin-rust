@@ -392,6 +392,8 @@ pub struct PersonRow {
     pub provider_ids_json: String,
     pub primary_image_path: Option<String>,
     pub date_modified: String,
+    /// When providers were last asked about the person.
+    pub last_refreshed: Option<String>,
 }
 
 impl PersonRow {

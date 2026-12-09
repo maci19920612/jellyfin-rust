@@ -202,6 +202,16 @@ impl Db {
         Ok(())
     }
 
+    /// Notes that providers were asked about the person now.
+    pub async fn mark_person_refreshed(&self, id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE persons SET last_refreshed = ? WHERE id = ?")
+            .bind(Utc::now().to_rfc3339())
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     /// Links the cast of every item that has a `people_json` cast but no links yet; returns how
     /// many items it linked. Safe to run again.
     pub async fn migrate_people_json(&self) -> Result<u64, sqlx::Error> {

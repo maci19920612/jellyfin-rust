@@ -62,8 +62,19 @@ pub async fn visible(state: &AppState, user: &UserRow, person: Option<PersonRow>
     Ok(state.db.person_visible(&person.id, access.as_ref()).await?.then_some(person))
 }
 
-/// The person as an item, with links to other sites.
+/// The person as an item, with links to other sites. The first time a person is shown, the
+/// providers are asked about them in the background.
 pub async fn person_dto(state: &AppState, person: &PersonRow) -> Result<BaseItemDto, ApiError> {
+    if person.last_refreshed.is_none() {
+        state.db.mark_person_refreshed(&person.id).await?;
+        let (state, id) = (state.clone(), person.id.clone());
+        tokio::spawn(async move {
+            let opts = crate::refresh::RefreshOptions { full_refresh: false, replace_images: false };
+            if let Err(e) = crate::refresh::refresh_person(&state, &id, opts).await {
+                tracing::warn!(person = %id, error = %e, "person metadata not fetched");
+            }
+        });
+    }
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let mut dto = BaseItemDto::from_person(person, &server_id);
     let plugins = state.plugins.active().await;

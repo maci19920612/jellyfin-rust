@@ -445,12 +445,15 @@ pub async fn refresh_item_by_id(
     replace_images: bool,
 ) -> Result<(), ApiError> {
     // Callers are the admin-only refresh endpoint and the library refresh job.
-    crate::refresh::refresh_item(
-        state,
-        item_id,
-        crate::refresh::RefreshOptions { full_refresh, replace_images },
-    )
-    .await
+    let opts = crate::refresh::RefreshOptions { full_refresh, replace_images };
+    match crate::refresh::refresh_item(state, item_id, opts).await {
+        // A person's id.
+        Err(ApiError::NotFound(msg)) => match state.db.get_person(item_id).await? {
+            Some(person) => crate::refresh::refresh_person(state, &person.id, opts).await,
+            None => Err(ApiError::NotFound(msg)),
+        },
+        other => other,
+    }
 }
 
 /// Pre-generates missing first-frame JPEG thumbnails for all Movie and Episode items

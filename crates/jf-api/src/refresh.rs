@@ -11,7 +11,7 @@ use jf_metadata::{
 };
 use jf_model::make_sort_name;
 use jf_plugin_sdk::{
-    GetParams, ImageType, ImagesParams, ItemKind, ItemMetadata, Lookup, PersonInfo, PersonKind,
+    Capability, GetParams, ImageType, ImagesParams, ItemKind, ItemMetadata, Lookup, PersonInfo, PersonKind,
     RemoteImage, SeriesRef,
 };
 use tracing::debug;
@@ -107,6 +107,70 @@ pub async fn refresh_item(state: &AppState, item_id: &str, opts: RefreshOptions)
             Err(e) => tracing::warn!(series = %item.id, error = %e, "missing episodes not updated"),
         }
     }
+    Ok(())
+}
+
+/// Asks the active plugins that know people about a person: the first answer fills the
+/// biography, birth and death dates and birthplace (replacing them on a full refresh), later ones
+/// fill what is still empty, ids are added; then a photo, when the person has none (or images
+/// are replaced). The person's name, their key, is never changed.
+pub async fn refresh_person(state: &AppState, person_id: &str, opts: RefreshOptions) -> Result<(), ApiError> {
+    let mut person = state
+        .db
+        .get_person(person_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Person {person_id} not found")))?;
+    state.db.mark_person_refreshed(&person.id).await?;
+    let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
+    let plugins = state.plugins.active().await;
+    let lookup = |p: &jf_db::PersonRow| Lookup { name: p.name.clone(), provider_ids: p.provider_ids(), ..Default::default() };
+
+    let mut first = true;
+    for plugin in plugins.iter().filter(|p| p.supports(Capability::Metadata, ItemKind::Person)) {
+        let params = GetParams { kind: ItemKind::Person, lookup: lookup(&person), language: language.clone() };
+        let meta = match state.plugins.get_metadata(&plugin.id, params).await {
+            Ok(Some(meta)) => meta,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(plugin = %plugin.name, person = %person.id, error = %e, "person metadata failed");
+                continue;
+            }
+        };
+        let replace = first && opts.full_refresh;
+        fill(&mut person.overview, &meta.overview, replace);
+        fill(&mut person.birth_date, &meta.premiere_date, replace);
+        fill(&mut person.death_date, &meta.end_date, replace);
+        fill_list(&mut person.production_locations_json, &meta.production_locations, replace);
+        let mut ids = meta.provider_ids.clone();
+        ids.extend(person.provider_ids());
+        person.provider_ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "{}".into());
+        first = false;
+    }
+
+    if person.primary_image_path.is_none() || opts.replace_images {
+        for plugin in plugins.iter().filter(|p| p.supports(Capability::Images, ItemKind::Person)) {
+            let params = ImagesParams {
+                kind: ItemKind::Person,
+                lookup: lookup(&person),
+                language: language.clone(),
+                types: vec![ImageType::Primary],
+            };
+            let images = state.plugins.list_images(&plugin.id, params).await.unwrap_or_default();
+            let Some(image) = best_image(&images, ImageType::Primary, &language) else { continue };
+            match crate::net::fetch_public_image(&image.url).await {
+                Ok(bytes) => {
+                    let dir = state.data_dir.join("people");
+                    let path = dir.join(format!("person-{}.jpg", person.id));
+                    if tokio::fs::create_dir_all(&dir).await.is_ok() && tokio::fs::write(&path, &bytes).await.is_ok() {
+                        person.primary_image_path = Some(path.to_string_lossy().to_string());
+                        break;
+                    }
+                }
+                Err(e) => tracing::warn!(plugin = %plugin.name, person = %person.id, error = %e, "person photo not downloaded"),
+            }
+        }
+    }
+    state.db.update_person_metadata(&person).await?;
     Ok(())
 }
 

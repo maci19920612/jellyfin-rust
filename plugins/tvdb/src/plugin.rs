@@ -99,6 +99,7 @@ impl Plugin for TvdbPlugin {
         let found = match params.kind {
             ItemKind::Series => crate::series::search(&rt, &params).await,
             ItemKind::Movie => crate::movie::search(&rt, &params).await,
+            ItemKind::Person => crate::person::search(&rt, &params).await,
             _ => Ok(Vec::new()),
         };
         found.or_else(not_found_is_empty).map_err(|e| e.to_rpc())
@@ -121,6 +122,7 @@ impl Plugin for TvdbPlugin {
             ItemKind::Season => crate::season::metadata(&rt, &params.lookup).await,
             ItemKind::Episode => crate::episode::metadata(&rt, &params.lookup).await,
             ItemKind::Movie => crate::movie::metadata(&rt, &params.lookup).await,
+            ItemKind::Person => crate::person::metadata(&rt, &params.lookup).await,
             _ => Ok(None),
         };
         let item = match item {

@@ -143,6 +143,18 @@ impl Plugin for TestPlugin {
             }
             _ => {}
         }
+        if params.kind == ItemKind::Person {
+            return Ok(GetResult {
+                item: Some(ItemMetadata {
+                    name: Some(params.lookup.name.clone()),
+                    overview: Some("From the test plugin".into()),
+                    premiere_date: Some("1970-03-04".into()),
+                    production_locations: vec!["Testville".into()],
+                    provider_ids: [("Test".to_owned(), "p42".to_owned())].into(),
+                    ..Default::default()
+                }),
+            });
+        }
         Ok(GetResult {
             item: Some(ItemMetadata {
                 name: Some(format!("{} (test)", params.lookup.name)),

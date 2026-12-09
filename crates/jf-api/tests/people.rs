@@ -213,3 +213,45 @@ async fn person_image_is_served() {
     let (_, dto) = h.json_req(Method::GET, "/Persons/Ada%20Example", Some(&token), None).await;
     assert!(dto["ImageTags"]["Primary"].as_str().is_some_and(|t| !t.is_empty()));
 }
+
+#[tokio::test]
+async fn first_person_view_fetches_metadata() {
+    let h = TestHarness::new("people_first_view").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    tv_library(&h, json!({ "people": [{ "name": "Ada Example", "type": "Actor" }] }), &OFFLINE).await;
+    let series = item_of(&h, "Series").await;
+    refresh(&h, &token, &series.id).await;
+    let ada = h.state.db.get_person_by_name("Ada Example").await.unwrap().expect("linked");
+    assert_eq!(ada.overview, None);
+
+    let (st, _) = h.json_req(Method::GET, "/Persons/Ada%20Example", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ada = loop {
+        let p = h.state.db.get_person(&ada.id).await.unwrap().unwrap();
+        if p.overview.is_some() {
+            break p;
+        }
+        assert!(std::time::Instant::now() < deadline, "person not refreshed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(ada.overview.as_deref(), Some("From the test plugin"));
+    assert_eq!(ada.birth_date.as_deref(), Some("1970-03-04"));
+    assert_eq!(ada.production_locations(), ["Testville"]);
+    assert_eq!(ada.provider_ids().get("Test").map(String::as_str), Some("p42"));
+    let (_, dto) = h.json_req(Method::GET, "/Persons/Ada%20Example", Some(&token), None).await;
+    assert_eq!(dto["Overview"], "From the test plugin");
+
+    // A refresh asks again and replaces what changed.
+    let mut changed = ada.clone();
+    changed.overview = Some("Edited".into());
+    h.state.db.update_person_metadata(&changed).await.unwrap();
+    let (st, _) = h.json_req(Method::POST, &format!("/Items/{}/Refresh?MetadataRefreshMode=FullRefresh", ada.id), Some(&token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.state.db.get_person(&ada.id).await.unwrap().unwrap().overview.as_deref() != Some("From the test plugin") {
+        assert!(std::time::Instant::now() < deadline, "person refresh did not replace the overview");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    h.state.plugins.shutdown_all().await;
+}
