@@ -1,3 +1,4 @@
+pub mod client_ip;
 pub mod dto;
 pub mod error;
 pub mod extractors;

@@ -143,6 +143,7 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--hwaccel <mode>` | `JF_HWACCEL` | `hwaccel` | `none` (`videotoolbox` in `start.sh`) | Hardware video encoder backend: `none` (`libx264`), `videotoolbox` (macOS), `vaapi` (Linux Intel/AMD), `nvenc` (NVIDIA), `qsv` (Intel Quick Sync) |
 | `--tmdb-api-key <key>` | `JF_TMDB_API_KEY` | `tmdb_api_key` | *(none)* | Optional TMDB API key for online movie/show metadata lookups |
 | `--enable-dlna` | `JF_ENABLE_DLNA` | `enable_dlna` | `false` | Enable DLNA/UPnP SSDP responder (UDP `1900`) and `/dlna/*` HTTP endpoints |
+| `--trusted-proxies <list>` | `JF_TRUSTED_PROXIES` | `trusted_proxies` | *(empty; loopback is always trusted)* | Comma-separated IPs or CIDRs (IPv4/IPv6) of reverse proxies whose `X-Forwarded-For` header is trusted for client-IP detection. Invalid entries abort startup |
 | — | `RUST_LOG` | — | `info,tower_http=info,sqlx=warn` | Tracing log filter (query strings such as `?api_key=` are automatically redacted) |
 | — | `MALLOC_ARENA_MAX` | — | `2` (in Docker) | Limits glibc malloc arenas inside Linux containers to reduce steady-state RSS |
 
@@ -157,7 +158,12 @@ web_dir = "./crates/jf-web/dist"
 hwaccel = "none"
 enable_dlna = false
 # tmdb_api_key = "your-tmdb-api-key"
+# List each proxy's exact address, not a range: any host inside a listed range can claim
+# a made-up client address (X-Forwarded-For) and so get around the per-IP login limits.
+# trusted_proxies = "192.0.2.7, 2001:db8::7"
 ```
+
+**Reverse proxies and login limits.** Login attempts are rate limited per client IP. Behind a reverse proxy on another host or container, list its address in `trusted_proxies`, otherwise every client appears to come from the proxy and shares one login limit. With Docker Desktop port publishing, all clients can arrive from a single gateway address, so the per-IP login limits then apply to everyone together.
 
 Run with:
 ```bash

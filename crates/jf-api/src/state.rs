@@ -24,8 +24,16 @@ pub struct AppState {
     pub syncplay: SyncPlayManager,
     pub tmdb_api_key: Option<String>,
     pub dlna_enabled: bool,
+    pub login_limiter: Arc<jf_auth::LoginLimiter>,
+    pub trusted_proxies: crate::client_ip::TrustedProxies,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
+}
+
+impl axum::extract::FromRef<AppState> for crate::client_ip::TrustedProxies {
+    fn from_ref(state: &AppState) -> Self {
+        state.trusted_proxies.clone()
+    }
 }
 
 impl AppState {
@@ -51,6 +59,8 @@ impl AppState {
             syncplay: SyncPlayManager::new(),
             tmdb_api_key,
             dlna_enabled: false,
+            login_limiter: Arc::new(jf_auth::LoginLimiter::default()),
+            trusted_proxies: Default::default(),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -58,6 +68,11 @@ impl AppState {
 
     pub fn with_dlna_enabled(mut self, enabled: bool) -> Self {
         self.dlna_enabled = enabled;
+        self
+    }
+
+    pub fn with_trusted_proxies(mut self, trusted: crate::client_ip::TrustedProxies) -> Self {
+        self.trusted_proxies = trusted;
         self
     }
 

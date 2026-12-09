@@ -1,199 +1,13 @@
-use std::path::PathBuf;
-use std::process::Command;
+mod common;
 
 use axum::body::Body;
-use axum::Router;
 use http::{header, Method, Request, StatusCode};
 use jf_api::routes::plugins::discover_plugins;
 use jf_api::{build_router, AppState};
-use serde_json::{json, Value};
+use serde_json::json;
 use tower::ServiceExt;
 
-struct TestHarness {
-    app: Router,
-    state: AppState,
-    tmp_dir: PathBuf,
-}
-
-impl TestHarness {
-    async fn new(name: &str) -> Self {
-        jf_media::ensure_ffmpeg_init();
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "jf_e2e_{}_{}",
-            name,
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let db = jf_db::connect_in_memory().await.expect("in-memory db");
-        let state = AppState::new(db, tmp_dir.clone());
-        let app = build_router(state.clone());
-        Self {
-            app,
-            state,
-            tmp_dir,
-        }
-    }
-
-    async fn new_with_media(name: &str, media_dir: PathBuf) -> Self {
-        jf_media::ensure_ffmpeg_init();
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "jf_e2e_{}_{}",
-            name,
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let db = jf_db::connect_in_memory().await.expect("in-memory db");
-        let state = AppState::new(db, tmp_dir.clone()).with_media_dir(media_dir);
-        let app = build_router(state.clone());
-        Self {
-            app,
-            state,
-            tmp_dir,
-        }
-    }
-
-    async fn send(&self, req: Request<Body>) -> (StatusCode, http::HeaderMap, Vec<u8>) {
-        let resp = self.app.clone().oneshot(req).await.expect("oneshot");
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024)
-            .await
-            .expect("read body")
-            .to_vec();
-        (status, headers, bytes)
-    }
-
-    async fn json_req(
-        &self,
-        method: Method,
-        uri: &str,
-        token: Option<&str>,
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(tok) = token {
-            builder = builder.header("X-Emby-Token", tok);
-        }
-        let req = if let Some(b) = body {
-            builder
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(b.to_string()))
-                .unwrap()
-        } else {
-            builder.body(Body::empty()).unwrap()
-        };
-        let (status, _, bytes) = self.send(req).await;
-        let val = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
-        };
-        (status, val)
-    }
-
-    async fn complete_setup_and_login(&self) -> (String, String) {
-        let (st, _) = self
-            .json_req(
-                Method::POST,
-                "/Startup/User",
-                None,
-                Some(json!({ "Name": "admin", "Password": "secret" })),
-            )
-            .await;
-        assert_eq!(st, StatusCode::NO_CONTENT);
-
-        let (st, _) = self
-            .json_req(Method::POST, "/Startup/Complete", None, None)
-            .await;
-        assert_eq!(st, StatusCode::NO_CONTENT);
-
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/Users/AuthenticateByName")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(
-                "X-Emby-Authorization",
-                r#"MediaBrowser Client="TestClient", Device="TestDevice", DeviceId="dev-1", Version="1.0.0""#,
-            )
-            .body(Body::from(
-                json!({ "Username": "admin", "Pw": "secret" }).to_string(),
-            ))
-            .unwrap();
-        let (st, _, bytes) = self.send(req).await;
-        assert_eq!(st, StatusCode::OK);
-        let auth: Value = serde_json::from_slice(&bytes).unwrap();
-        let token = auth["AccessToken"].as_str().unwrap().to_string();
-        let user_id = auth["User"]["Id"].as_str().unwrap().to_string();
-        (token, user_id)
-    }
-}
-
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.tmp_dir);
-    }
-}
-
-fn generate_mkv_fixture(out_path: &std::path::Path) -> bool {
-    let srt_path = out_path.with_extension("tmp.srt");
-    let _ = std::fs::write(
-        &srt_path,
-        "1\n00:00:00,100 --> 00:00:02,000\nHello from embedded subtitle!\n",
-    );
-    let ffmpeg_bin = if std::path::Path::new("/opt/homebrew/bin/ffmpeg").exists() {
-        "/opt/homebrew/bin/ffmpeg"
-    } else {
-        "ffmpeg"
-    };
-    let status = Command::new(ffmpeg_bin)
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=640x360:rate=24:duration=2",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=2",
-            "-i",
-        ])
-        .arg(&srt_path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-map",
-            "2:s:0",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "eac3",
-            "-ac",
-            "6",
-            "-b:a",
-            "384k",
-            "-c:s",
-            "subrip",
-            "-metadata:s:a:0",
-            "language=eng",
-            "-metadata:s:s:0",
-            "language=eng",
-        ])
-        .arg(out_path)
-        .status();
-    let _ = std::fs::remove_file(&srt_path);
-    matches!(status, Ok(s) if s.success())
-}
+use common::{generate_mkv_fixture, mk_item_row, write_test_bmp, TestHarness};
 
 #[tokio::test]
 async fn startup_wizard_branding_and_system_endpoints() {
@@ -1156,41 +970,6 @@ async fn admin_dashboard_config_branding_storage_password_and_quick_connect_e2e(
     assert_eq!(prefs["CustomPrefs"]["subtitleMode"], "Always");
 }
 
-fn mk_item_row(id: &str, library_id: &str, item_type: &str, name: &str) -> jf_db::ItemRow {
-    jf_db::ItemRow {
-        id: id.into(),
-        parent_id: None,
-        library_id: library_id.into(),
-        item_type: item_type.into(),
-        name: name.into(),
-        sort_name: name.to_lowercase(),
-        original_title: None,
-        overview: None,
-        path: None,
-        container: None,
-        production_year: None,
-        premiere_date: None,
-        index_number: None,
-        parent_index_number: None,
-        series_id: None,
-        series_name: None,
-        season_id: None,
-        album_id: None,
-        album_name: None,
-        artist_names_json: "[]".into(),
-        genres_json: "[]".into(),
-        studios_json: "[]".into(),
-        people_json: "[]".into(),
-        chapters_json: "[]".into(),
-        community_rating: None,
-        official_rating: None,
-        runtime_ticks: None,
-        media_streams_json: "[]".into(),
-        size_bytes: None,
-        date_created: "2026-01-01T00:00:00Z".into(),
-        date_modified: "2026-01-01T00:00:00Z".into(),
-    }
-}
 
 #[tokio::test]
 async fn cross_season_episode_ordering_e2e() {
@@ -1466,29 +1245,6 @@ async fn media_volume_directory_browser_and_readonly_isolation_e2e() {
     assert_eq!(media_entries.len(), 2);
 }
 
-fn write_test_bmp(path: &std::path::Path, w: u32, h: u32) {
-    let row_stride = (w * 3).div_ceil(4) * 4;
-    let pixel_bytes = row_stride * h;
-    let file_size = 54 + pixel_bytes;
-    let mut buf = Vec::with_capacity(file_size as usize);
-    buf.extend_from_slice(b"BM");
-    buf.extend_from_slice(&file_size.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&54u32.to_le_bytes());
-    buf.extend_from_slice(&40u32.to_le_bytes());
-    buf.extend_from_slice(&(w as i32).to_le_bytes());
-    buf.extend_from_slice(&(h as i32).to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.extend_from_slice(&24u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&pixel_bytes.to_le_bytes());
-    buf.extend_from_slice(&2835u32.to_le_bytes());
-    buf.extend_from_slice(&2835u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.resize(file_size as usize, 0x64);
-    std::fs::write(path, buf).unwrap();
-}
 
 #[tokio::test]
 async fn image_resize_and_disk_cache_e2e() {
