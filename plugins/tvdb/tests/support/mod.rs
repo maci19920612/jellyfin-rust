@@ -166,6 +166,15 @@ async fn handle(State(state): State<Arc<Mutex<FakeState>>>, headers: HeaderMap, 
                 .collect();
             success(Value::Array(found), None)
         }
+        ["series", id, "episodes", season_type, lang] => {
+            let Some(mut data) = fixture(&format!("series_{id}_episodes_{season_type}_{lang}")) else {
+                return failure(StatusCode::NOT_FOUND, "NotFound");
+            };
+            let episodes = data["episodes"].as_array().cloned().unwrap_or_default();
+            let (items, next) = page(episodes, &query, size);
+            data["episodes"] = Value::Array(items);
+            success(data, next)
+        }
         ["series", id, "episodes", season_type] => {
             let Some(mut data) = fixture(&format!("series_{id}_episodes_{season_type}")) else {
                 return failure(StatusCode::NOT_FOUND, "NotFound");

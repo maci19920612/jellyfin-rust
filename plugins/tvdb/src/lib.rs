@@ -6,6 +6,7 @@ pub mod client;
 pub mod episode;
 pub mod images;
 pub mod lang;
+pub mod missing;
 pub mod model;
 pub mod movie;
 pub mod people;

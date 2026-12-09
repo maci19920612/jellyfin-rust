@@ -1,0 +1,10 @@
+{
+  "series": { "id": 1001, "name": "Szintetikus sorozat" },
+  "episodes": [
+    { "id": 21000, "seriesId": 1001, "name": null, "aired": "2002-12-24", "seasonNumber": 0, "number": 1 },
+    { "id": 21001, "seriesId": 1001, "name": "Próbaepizód", "overview": "Itt kezdődik minden.", "aired": "2001-09-14", "seasonNumber": 1, "number": 1 },
+    { "id": 21002, "seriesId": 1001, "name": null, "aired": "2001-09-21", "seasonNumber": 1, "number": 2 },
+    { "id": 21003, "seriesId": 1001, "name": "", "aired": "2002-09-13", "seasonNumber": 2, "number": 1 },
+    { "id": 21004, "seriesId": 1001, "name": null, "aired": "2002-09-20", "seasonNumber": 2, "number": 2 }
+  ]
+}

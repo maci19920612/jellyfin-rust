@@ -104,6 +104,11 @@ impl Plugin for TvdbPlugin {
         found.or_else(not_found_is_empty).map_err(|e| e.to_rpc())
     }
 
+    async fn list_episodes(&self, params: EpisodesParams, _ctx: Context) -> Result<EpisodeListResult, RpcError> {
+        let rt = self.runtime()?;
+        crate::missing::list(&rt, &params).await.or_else(not_found_is_empty).map_err(|e| e.to_rpc())
+    }
+
     async fn list_images(&self, params: ImagesParams, _ctx: Context) -> Result<Vec<RemoteImage>, RpcError> {
         let rt = self.runtime()?;
         crate::images::list(&rt, &params).await.or_else(not_found_is_empty).map_err(|e| e.to_rpc())

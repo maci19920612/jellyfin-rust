@@ -48,6 +48,12 @@ impl Tvdb {
         self.cache.get_or_fetch(&key, self.search_ttl, fetch).await
     }
 
+    pub async fn series_episodes_in(&self, id: i64, season_type: &str, lang: &str) -> Result<SeriesEpisodes, TvdbError> {
+        let key = format!("series/{id}/episodes/{season_type}/{lang}");
+        let fetch = self.client.series_episodes_in(id, season_type, lang);
+        self.cache.get_or_fetch(&key, self.search_ttl, fetch).await
+    }
+
     pub async fn season_extended(&self, id: i64) -> Result<SeasonExtended, TvdbError> {
         self.cache.get_or_fetch(&format!("season/{id}"), self.record_ttl, self.client.season_extended(id)).await
     }

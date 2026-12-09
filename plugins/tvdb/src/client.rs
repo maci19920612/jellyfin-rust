@@ -225,11 +225,22 @@ impl TvdbClient {
             q.push(("airDate", d.to_owned()));
         }
         let path = format!("/series/{id}/episodes/{}", encode(season_type));
+        self.episode_pages(&path, &q).await
+    }
+
+    /// Every episode of a series in a season type, with names and overviews in `lang` (a TheTVDB
+    /// code); a text missing in that language is empty.
+    pub async fn series_episodes_in(&self, id: i64, season_type: &str, lang: &str) -> Result<SeriesEpisodes, TvdbError> {
+        let path = format!("/series/{id}/episodes/{}/{}", encode(season_type), encode(lang));
+        self.episode_pages(&path, &[]).await
+    }
+
+    async fn episode_pages(&self, path: &str, q: &[(&str, String)]) -> Result<SeriesEpisodes, TvdbError> {
         let mut out = SeriesEpisodes::default();
         for page in 0u32.. {
-            let mut pq = q.clone();
+            let mut pq = q.to_vec();
             pq.push(("page", page.to_string()));
-            let env = self.get_envelope(&path, &pq).await?;
+            let env = self.get_envelope(path, &pq).await?;
             let part: SeriesEpisodes = serde_json::from_value(env.data).map_err(|e| TvdbError::Decode(format!("{path}: {e}")))?;
             let done = part.episodes.is_empty() || env.links.and_then(|l| l.next).is_none();
             if out.series.is_none() {
