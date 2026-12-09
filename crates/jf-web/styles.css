@@ -3121,3 +3121,181 @@ button,
     max-height: calc(100dvh - 96px);
   }
 }
+
+/* ---- Dashboard → Plugins ---- */
+.jf-plugin-card {
+  background: var(--bg-paper, #1c1c1c);
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  border-radius: 6px;
+  padding: 16px 18px;
+  margin-bottom: 14px;
+}
+
+.jf-plugin-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.jf-plugin-logo {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: contain;
+  flex: none;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.jf-plugin-logo-empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.jf-plugin-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.jf-plugin-name {
+  font-size: 16px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.jf-plugin-version {
+  margin-left: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.jf-plugin-meta {
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.jf-plugin-status {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 12px;
+  white-space: nowrap;
+}
+
+.jf-plugin-status.active {
+  background: rgba(74, 222, 128, 0.15);
+  color: #4ade80;
+}
+
+.jf-plugin-status.unconfigured {
+  background: rgba(250, 204, 21, 0.15);
+  color: #facc15;
+}
+
+.jf-plugin-status.disabled {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-muted);
+}
+
+.jf-plugin-status.malfunctioned {
+  background: rgba(239, 83, 80, 0.15);
+  color: #ef5350;
+}
+
+.jf-plugin-desc {
+  margin-top: 10px;
+  font-size: 13.5px;
+  color: #d8d8d8;
+}
+
+.jf-plugin-problem {
+  margin-top: 10px;
+  font-size: 13px;
+  color: #f0c36b;
+}
+
+.jf-plugin-stderr {
+  margin-top: 8px;
+  max-height: 200px;
+  overflow: auto;
+  background: #111;
+  border-radius: 4px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #ccc;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.jf-plugin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.jf-plugin-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.jf-btn-danger {
+  background: #c62828;
+}
+
+.jf-btn-danger:hover {
+  background: #e53935;
+}
+
+.jf-plugin-empty {
+  color: var(--text-muted);
+  padding: 24px 0;
+}
+
+.jf-plugin-secret {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.jf-plugin-secret .jf-input {
+  flex: 1;
+}
+
+.jf-plugin-secret-state {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.jf-plugin-secret-state.set {
+  color: #4ade80;
+}
+
+.jf-plugin-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.jf-plugin-multi {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.jf-field-error {
+  color: #ef5350;
+  font-size: 12.5px;
+  margin-top: 4px;
+}

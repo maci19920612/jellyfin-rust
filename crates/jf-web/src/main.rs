@@ -5,6 +5,7 @@ mod dashboard;
 mod icons;
 mod models;
 mod player;
+mod plugins_page;
 mod router;
 mod settings;
 

@@ -1101,6 +1101,10 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                     class={classes!("jf-admin-nav-item", (tab == "tasks").then_some("active"))}
                     onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("tasks") })}
                 >{icons::refresh(18)}<span>{"Scheduled Tasks"}</span></button>
+                <button
+                    class={classes!("jf-admin-nav-item", (tab == "plugins").then_some("active"))}
+                    onclick={Callback::from({ let s = switch_tab.clone(); move |_| s.emit("plugins") })}
+                >{icons::settings(18)}<span>{"Plugins"}</span></button>
             </aside>
 
             <section class="jf-admin-content">
@@ -1184,6 +1188,9 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                         "activity" => render_activity(&activity, &activity_filter),
                         "apikeys" => render_api_keys(&props.auth, &api_keys, &key_app, &reload_tick, &props.on_toast),
                         "tasks" => render_tasks(&props.auth, &tasks, &reload_tick, &props.on_toast),
+                        "plugins" => html! {
+                            <crate::plugins_page::PluginsPage auth={props.auth.clone()} on_toast={props.on_toast.clone()} />
+                        },
                         _ => render_overview(
                             &server_display_name,
                             &props.server_info.version,

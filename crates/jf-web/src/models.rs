@@ -419,6 +419,76 @@ pub struct SessionAuth {
     pub user: UserDto,
 }
 
+/// A plugin as `/Plugins` lists it (Jellyfin's `PluginInfo` plus admin details).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PluginInfo {
+    pub name: String,
+    pub version: String,
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    pub status: String,
+    #[serde(default)]
+    pub can_uninstall: bool,
+    #[serde(default)]
+    pub has_image: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub ready: Option<bool>,
+    #[serde(default)]
+    pub status_message: Option<String>,
+    #[serde(default)]
+    pub stderr_tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// One setting of a plugin's manifest (mirrors the server's schema).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    #[serde(default)]
+    pub help: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub integer: bool,
+    #[serde(default)]
+    pub options: Vec<PluginSelectOption>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// The parts of a plugin manifest the dashboard uses.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifestView {
+    pub name: String,
+    #[serde(default)]
+    pub settings: Vec<PluginSettingField>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
