@@ -1271,6 +1271,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-plugin-example"
+version = "1.0.0"
+dependencies = [
+ "jf-plugin-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "jf-plugin-sdk"
 version = "0.1.0"
 dependencies = [
@@ -1290,6 +1300,7 @@ dependencies = [
  "jf-db",
  "jf-media",
  "jf-plugin-sdk",
+ "jf-plugins",
  "libc",
  "serde",
  "serde_json",

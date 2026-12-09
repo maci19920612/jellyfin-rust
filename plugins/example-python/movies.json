@@ -1,0 +1,12 @@
+{
+  "Example Movie": {
+    "overview": "A film that exists only to test plugins.",
+    "year": 2008,
+    "genres": ["Documentary", "Testing"]
+  },
+  "Another Example": {
+    "overview": "The sequel nobody asked for.",
+    "year": 2011,
+    "genres": ["Comedy"]
+  }
+}

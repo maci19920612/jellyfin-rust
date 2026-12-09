@@ -22,6 +22,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+# Its own test helpers, for tests/examples.rs.
+jf-plugins = { path = ".", features = ["test-support"] }
 jf-media.workspace = true
 libc = "0.2"
 

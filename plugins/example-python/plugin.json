@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 1,
+  "id": "6c1ed18b-8aa5-4ad5-85a6-393e9245fefd",
+  "name": "Example (Python)",
+  "version": "1.0.0",
+  "description": "Example metadata plugin written in plain Python: movie details from movies.json.",
+  "author": "jellyfin-rust contributors",
+  "license": "MIT OR Apache-2.0",
+  "entry": "plugin.py",
+  "protocol": 1,
+  "capabilities": ["metadata"],
+  "providerName": "Example (Python)",
+  "kinds": ["Movie"],
+  "settings": [
+    { "key": "greeting", "label": "Greeting", "type": "text", "default": "Hello",
+      "help": "Put in front of every overview, to show that settings reach the plugin." }
+  ]
+}

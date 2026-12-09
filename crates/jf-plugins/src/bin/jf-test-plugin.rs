@@ -90,7 +90,7 @@ impl Plugin for TestPlugin {
     async fn configure(&self, params: ConfigureParams, _ctx: Context) -> Result<(), RpcError> {
         if self.mode() == "reject-config" || mode_of(&params.settings) == "reject-config" {
             let mut e = RpcError::invalid_params("invalid settings".into());
-            e.data = Some(json!({ "fields": { "apiKey": "TheTVDB rejected this key" } }));
+            e.data = Some(json!({ "fields": { "apiKey": "The test plugin rejected this key" } }));
             return Err(e);
         }
         *self.settings.lock().unwrap() = params.settings;
