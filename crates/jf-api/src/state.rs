@@ -26,6 +26,8 @@ pub struct AppState {
     pub dlna_enabled: bool,
     pub login_limiter: Arc<jf_auth::LoginLimiter>,
     pub trusted_proxies: crate::client_ip::TrustedProxies,
+    /// Token required to run the setup wizard from a non-local client.
+    pub setup_token: Option<Arc<str>>,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -61,6 +63,7 @@ impl AppState {
             dlna_enabled: false,
             login_limiter: Arc::new(jf_auth::LoginLimiter::default()),
             trusted_proxies: Default::default(),
+            setup_token: None,
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -73,6 +76,11 @@ impl AppState {
 
     pub fn with_trusted_proxies(mut self, trusted: crate::client_ip::TrustedProxies) -> Self {
         self.trusted_proxies = trusted;
+        self
+    }
+
+    pub fn with_setup_token(mut self, token: Option<String>) -> Self {
+        self.setup_token = token.map(Arc::from);
         self
     }
 

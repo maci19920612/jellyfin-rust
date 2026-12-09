@@ -198,7 +198,19 @@ pub async fn post_json<T: DeserializeOwned>(
 }
 
 pub async fn post_empty(url: &str, token: Option<&str>, body: Option<&Value>) -> Result<(), String> {
+    post_empty_with_headers(url, token, body, &[]).await
+}
+
+pub async fn post_empty_with_headers(
+    url: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+    extra_headers: &[(&str, &str)],
+) -> Result<(), String> {
     let mut req = Request::post(url).header("X-Emby-Authorization", &auth_header(token));
+    for (name, value) in extra_headers {
+        req = req.header(name, value);
+    }
     if let Some(t) = token {
         req = req.header("X-Emby-Token", t);
     }
@@ -252,14 +264,24 @@ pub async fn authenticate(username: &str, password: &str) -> Result<SessionAuth,
     })
 }
 
-pub async fn complete_startup(username: &str, password: &str) -> Result<(), String> {
-    post_empty(
+pub async fn complete_startup(
+    username: &str,
+    password: &str,
+    setup_token: Option<&str>,
+) -> Result<(), String> {
+    let headers: Vec<(&str, &str)> = setup_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| vec![("X-Jellyfin-Setup-Token", t)])
+        .unwrap_or_default();
+    post_empty_with_headers(
         "/Startup/User",
         None,
         Some(&json!({ "Name": username, "Password": password })),
+        &headers,
     )
     .await?;
-    post_empty("/Startup/Complete", None, None).await?;
+    post_empty_with_headers("/Startup/Complete", None, None, &headers).await?;
     Ok(())
 }
 

@@ -1,9 +1,10 @@
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 
+use crate::client_ip::ClientIp;
 use crate::dto::{BaseItemDto, QueryResult, VirtualFolderInfoDto};
 use crate::error::ApiError;
 use crate::extractors::{AuthUser, MaybeAuthUser};
@@ -115,10 +116,12 @@ struct RefreshLibraryMetadataQuery {
 
 async fn refresh_library_metadata(
     maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(q): Query<RefreshLibraryMetadataQuery>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin_or_wizard(&state, &maybe_auth).await?;
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     let library_id = if let Some(ref name) = q.name {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -144,10 +147,13 @@ async fn refresh_library_metadata(
 async fn require_admin_or_wizard(
     state: &AppState,
     maybe_auth: &MaybeAuthUser,
+    client: &ClientIp,
+    headers: &HeaderMap,
 ) -> Result<(), ApiError> {
     let has_admin = state.db.list_users().await?.iter().any(|u| u.is_admin);
     if !has_admin && !state.db.is_startup_wizard_completed().await? {
-        return Ok(());
+        // Wizard branch: same access rule as the /Startup endpoints.
+        return super::startup::require_setup_access(state, client, headers);
     }
     match &maybe_auth.0 {
         Some(auth) if auth.user.is_admin => Ok(()),
@@ -158,9 +164,11 @@ async fn require_admin_or_wizard(
 
 async fn list_virtual_folders(
     maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<VirtualFolderInfoDto>>, ApiError> {
-    require_admin_or_wizard(&state, &maybe_auth).await?;
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     let libs = state.db.list_libraries().await?;
     Ok(Json(
         libs.iter().map(VirtualFolderInfoDto::from_row).collect(),
@@ -169,11 +177,13 @@ async fn list_virtual_folders(
 
 async fn add_virtual_folder(
     maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(q): Query<AddVirtualFolderQuery>,
     body: Option<Json<AddVirtualFolderBody>>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin_or_wizard(&state, &maybe_auth).await?;
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     let mut paths = Vec::new();
     if let Some(p) = q.paths {
         for part in p.split(',') {
@@ -216,20 +226,24 @@ async fn add_virtual_folder(
 
 async fn remove_virtual_folder(
     maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(q): Query<RemoveVirtualFolderQuery>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin_or_wizard(&state, &maybe_auth).await?;
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     state.db.delete_library_by_name(&q.name).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn add_media_path(
     maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Json(body): Json<AddPathBody>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin_or_wizard(&state, &maybe_auth).await?;
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     let lib = state
         .db
         .get_library_by_name(&body.name)
@@ -253,10 +267,12 @@ async fn add_media_path(
 
 async fn remove_media_path(
     maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(q): Query<RemovePathQuery>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin_or_wizard(&state, &maybe_auth).await?;
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     let lib = state
         .db
         .get_library_by_name(&q.name)
@@ -269,10 +285,12 @@ async fn remove_media_path(
 
 async fn rename_virtual_folder(
     maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Query(q): Query<RenameQuery>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin_or_wizard(&state, &maybe_auth).await?;
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     let lib = state
         .db
         .get_library_by_name(&q.name)

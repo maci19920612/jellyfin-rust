@@ -1,9 +1,10 @@
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
+use crate::client_ip::ClientIp;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -48,10 +49,46 @@ async fn ensure_wizard_open(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Header carrying the setup token for remote wizard requests.
+pub const SETUP_TOKEN_HEADER: &str = "x-jellyfin-setup-token";
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Local clients may use the wizard freely; remote ones need the setup token.
+pub fn require_setup_access(
+    state: &AppState,
+    client: &ClientIp,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    if client.is_local {
+        return Ok(());
+    }
+    let Some(expected) = state.setup_token.as_deref() else {
+        return Err(ApiError::Forbidden);
+    };
+    let provided = headers
+        .get(SETUP_TOKEN_HEADER)
+        .map(|v| v.as_bytes())
+        .unwrap_or_default();
+    if constant_time_eq(provided, expected.as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
+    }
+}
+
 async fn get_startup_config(
     State(state): State<AppState>,
+    client: ClientIp,
+    headers: HeaderMap,
 ) -> Result<Json<StartupConfigurationDto>, ApiError> {
     ensure_wizard_open(&state).await?;
+    require_setup_access(&state, &client, &headers)?;
     Ok(Json(StartupConfigurationDto {
         u_i_culture: state.db.get_config("ui_culture").await?,
         metadata_country_code: state.db.get_config("metadata_country").await?,
@@ -62,9 +99,12 @@ async fn get_startup_config(
 
 async fn update_startup_config(
     State(state): State<AppState>,
+    client: ClientIp,
+    headers: HeaderMap,
     Json(body): Json<StartupConfigurationDto>,
 ) -> Result<StatusCode, ApiError> {
     ensure_wizard_open(&state).await?;
+    require_setup_access(&state, &client, &headers)?;
     if let Some(culture) = body.u_i_culture {
         state.db.set_config("ui_culture", &culture).await?;
     }
@@ -82,8 +122,13 @@ async fn update_startup_config(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_first_user(State(state): State<AppState>) -> Result<Json<StartupUserDto>, ApiError> {
+async fn get_first_user(
+    State(state): State<AppState>,
+    client: ClientIp,
+    headers: HeaderMap,
+) -> Result<Json<StartupUserDto>, ApiError> {
     ensure_wizard_open(&state).await?;
+    require_setup_access(&state, &client, &headers)?;
     let users = state.db.list_users().await?;
     let name = users
         .into_iter()
@@ -98,13 +143,12 @@ async fn get_first_user(State(state): State<AppState>) -> Result<Json<StartupUse
 
 async fn update_startup_user(
     State(state): State<AppState>,
+    client: ClientIp,
+    headers: HeaderMap,
     Json(body): Json<StartupUserDto>,
 ) -> Result<StatusCode, ApiError> {
     ensure_wizard_open(&state).await?;
-    // Prevent overwriting or creating extra admin accounts once the first admin exists
-    if state.db.list_users().await?.iter().any(|u| u.is_admin) {
-        return Err(ApiError::Forbidden);
-    }
+    require_setup_access(&state, &client, &headers)?;
     let name = body
         .name
         .map(|s| s.trim().to_string())
@@ -115,17 +159,47 @@ async fn update_startup_user(
         return Err(ApiError::BadRequest("Password cannot be empty".to_string()));
     }
 
-    jf_auth::create_user(&state.db, &name, &password, true).await?;
+    let password_hash = jf_auth::hash_password_async(password).await?;
+    let user = jf_db::UserRow {
+        id: jf_model::new_id(),
+        name,
+        password_hash,
+        is_admin: true,
+        is_disabled: false,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        last_login_date: None,
+        last_activity_date: None,
+    };
+    // Atomic: only one request can create the first admin.
+    if !state.db.create_first_admin(&user).await? {
+        // An admin already exists; do not overwrite or add another.
+        return Err(ApiError::Forbidden);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn startup_remote_access(State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+async fn startup_remote_access(
+    State(state): State<AppState>,
+    client: ClientIp,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
     ensure_wizard_open(&state).await?;
+    require_setup_access(&state, &client, &headers)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn complete_startup(State(state): State<AppState>) -> Result<StatusCode, ApiError> {
+async fn complete_startup(
+    State(state): State<AppState>,
+    client: ClientIp,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
     ensure_wizard_open(&state).await?;
+    require_setup_access(&state, &client, &headers)?;
+    if !state.db.list_users().await?.iter().any(|u| u.is_admin) {
+        return Err(ApiError::Conflict(
+            "Create the first administrator before completing setup".to_string(),
+        ));
+    }
     state.db.set_config("startup_wizard_completed", "true").await?;
     Ok(StatusCode::NO_CONTENT)
 }

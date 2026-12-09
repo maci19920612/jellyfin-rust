@@ -152,7 +152,7 @@ pub fn app() -> Html {
                 });
             })
         };
-        return html! { <SetupWizard server_name={info.server_name} on_done={on_done} /> };
+        return html! { <SetupWizard server_name={info.server_name} token_required={info.setup_token_required} on_done={on_done} /> };
     }
 
     let Some(auth) = (*session).clone() else {
@@ -726,6 +726,7 @@ fn login_view(props: &AuthViewProps) -> Html {
 #[derive(Properties, PartialEq)]
 struct SetupProps {
     server_name: String,
+    token_required: bool,
     on_done: Callback<SessionAuth>,
 }
 
@@ -733,21 +734,25 @@ struct SetupProps {
 fn setup_wizard(props: &SetupProps) -> Html {
     let username = use_state(String::new);
     let password = use_state(String::new);
+    let setup_token = use_state(String::new);
     let error = use_state(|| Option::<String>::None);
 
     let on_submit = {
         let username = username.clone();
         let password = password.clone();
+        let setup_token = setup_token.clone();
+        let token_required = props.token_required;
         let error = error.clone();
         let on_done = props.on_done.clone();
         Callback::from(move |e: SubmitEvent| {
             e.prevent_default();
             let u = (*username).clone();
             let p = (*password).clone();
+            let t = (*setup_token).clone();
             let error = error.clone();
             let on_done = on_done.clone();
             spawn_local(async move {
-                if let Err(err) = api::complete_startup(&u, &p).await {
+                if let Err(err) = api::complete_startup(&u, &p, token_required.then_some(t.as_str())).await {
                     error.set(Some(format!("Setup failed: {err}")));
                     return;
                 }
@@ -798,6 +803,29 @@ fn setup_wizard(props: &SetupProps) -> Html {
                         })}
                     />
                 </div>
+                {
+                    if props.token_required {
+                        let setup_token = setup_token.clone();
+                        html! {
+                            <div class="jf-field">
+                                <label>{"Setup token"}</label>
+                                <input
+                                    class="jf-input"
+                                    type="text"
+                                    autocomplete="off"
+                                    value={(*setup_token).clone()}
+                                    oninput={Callback::from(move |e: InputEvent| {
+                                        let i: HtmlInputElement = e.target_unchecked_into();
+                                        setup_token.set(i.value());
+                                    })}
+                                />
+                                <div style="font-size:12px;opacity:0.7;margin-top:4px;">{"Shown in the server log"}</div>
+                            </div>
+                        }
+                    } else {
+                        html! {}
+                    }
+                }
                 <button class="jf-grad-btn" type="submit">{"Finish Setup"}</button>
             </form>
         </div>

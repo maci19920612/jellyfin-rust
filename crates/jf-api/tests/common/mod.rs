@@ -37,6 +37,14 @@ impl TestHarness {
         }
     }
 
+    /// Harness whose server was started with a setup token (wizard not complete).
+    pub async fn new_with_setup_token(name: &str, token: &str) -> Self {
+        let mut h = Self::new(name).await;
+        h.state = h.state.clone().with_setup_token(Some(token.to_string()));
+        h.app = build_router(h.state.clone());
+        h
+    }
+
     pub async fn new_with_media(name: &str, media_dir: PathBuf) -> Self {
         jf_media::ensure_ffmpeg_init();
         let tmp_dir = std::env::temp_dir().join(format!(

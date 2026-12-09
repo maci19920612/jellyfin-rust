@@ -1232,6 +1232,7 @@ dependencies = [
  "axum",
  "clap",
  "jf-api",
+ "jf-auth",
  "jf-db",
  "jf-media",
  "serde",

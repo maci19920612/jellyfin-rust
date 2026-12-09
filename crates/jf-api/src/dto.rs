@@ -17,6 +17,7 @@ pub struct PublicSystemInfo {
     pub operating_system: String,
     pub id: String,
     pub startup_wizard_completed: bool,
+    pub setup_token_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -13,6 +13,8 @@ pub struct PublicSystemInfo {
     pub id: String,
     #[serde(default)]
     pub startup_wizard_completed: bool,
+    #[serde(default)]
+    pub setup_token_required: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
