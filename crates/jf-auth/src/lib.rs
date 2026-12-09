@@ -29,6 +29,28 @@ pub fn hash_token(raw_token: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Rejects passwords that are empty or only whitespace.
+pub fn validate_new_password(p: &str) -> Result<(), AuthError> {
+    if p.trim().is_empty() {
+        return Err(AuthError::InvalidPassword("Password cannot be empty"));
+    }
+    Ok(())
+}
+
+/// Length of generated one-time passwords.
+const ONE_TIME_PASSWORD_LEN: usize = 16;
+/// Alphanumerics without look-alike characters (0, O, 1, l, I).
+const ONE_TIME_PASSWORD_ALPHABET: &[u8] =
+    b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+/// Generates a random one-time password from an unambiguous alphabet.
+pub fn generate_one_time_password() -> String {
+    let mut rng = rand::thread_rng();
+    (0..ONE_TIME_PASSWORD_LEN)
+        .map(|_| ONE_TIME_PASSWORD_ALPHABET[rng.gen_range(0..ONE_TIME_PASSWORD_ALPHABET.len())] as char)
+        .collect()
+}
+
 /// Offloads Argon2 password hashing to `spawn_blocking` behind a bounded semaphore.
 pub async fn hash_password_async(password: String) -> Result<String, AuthError> {
     let _permit = argon2_semaphore()
@@ -39,7 +61,12 @@ pub async fn hash_password_async(password: String) -> Result<String, AuthError> 
     tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(|_| AuthError::Unauthorized)?
-        .map_err(AuthError::from)
+        .map_err(|e| match e {
+            password::PasswordError::Empty => {
+                AuthError::InvalidPassword("Password cannot be empty")
+            }
+            other => AuthError::from(other),
+        })
 }
 
 /// Offloads Argon2 password verification to `spawn_blocking` behind a bounded semaphore.
@@ -56,6 +83,8 @@ pub async fn verify_password_async(password: String, stored_hash: String) -> boo
 pub enum AuthError {
     #[error("invalid username or password")]
     InvalidCredentials,
+    #[error("invalid password: {0}")]
+    InvalidPassword(&'static str),
     #[error("user is disabled")]
     UserDisabled,
     #[error("unauthorized")]
@@ -80,6 +109,7 @@ pub async fn create_user(
     password: &str,
     is_admin: bool,
 ) -> Result<UserRow, AuthError> {
+    validate_new_password(password)?;
     let hash = hash_password_async(password.to_string()).await?;
     let user = db.create_user(name, &hash, is_admin).await?;
     Ok(user)
@@ -94,8 +124,6 @@ pub async fn authenticate_by_name(
     client_ip: IpAddr,
     client_is_local: bool,
 ) -> Result<(UserRow, SessionRow), AuthError> {
-    // `client_is_local` is consumed by later hardening (local-network policy).
-    let _ = client_is_local;
     // Count the attempt before any work so concurrent bursts cannot overshoot.
     let ticket = limiter
         .try_begin(username, client_ip)
@@ -103,12 +131,32 @@ pub async fn authenticate_by_name(
             retry_after_secs: r.retry_after_secs,
         })?;
 
-    let Some(user) = db.get_user_by_name(username).await? else {
+    let user = db.get_user_by_name(username).await?;
+    // Unknown users and legacy accounts without a password are checked against a dummy hash,
+    // so every attempt costs one Argon2 check and the response time does not reveal which
+    // accounts exist (hidden ones included).
+    let stored_hash = user
+        .as_ref()
+        .map(|u| u.password_hash.as_str())
+        .filter(|h| !h.is_empty());
+    let checked = stored_hash.unwrap_or(crate::password::DUMMY_HASH).to_string();
+    let hash_matches = verify_password_async(password.to_string(), checked).await;
+    let Some(user) = user else {
         return Err(AuthError::InvalidCredentials);
     };
 
     // Verify password BEFORE checking `is_disabled` to avoid username/disabled enumeration
-    if !verify_password_async(password.to_string(), user.password_hash.clone()).await {
+    let password_ok = if user.password_hash.is_empty() {
+        password.is_empty()
+    } else {
+        hash_matches
+    };
+    if !password_ok {
+        return Err(AuthError::InvalidCredentials);
+    }
+    // Legacy accounts without a password may only sign in from this machine.
+    // Same error as a wrong password so the account's state is not revealed.
+    if user.password_hash.is_empty() && !client_is_local {
         return Err(AuthError::InvalidCredentials);
     }
     if user.is_disabled {

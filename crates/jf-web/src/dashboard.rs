@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
@@ -135,7 +136,6 @@ pub struct UserExtendedPolicy {
     pub allow_remote_control_users: bool,
     pub allow_remote_control_shared: bool,
     pub allow_downloads: bool,
-    pub hide_from_login: bool,
     pub max_failed_logins: String,
     pub max_sessions: String,
 }
@@ -159,7 +159,6 @@ impl Default for UserExtendedPolicy {
             allow_remote_control_users: true,
             allow_remote_control_shared: true,
             allow_downloads: true,
-            hide_from_login: false,
             max_failed_logins: "-1".into(),
             max_sessions: "0".into(),
         }
@@ -565,6 +564,28 @@ fn admin_select(
     }
 }
 
+/// Copies `text` through the async clipboard API. Returns false when the API is
+/// unavailable (for example on plain HTTP) so the caller can tell the user.
+fn copy_to_clipboard(text: &str) -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let nav: JsValue = win.navigator().into();
+    let Ok(clipboard) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) else {
+        return false;
+    };
+    if clipboard.is_undefined() || clipboard.is_null() {
+        return false;
+    }
+    let Ok(write) = js_sys::Reflect::get(&clipboard, &JsValue::from_str("writeText")) else {
+        return false;
+    };
+    let Ok(write) = write.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    write.call1(&clipboard, &JsValue::from_str(text)).is_ok()
+}
+
 fn admin_check(label: &str, checked: bool, help: Option<&str>, on_toggle: Callback<bool>) -> Html {
     html! {
         <div class="jf-check-field">
@@ -642,6 +663,8 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     let user_menu_open = use_state(|| Option::<String>::None);
     let user_edit_admin = use_state(|| false);
     let user_edit_disabled = use_state(|| false);
+    let user_edit_hidden = use_state(|| false);
+    let one_time_password = use_state(|| Option::<String>::None);
     let user_new_pw = use_state(String::new);
     let user_confirm_pw = use_state(String::new);
 
@@ -1079,6 +1102,8 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                             &user_menu_open,
                             &user_edit_admin,
                             &user_edit_disabled,
+                            &user_edit_hidden,
+                            &one_time_password,
                             &user_new_pw,
                             &user_confirm_pw,
                             &reload_tick,
@@ -1593,6 +1618,8 @@ fn render_users(
     user_menu_open: &UseStateHandle<Option<String>>,
     user_edit_admin: &UseStateHandle<bool>,
     user_edit_disabled: &UseStateHandle<bool>,
+    user_edit_hidden: &UseStateHandle<bool>,
+    one_time_password: &UseStateHandle<Option<String>>,
     user_new_pw: &UseStateHandle<String>,
     user_confirm_pw: &UseStateHandle<String>,
     reload_tick: &UseStateHandle<u32>,
@@ -1624,6 +1651,7 @@ fn render_users(
             let uid = uid.clone();
             let is_admin = **user_edit_admin;
             let is_disabled = **user_edit_disabled;
+            let is_hidden = **user_edit_hidden;
             let save_server_config = save_server_config.clone();
             let reload_tick = reload_tick.clone();
             let on_toast = on_toast.clone();
@@ -1637,7 +1665,8 @@ fn render_users(
                 spawn_local(async move {
                     let body = json!({
                         "IsAdministrator": is_admin,
-                        "IsDisabled": is_disabled
+                        "IsDisabled": is_disabled,
+                        "IsHidden": is_hidden
                     });
                     match api::post_empty(
                         &format!("/Users/{uid}/Policy"),
@@ -1693,9 +1722,77 @@ fn render_users(
             })
         };
 
+        let on_reset_pw = {
+            let auth = auth.clone();
+            let uid = uid.clone();
+            let one_time_password = one_time_password.clone();
+            let on_toast = on_toast.clone();
+            Callback::from(move |_: MouseEvent| {
+                let auth = auth.clone();
+                let uid = uid.clone();
+                let one_time_password = one_time_password.clone();
+                let on_toast = on_toast.clone();
+                spawn_local(async move {
+                    match api::post_json::<Value>(
+                        &format!("/Users/{uid}/Password"),
+                        Some(&auth.token),
+                        &json!({ "ResetPassword": true }),
+                    )
+                    .await
+                    {
+                        Ok(v) => match v["OneTimePassword"].as_str() {
+                            Some(p) => one_time_password.set(Some(p.to_string())),
+                            None => on_toast.emit("Password reset failed".to_string()),
+                        },
+                        Err(err) => on_toast.emit(format!("Password reset failed: {err}")),
+                    }
+                });
+            })
+        };
+
+        let otp_dialog = match (**one_time_password).clone() {
+            Some(otp) => {
+                let close = {
+                    let one_time_password = one_time_password.clone();
+                    Callback::from(move |_: MouseEvent| one_time_password.set(None))
+                };
+                let copy = {
+                    let otp = otp.clone();
+                    let on_toast = on_toast.clone();
+                    Callback::from(move |_: MouseEvent| {
+                        if copy_to_clipboard(&otp) {
+                            on_toast.emit("Password copied".to_string());
+                        } else {
+                            on_toast.emit("Copy is not available here; select the password and copy it manually".to_string());
+                        }
+                    })
+                };
+                html! {
+                    <div class="jf-modal-backdrop">
+                        <div class="jf-modal">
+                            <div class="jf-modal-head">
+                                <span>{"One-time password"}</span>
+                                <button onclick={close.clone()}>{"✕"}</button>
+                            </div>
+                            <div class="jf-field-help">{"Give this password to the user. It is shown only once and cannot be retrieved again. They should change it after signing in."}</div>
+                            <div class="jf-field">
+                                <input class="jf-input" readonly=true value={otp} />
+                            </div>
+                            <div class="jf-modal-actions">
+                                <button type="button" class="jf-btn-secondary" onclick={copy}>{"Copy"}</button>
+                                <button type="button" class="jf-btn-primary" onclick={close}>{"Done"}</button>
+                            </div>
+                        </div>
+                    </div>
+                }
+            }
+            None => html! {},
+        };
+
         return html! {
             <div class="jf-admin-form-wrap">
                 <h1 class="jf-admin-page-title">{&u.name}</h1>
+                {otp_dialog}
                 <div class="jf-admin-subtabs">
                     {
                         for [
@@ -1751,6 +1848,8 @@ fn render_users(
                                     />
                                 </div>
                                 <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save Password"}</button>
+                                <button type="button" class="jf-btn jf-btn-secondary" onclick={on_reset_pw}>{"Reset password"}</button>
+                                <div class="jf-field-help">{"Generates a one-time password and signs the user out of other devices."}</div>
                             </form>
                         },
                         "access" => html! {
@@ -1882,7 +1981,10 @@ fn render_users(
                                     let user_edit_disabled = user_edit_disabled.clone();
                                     move |v: bool| user_edit_disabled.set(v)
                                 }))}
-                                {admin_check("Hide this user from login screens", ext.hide_from_login, Some("Useful for private or hidden administrator accounts."), upd_ext(|p, v| p.hide_from_login = v))}
+                                {admin_check("Hide this user from login screens", **user_edit_hidden, Some("Useful for private or hidden administrator accounts."), Callback::from({
+                                    let user_edit_hidden = user_edit_hidden.clone();
+                                    move |v: bool| user_edit_hidden.set(v)
+                                }))}
 
                                 <div class="jf-field">
                                     <label>{"Failed login tries before user is locked out"}</label>
@@ -2047,10 +2149,12 @@ fn render_users(
                             let user_detail_tab = user_detail_tab.clone();
                             let user_edit_admin = user_edit_admin.clone();
                             let user_edit_disabled = user_edit_disabled.clone();
+                            let user_edit_hidden = user_edit_hidden.clone();
                             let user_menu_open = user_menu_open.clone();
                             Callback::from(move |_| {
                                 user_edit_admin.set(u_open.policy.is_administrator);
                                 user_edit_disabled.set(u_open.policy.is_disabled);
+                                user_edit_hidden.set(u_open.policy.is_hidden);
                                 user_detail_tab.set("profile".to_string());
                                 user_menu_open.set(None);
                                 selected_user.set(Some(u_open.clone()));

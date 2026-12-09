@@ -44,6 +44,16 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "plugin discovery failed"),
     }
 
+    match db.count_users_without_password().await {
+        Ok(n) if n > 0 => warn!(
+            "{n} account(s) have no password and can only sign in from this machine until one \
+             is set. A reverse proxy or tunnel on this machine must send X-Forwarded-For, or \
+             every client it forwards counts as this machine"
+        ),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "could not check for accounts without a password"),
+    }
+
     let setup_token = if db.is_startup_wizard_completed().await? {
         None
     } else {

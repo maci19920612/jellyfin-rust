@@ -9,6 +9,7 @@ pub struct UserRow {
     pub password_hash: String,
     pub is_admin: bool,
     pub is_disabled: bool,
+    pub is_hidden: bool,
     pub created_at: String,
     pub last_login_date: Option<String>,
     pub last_activity_date: Option<String>,

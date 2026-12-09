@@ -46,6 +46,9 @@ impl IntoResponse for ApiError {
             ApiError::Auth(jf_auth::AuthError::InvalidCredentials) => {
                 (StatusCode::UNAUTHORIZED, "Invalid username or password".to_string())
             }
+            ApiError::Auth(jf_auth::AuthError::InvalidPassword(msg)) => {
+                (StatusCode::BAD_REQUEST, msg.to_string())
+            }
             ApiError::Auth(jf_auth::AuthError::Unauthorized) => {
                 (StatusCode::UNAUTHORIZED, "Unauthorized".to_string())
             }

@@ -1,4 +1,5 @@
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::{HeaderMap, StatusCode};
@@ -58,6 +59,8 @@ struct UpdatePolicyBody {
     is_administrator: bool,
     #[serde(default, alias = "isDisabled")]
     is_disabled: bool,
+    #[serde(default, alias = "isHidden")]
+    is_hidden: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,7 +119,7 @@ async fn public_users(State(state): State<AppState>) -> Result<Json<Vec<PublicUs
     Ok(Json(
         users
             .iter()
-            .filter(|u| !u.is_disabled)
+            .filter(|u| !u.is_disabled && !u.is_hidden)
             .map(|u| PublicUserDto {
                 id: u.id.clone(),
                 name: u.name.clone(),
@@ -225,9 +228,15 @@ async fn update_user_policy(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    let target = state
+        .db
+        .get_user_by_id(&user_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))?;
+    let is_hidden = body.is_hidden.unwrap_or(target.is_hidden);
     state
         .db
-        .update_user_policy(&user_id, body.is_administrator, body.is_disabled)
+        .update_user_policy(&target.id, body.is_administrator, body.is_disabled, is_hidden)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -237,7 +246,7 @@ async fn update_user_password(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
     Json(body): Json<UpdatePasswordBody>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let norm_user_id = jf_db::normalize_id(&user_id);
     if auth.user.id != norm_user_id && !auth.user.is_admin {
         return Err(ApiError::Forbidden);
@@ -259,8 +268,15 @@ async fn update_user_password(
     {
         return Err(ApiError::BadRequest("Current password is incorrect".into()));
     }
-    let next_pw = if body.reset_password { "" } else { &body.new_pw };
-    let hash = jf_auth::hash_password_async(next_pw.to_string()).await?;
+    // A reset generates a one-time password that is returned once and never logged.
+    let (next_pw, one_time) = if body.reset_password {
+        let otp = jf_auth::generate_one_time_password();
+        (otp.clone(), Some(otp))
+    } else {
+        jf_auth::validate_new_password(&body.new_pw)?;
+        (body.new_pw.clone(), None)
+    };
+    let hash = jf_auth::hash_password_async(next_pw).await?;
     state.db.update_user_password(&target.id, &hash).await?;
     // Revoke other active sessions for this user upon password change/reset
     let keep = if auth.user.id == target.id {
@@ -269,7 +285,10 @@ async fn update_user_password(
         None
     };
     let _ = state.db.delete_sessions_for_user(&target.id, keep).await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(match one_time {
+        Some(otp) => Json(json!({ "OneTimePassword": otp })).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 async fn delete_user(
