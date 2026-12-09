@@ -29,9 +29,13 @@ type Search<'a> = BoxFuture<'a, Result<Vec<RemoteSearchResultDto>, String>>;
 /// How long the image picker may download a URL it offered.
 const OFFER_TTL: Duration = Duration::from_secs(60 * 60);
 
+/// The offered-images bucket of search results' posters.
+const SEARCH_RESULTS: &str = "remote-search";
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/Items/RemoteSearch/Apply/{item_id}", post(apply))
+        .route("/Items/RemoteSearch/Image", get(remote_image_proxy))
         .route("/Items/RemoteSearch/{kind}", post(search))
         .route("/Items/{item_id}/RemoteImages", get(list_remote_images))
         .route("/Items/{item_id}/RemoteImages/Providers", get(remote_image_providers))
@@ -52,6 +56,12 @@ impl OfferedImages {
         let entry = offered.entry(jf_db::normalize_id(item_id)).or_insert_with(|| (Instant::now(), HashSet::new()));
         entry.0 = Instant::now();
         entry.1.extend(urls);
+    }
+
+    /// Whether `url` was offered for any item, or in a search result, in the last hour.
+    pub fn was_offered_anywhere(&self, url: &str) -> bool {
+        let offered = self.offered.lock().unwrap();
+        offered.values().any(|(at, urls)| at.elapsed() < OFFER_TTL && urls.contains(url))
     }
 
     pub fn was_offered(&self, item_id: &str, url: &str) -> bool {
@@ -250,7 +260,55 @@ async fn search(
         }
     }))
     .await;
-    Ok(Json(answers.into_iter().flatten().collect()))
+    let results: Vec<RemoteSearchResultDto> = answers.into_iter().flatten().collect();
+    state.offered_images.offer(SEARCH_RESULTS, results.iter().filter_map(|r| r.image_url.clone()));
+    Ok(Json(results))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyQuery {
+    #[serde(default, alias = "ImageUrl")]
+    image_url: String,
+}
+
+/// The image type of downloaded bytes, from their first bytes.
+fn image_content_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// A remote image the server offered in the last hour (a search result's poster, an image in
+/// the picker), served from the server so the page needs no outside image sources.
+async fn remote_image_proxy(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<ProxyQuery>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let url = q.image_url.trim();
+    if !state.offered_images.was_offered_anywhere(url) {
+        return Err(ApiError::BadRequest("this image was not offered".into()));
+    }
+    let bytes = state.image_fetcher.fetch(url).await?;
+    let content_type = image_content_type(&bytes).ok_or_else(|| ApiError::BadGateway("not an image".into()))?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "private, max-age=3600"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 fn map_builtin(results: Vec<jf_metadata::RemoteSearchResult>) -> Vec<RemoteSearchResultDto> {

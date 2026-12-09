@@ -104,3 +104,30 @@ async fn download_stores_the_image() {
     assert!(dto["ImageTags"]["Primary"].as_str().is_some());
     h.state.plugins.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn image_proxy_serves_only_offered_urls() {
+    let mut h = TestHarness::new("remote_images_proxy").await;
+    h.state = h.state.clone().with_image_fetcher(Arc::new(Stub));
+    h.app = jf_api::build_router(h.state.clone());
+    let (token, _) = h.complete_setup_and_login().await;
+    tv_library(&h, json!({}), &OFFLINE).await;
+    let series = item_of(&h, "Series").await;
+    let get = |url: &str, token: &str| {
+        http::Request::builder()
+            .uri(format!("/Items/RemoteSearch/Image?imageUrl={}&api_key={token}", enc(url)))
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let (st, _, _) = h.send(get(OFFERED, &token)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "not offered yet");
+    h.json_req(Method::GET, &format!("/Items/{}/RemoteImages", series.id), Some(&token), None).await;
+    let (st, headers, bytes) = h.send(get(OFFERED, &token)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(headers.get("content-type").unwrap(), "image/jpeg");
+    assert_eq!(bytes, JPEG);
+    let viewer = login_as_viewer(&h, &token).await;
+    let (st, _, _) = h.send(get(OFFERED, &viewer)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    h.state.plugins.shutdown_all().await;
+}
