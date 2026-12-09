@@ -1,16 +1,76 @@
 {
-  "id": 21001, "seriesId": 1001, "name": "Pilot Test", "aired": "2001-09-14", "seasonNumber": 1, "number": 1, "absoluteNumber": 1, "runtime": 22,
+  "id": 21001,
+  "seriesId": 1001,
+  "name": "Pilot Test",
+  "aired": "2001-09-14",
+  "seasonNumber": 1,
+  "number": 1,
+  "absoluteNumber": 1,
+  "runtime": 22,
   "overview": "Where it all starts.",
-  "remoteIds": [ { "id": "tt0000011", "type": 2, "sourceName": "IMDB" } ],
+  "remoteIds": [
+    {
+      "id": "tt0000011",
+      "type": 2,
+      "sourceName": "IMDB"
+    }
+  ],
   "characters": [
-    { "id": 1, "personName": "Cleo Director", "peopleId": 3003, "type": 1, "peopleType": "Director" },
-    { "id": 2, "personName": "Dan Writer", "peopleId": 3004, "type": 2, "peopleType": "Writer" },
-    { "id": 3, "name": "Visitor", "personName": "Eve Guest", "peopleId": 3005, "type": 4, "peopleType": "Guest Star" },
-    { "id": 4, "name": "Captain Test", "personName": "Ada Example", "peopleId": 3001, "type": 3, "peopleType": "Actor" },
-    { "id": 5, "personName": "", "peopleId": 3006, "type": 3, "peopleType": "Actor" }
+    {
+      "id": 1,
+      "personName": "Cleo Director",
+      "peopleId": 3003,
+      "type": 1,
+      "peopleType": "Director"
+    },
+    {
+      "id": 2,
+      "personName": "Dan Writer",
+      "peopleId": 3004,
+      "type": 2,
+      "peopleType": "Writer"
+    },
+    {
+      "id": 3,
+      "name": "Visitor",
+      "personName": "Eve Guest",
+      "peopleId": 3005,
+      "type": 4,
+      "peopleType": "Guest Star"
+    },
+    {
+      "id": 4,
+      "name": "Captain Test",
+      "personName": "Ada Example",
+      "peopleId": 3001,
+      "type": 3,
+      "peopleType": "Actor"
+    },
+    {
+      "id": 5,
+      "personName": "",
+      "peopleId": 3006,
+      "type": 3,
+      "peopleType": "Actor"
+    }
   ],
   "translations": {
-    "nameTranslations": [ { "language": "eng", "name": "Pilot Test" }, { "language": "hun", "name": "Próbaepizód" } ],
-    "overviewTranslations": [ { "language": "eng", "overview": "Where it all starts." } ]
-  }
+    "nameTranslations": [
+      {
+        "language": "eng",
+        "name": "Pilot Test"
+      },
+      {
+        "language": "hun",
+        "name": "Próbaepizód"
+      }
+    ],
+    "overviewTranslations": [
+      {
+        "language": "eng",
+        "overview": "Where it all starts."
+      }
+    ]
+  },
+  "image": "https://artworks.example.invalid/episodes/21001.jpg"
 }

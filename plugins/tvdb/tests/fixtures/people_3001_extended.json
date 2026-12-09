@@ -1,0 +1,9 @@
+{
+  "id": 3001, "name": "Ada Example", "slug": "ada-example",
+  "image": "https://artworks.example.invalid/person/3001.jpg",
+  "birth": "1970-03-04", "death": null, "birthPlace": "Exampleville, Testland",
+  "remoteIds": [ { "id": "nm0000001", "type": 2, "sourceName": "IMDB" }, { "id": "7001", "type": 12, "sourceName": "TheMovieDB.com" } ],
+  "biographies": [ { "biography": "Ada Example is an actor invented for tests.", "language": "eng" },
+                   { "biography": "Ada Example egy tesztekhez kitalált színész.", "language": "hun" } ],
+  "translations": { "nameTranslations": [ { "language": "eng", "name": "Ada Example" } ], "overviewTranslations": [] }
+}

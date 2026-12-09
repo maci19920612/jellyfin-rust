@@ -39,6 +39,25 @@ pub fn tvdb_language(lang: &str) -> Option<String> {
     Some(code.to_owned())
 }
 
+/// The server's (ISO 639-1) code for a TheTVDB language code: `eng` → `en`, `pt` → `pt-br`.
+pub fn jellyfin_language(tvdb: &str) -> Option<String> {
+    let t = tvdb.trim().to_lowercase();
+    match t.as_str() {
+        "" => return None,
+        "zhtw" => return Some("zh-tw".into()),
+        "pt" => return Some("pt-br".into()),
+        "por" => return Some("pt-pt".into()),
+        _ => {}
+    }
+    const TWO: &[&str] = &[
+        "en", "hu", "de", "fr", "es", "it", "nl", "sv", "no", "da", "fi", "pl", "cs", "sk", "ru", "uk", "ja",
+        "ko", "zh", "el", "tr", "he", "ar", "hi", "th", "vi", "id", "ms", "ro", "bg", "hr", "sr", "sl", "lt",
+        "lv", "et", "ca", "eu", "gl", "is", "fa", "bn", "ta", "te", "ur", "tl", "sq", "mk", "bs", "ka", "hy",
+        "kk", "be", "af", "sw", "cy", "ga", "mt",
+    ];
+    TWO.iter().find(|two| tvdb_language(two).as_deref() == Some(t.as_str())).map(|two| two.to_string())
+}
+
 /// The languages to try, in order, for one item.
 #[derive(Debug, Clone, Default)]
 pub struct LanguagePrefs {
@@ -120,6 +139,10 @@ mod tests {
         assert_eq!(tvdb_language("zh-TW").as_deref(), Some("zhtw"));
         assert_eq!(tvdb_language("deu").as_deref(), Some("deu"));
         assert_eq!(tvdb_language(""), None);
+        assert_eq!(jellyfin_language("eng").as_deref(), Some("en"));
+        assert_eq!(jellyfin_language("hun").as_deref(), Some("hu"));
+        assert_eq!(jellyfin_language("pt").as_deref(), Some("pt-br"));
+        assert_eq!(jellyfin_language("xyz"), None);
     }
 
     #[test]

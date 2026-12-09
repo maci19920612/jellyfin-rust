@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod client;
 pub mod episode;
+pub mod images;
 pub mod lang;
 pub mod model;
 pub mod movie;

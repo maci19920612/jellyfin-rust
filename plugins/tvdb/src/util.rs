@@ -45,11 +45,14 @@ pub fn date(d: Option<&str>) -> Option<String> {
     d.map(str::trim).filter(|d| d.len() >= 10 && year_of(Some(d)).is_some()).map(|d| d[..10].to_owned())
 }
 
-/// Upstream accepts only absolute http(s) image URLs.
+/// Upstream accepts only absolute http(s) image URLs whose path names a file (TheTVDB sometimes
+/// sends a bare folder URL, jellyfin-plugin-tvdb#260).
 pub fn valid_image_url(url: Option<&str>) -> Option<String> {
-    url.map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-        .map(str::to_owned)
+    let url = url.map(str::trim).filter(|u| !u.is_empty())?;
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let (host, path) = path.split_once('/').unwrap_or((path, ""));
+    (!host.is_empty() && !path.is_empty() && !path.ends_with('/')).then(|| url.to_owned())
 }
 
 /// The IMDb, TheMovieDb and Zap2It ids among TheTVDB's remote ids. TheTVDB sometimes sends a
@@ -86,5 +89,9 @@ mod tests {
         let mut ids = ProviderIds::new();
         add_remote_ids(&mut ids, &[RemoteId { id: "5001-some-title".into(), kind: None, source_name: "TheMovieDB.com".into() }]);
         assert_eq!(ids.get("Tmdb").map(String::as_str), Some("5001"));
+        assert!(valid_image_url(Some("https://a.example/x/y.jpg")).is_some());
+        for bad in ["", "https://a.example/banners/", "https://a.example", "ftp://a.example/x.jpg", "/x.jpg"] {
+            assert!(valid_image_url(Some(bad)).is_none(), "{bad}");
+        }
     }
 }
