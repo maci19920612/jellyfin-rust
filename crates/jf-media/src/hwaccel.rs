@@ -1,9 +1,11 @@
 //! Hardware video acceleration: the backends and the libav device and frame contexts a hardware
 //! transcode needs.
 //!
-//! A hardware transcode scales each frame to NV12 on the CPU, uploads it into a frame pool on the
-//! encoder's device and encodes it on the GPU. Every backend runs that same pipeline, so the
-//! VideoToolbox runs on a Mac also exercise the code that VAAPI, QSV and NVENC use.
+//! A hardware transcode decodes on the GPU when the decoder supports the source's codec there
+//! (software otherwise), copies each frame to system memory, scales it to NV12 on the CPU,
+//! uploads it into a frame pool on the encoder's device and encodes it on the GPU. Every backend
+//! runs that same pipeline, so the VideoToolbox runs on a Mac also exercise the code that VAAPI,
+//! QSV and NVENC use.
 
 use std::ffi::CString;
 use std::fmt;
@@ -201,6 +203,23 @@ impl HwDevice {
     pub(crate) fn as_ptr(&self) -> *mut ffi::AVBufferRef {
         self.0.as_ptr()
     }
+
+    /// A new reference to the device, for a codec context to own.
+    pub(crate) fn new_ref(&self) -> *mut ffi::AVBufferRef {
+        // SAFETY: `self` holds a valid reference.
+        unsafe { ffi::av_buffer_ref(self.as_ptr()) }
+    }
+
+    pub(crate) fn kind(&self) -> ffi::AVHWDeviceType {
+        // SAFETY: the data of a device reference is its AVHWDeviceContext.
+        unsafe { (*((*self.as_ptr()).data as *const ffi::AVHWDeviceContext)).type_ }
+    }
+}
+
+impl Clone for HwDevice {
+    fn clone(&self) -> Self {
+        Self(NonNull::new(self.new_ref()).expect("av_buffer_ref: out of memory"))
+    }
 }
 
 impl Drop for HwDevice {
@@ -211,33 +230,102 @@ impl Drop for HwDevice {
     }
 }
 
-/// The hardware device of a transcode, which the encoder takes its frames from.
+/// The hardware devices of a transcode: the one frames are decoded on and the one the encoder
+/// takes its frames from. They differ for QSV on Linux only, which decodes on the VAAPI device
+/// that its QSV device is derived from, as Jellyfin does.
 pub(crate) struct HwDevices {
     pub(crate) mode: HwAccel,
+    pub(crate) decode: HwDevice,
     pub(crate) encode: HwDevice,
 }
 
 impl HwDevices {
-    /// Opens the device of `mode`. `device` picks the GPU: a DRM render node such as
+    /// Opens the devices of `mode`. `device` picks the GPU: a DRM render node such as
     /// `/dev/dri/renderD129` or `/dev/dri/by-path/pci-0000:00:02.0-render` for VAAPI and QSV, a
     /// CUDA device index for NVENC; VideoToolbox has no choice. `None` takes the default.
     pub(crate) fn open(mode: HwAccel, device: Option<&str>) -> Result<Self, String> {
         use ffi::AVHWDeviceType::*;
         let device = if mode.takes_device() { device } else { None };
-        let encode = match mode {
+        let (decode, encode) = match mode {
             HwAccel::None => return Err("no hardware acceleration is configured".to_string()),
-            HwAccel::VideoToolbox => HwDevice::create(AV_HWDEVICE_TYPE_VIDEOTOOLBOX, None)?,
-            HwAccel::Vaapi => HwDevice::create(AV_HWDEVICE_TYPE_VAAPI, device)?,
-            // On Linux QSV runs on a VAAPI device of the same GPU, as in Jellyfin.
+            HwAccel::VideoToolbox => {
+                let vt = HwDevice::create(AV_HWDEVICE_TYPE_VIDEOTOOLBOX, None)?;
+                (vt.clone(), vt)
+            }
+            HwAccel::Vaapi => {
+                let va = HwDevice::create(AV_HWDEVICE_TYPE_VAAPI, device)?;
+                (va.clone(), va)
+            }
             #[cfg(target_os = "linux")]
-            HwAccel::Qsv => HwDevice::create(AV_HWDEVICE_TYPE_VAAPI, device)?
-                .derive(AV_HWDEVICE_TYPE_QSV)?,
+            HwAccel::Qsv => {
+                let va = HwDevice::create(AV_HWDEVICE_TYPE_VAAPI, device)?;
+                let qsv = va.derive(AV_HWDEVICE_TYPE_QSV)?;
+                (va, qsv)
+            }
             #[cfg(not(target_os = "linux"))]
-            HwAccel::Qsv => HwDevice::create(AV_HWDEVICE_TYPE_QSV, device)?,
-            HwAccel::Nvenc => HwDevice::create(AV_HWDEVICE_TYPE_CUDA, device)?,
+            HwAccel::Qsv => {
+                let qsv = HwDevice::create(AV_HWDEVICE_TYPE_QSV, device)?;
+                (qsv.clone(), qsv)
+            }
+            HwAccel::Nvenc => {
+                let cuda = HwDevice::create(AV_HWDEVICE_TYPE_CUDA, device)?;
+                (cuda.clone(), cuda)
+            }
         };
-        Ok(Self { mode, encode })
+        Ok(Self {
+            mode,
+            decode,
+            encode,
+        })
     }
+}
+
+/// Makes the decoder context `ctx` decode on `device` when its codec can, and returns whether
+/// it can. Call it before the decoder is opened. libav's default format choice then takes the
+/// device's hardware format, and falls back to software decoding by itself when the hardware
+/// turns the stream down (an unsupported profile, say).
+///
+/// # Safety
+///
+/// `ctx` must be a valid decoder context that has not been opened yet.
+pub(crate) unsafe fn enable_hw_decoding(ctx: *mut ffi::AVCodecContext, device: &HwDevice) -> bool {
+    // SAFETY: the caller passes a valid context; libav returns static codec descriptions.
+    unsafe {
+        let codec = ffi::avcodec_find_decoder((*ctx).codec_id);
+        if codec.is_null() {
+            return false;
+        }
+        let kind = device.kind();
+        let device_ctx_method = ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32;
+        let supported = (0..)
+            .map(|i| ffi::avcodec_get_hw_config(codec, i))
+            .take_while(|config| !config.is_null())
+            .any(|config| (*config).methods & device_ctx_method != 0 && (*config).device_type == kind);
+        if supported {
+            (*ctx).hw_device_ctx = device.new_ref();
+        }
+        supported
+    }
+}
+
+/// Whether `frame` holds hardware surfaces rather than pixels in system memory.
+pub(crate) fn is_hw_frame(frame: &ffmpeg::frame::Video) -> bool {
+    // SAFETY: reading a field of a valid frame.
+    unsafe { !(*frame.as_ptr()).hw_frames_ctx.is_null() }
+}
+
+/// Copies the hardware frame `src` into system memory, in the first format its device offers
+/// (NV12, or P010 for 10-bit sources).
+pub(crate) fn download(
+    src: &ffmpeg::frame::Video,
+    dst: &mut ffmpeg::frame::Video,
+) -> Result<(), String> {
+    // SAFETY: both frames are valid; `dst` is unreferenced first so that libav allocates it.
+    let ret = unsafe {
+        ffi::av_frame_unref(dst.as_mut_ptr());
+        ffi::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0)
+    };
+    check(ret, || "could not copy a decoded frame from the GPU".to_string())
 }
 
 /// A pool of hardware frames of one size, which a hardware encoder takes its input from.

@@ -15,7 +15,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
 
-use crate::hwaccel::{HwAccel, HwDevices, HwFrames};
+use crate::hwaccel::{self, HwAccel, HwDevices, HwFrames};
 use crate::limits::{ReleaseOnDrop, SharedSlot, TranscodeLimits, TranscodeSlot, TranscodeSlots};
 use crate::probe::ensure_ffmpeg_init;
 use crate::worker::{HlsJob, WorkerProcess, WorkerRequest};
@@ -1323,8 +1323,12 @@ impl AudioTranscoder {
 struct VideoTranscoder {
     decoder: ffmpeg::decoder::Video,
     encoder: ffmpeg::encoder::Video,
-    scaler: Option<ffmpeg::software::scaling::Context>,
+    /// The scaler and the frames it was made for. Made again when they change, as when the
+    /// decoder falls back from hardware to software decoding mid-stream.
+    scaler: Option<(ScalerInput, ffmpeg::software::scaling::Context)>,
     decoded: ffmpeg::frame::Video,
+    /// The last hardware-decoded frame, copied to system memory.
+    downloaded: ffmpeg::frame::Video,
     /// The scaled frame: NV12 for a hardware encoder, YUV420P for libx264.
     scaled: ffmpeg::frame::Video,
     /// The pool scaled frames are uploaded into, when the encoder is a hardware one.
@@ -1335,6 +1339,14 @@ struct VideoTranscoder {
     next_pts: i64,
     /// Whether a frame that could not be prepared for the encoder has been logged.
     frame_error_logged: bool,
+}
+
+/// The pixel format and size of the frames a scaler takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScalerInput {
+    format: ffmpeg::format::Pixel,
+    width: u32,
+    height: u32,
 }
 
 /// Computes square-pixel (SAR 1:1) output dimensions that preserve the source's true
@@ -1509,6 +1521,10 @@ impl VideoTranscoder {
         unsafe {
             (*dec_ctx.as_mut_ptr()).thread_count = dec_threads;
         }
+        // SAFETY: the decoder context is valid and not opened yet.
+        let hw_decoding = devices.as_ref().is_some_and(|d| unsafe {
+            hwaccel::enable_hw_decoding(dec_ctx.as_mut_ptr(), &d.decode)
+        });
         let decoder = dec_ctx
             .decoder()
             .video()
@@ -1544,6 +1560,7 @@ impl VideoTranscoder {
             None => (software()?, None),
         };
         info!(
+            decoding = if hw_decoding { "hardware" } else { "software" },
             encoder = encoder.codec().map(|c| c.name().to_string()).unwrap_or_default(),
             width = dst_w,
             height = dst_h,
@@ -1560,6 +1577,7 @@ impl VideoTranscoder {
             encoder,
             scaler: None,
             decoded: ffmpeg::frame::Video::empty(),
+            downloaded: ffmpeg::frame::Video::empty(),
             scaled: ffmpeg::frame::Video::new(scaled_format, dst_w, dst_h),
             upload,
             out_pkt: ffmpeg::Packet::empty(),
@@ -1570,30 +1588,42 @@ impl VideoTranscoder {
         })
     }
 
-    /// Turns the decoded frame into the encoder's next input: scales it and, for a hardware
-    /// encoder, uploads it into the encoder's pool.
+    /// Turns the decoded frame into the encoder's next input: copies it to system memory if it
+    /// was decoded on the GPU, scales it and, for a hardware encoder, uploads it into the
+    /// encoder's pool.
     fn prepare_frame(&mut self) -> Result<(), TranscodeError> {
-        let scaler = match self.scaler.as_mut() {
-            Some(s) => s,
-            None => {
-                let s = ffmpeg::software::scaling::Context::get(
-                    self.decoded.format(),
-                    self.decoded.width(),
-                    self.decoded.height(),
-                    self.scaled.format(),
-                    self.dst_w,
-                    self.dst_h,
-                    ffmpeg::software::scaling::Flags::BILINEAR,
-                )
-                .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
-                self.scaler.insert(s)
-            }
+        let source = if hwaccel::is_hw_frame(&self.decoded) {
+            hwaccel::download(&self.decoded, &mut self.downloaded).map_err(TranscodeError::Ffmpeg)?;
+            &self.downloaded
+        } else {
+            &self.decoded
+        };
+        let input = ScalerInput {
+            format: source.format(),
+            width: source.width(),
+            height: source.height(),
+        };
+        if self.scaler.as_ref().is_none_or(|(made_for, _)| *made_for != input) {
+            let scaler = ffmpeg::software::scaling::Context::get(
+                input.format,
+                input.width,
+                input.height,
+                self.scaled.format(),
+                self.dst_w,
+                self.dst_h,
+                ffmpeg::software::scaling::Flags::BILINEAR,
+            )
+            .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+            self.scaler = Some((input, scaler));
+        }
+        let Some((_, scaler)) = self.scaler.as_mut() else {
+            unreachable!("the scaler was made above");
         };
         unsafe {
             ffi::av_frame_make_writable(self.scaled.as_mut_ptr());
         }
         scaler
-            .run(&self.decoded, &mut self.scaled)
+            .run(source, &mut self.scaled)
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
         let pts = self.next_pts;
         self.next_pts += 1;
@@ -3326,6 +3356,58 @@ mod tests {
         assert_eq!(vtx.encoder.codec().unwrap().name(), "libx264");
         assert_eq!(vtx.scaled.format(), ffmpeg::format::Pixel::YUV420P);
         assert!(!transcode_all(&mut ictx, index, &mut vtx).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole hardware pipeline with VideoToolbox, which every Mac has: 10-bit HEVC decoded
+    /// on the GPU, copied back, scaled to NV12, uploaded into the encoder's pool and encoded to
+    /// H.264 on the GPU.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_transcodes_10_bit_hevc_on_the_gpu() {
+        ensure_ffmpeg_init();
+        let dir = limits_test_dir("vt-hevc");
+        let clip = dir.join("hevc10.mp4");
+        let status = std::process::Command::new(ffmpeg())
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=duration=2:size=1280x720:rate=24")
+            .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"])
+            .args(["-x265-params", "log-level=error"])
+            .arg(&clip)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success());
+        let mut ictx = crate::input::open_input(&clip).unwrap();
+        let (params, fps, sar, index) = video_stream_of(&ictx);
+
+        let mut vtx = VideoTranscoder::new(
+            params,
+            fps,
+            sar,
+            HwAccel::VideoToolbox,
+            None,
+            Some(360),
+            1_000_000,
+            false,
+        )
+        .unwrap();
+        assert!(unsafe { !(*vtx.decoder.as_ptr()).hw_device_ctx.is_null() });
+        assert_eq!(vtx.encoder.codec().unwrap().name(), "h264_videotoolbox");
+        assert_eq!(
+            vtx.upload.as_ref().map(HwFrames::format),
+            Some(ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX)
+        );
+        let encoded = transcode_all(&mut ictx, index, &mut vtx);
+
+        // Frames came from the GPU: the last one, copied back, is 10-bit at the source's size.
+        assert_eq!(vtx.downloaded.format(), ffmpeg::format::Pixel::P010LE);
+        assert_eq!((vtx.downloaded.width(), vtx.downloaded.height()), (1280, 720));
+        let out = dir.join("out.h264");
+        std::fs::write(&out, &encoded).unwrap();
+        let probed = crate::probe::probe_file_sync(&out).expect("probe the encoded stream");
+        let video = &probed.streams[0];
+        assert_eq!(video.codec.as_deref(), Some("h264"));
+        assert_eq!((video.width, video.height), (Some(640), Some(360)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
