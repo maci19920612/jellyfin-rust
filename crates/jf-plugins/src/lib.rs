@@ -5,6 +5,8 @@ pub mod discovery;
 pub mod host;
 pub mod launch;
 mod supervisor;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 pub use discovery::{discover, sync_registry, DiscoveredPlugin, PluginSource};
 pub use host::{ActivePlugin, HostError, Launcher, PluginHost, RuntimeStatus, Timings};

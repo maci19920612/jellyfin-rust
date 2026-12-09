@@ -38,6 +38,10 @@ pub struct CliArgs {
     #[arg(long, env = "JF_WEB_DIR")]
     pub web_dir: Option<PathBuf>,
 
+    /// Read-only directory of plugins shipped with the server [default: <exe dir>/plugins]
+    #[arg(long, env = "JF_BUNDLED_PLUGINS_DIR")]
+    pub bundled_plugins_dir: Option<PathBuf>,
+
     /// Hardware transcoding backend: none, videotoolbox, vaapi, qsv, nvenc
     #[arg(long, env = "JF_HWACCEL")]
     pub hwaccel: Option<String>,
@@ -133,6 +137,8 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub media_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
+    /// Read-only plugins shipped with the server; `None` for `<exe dir>/plugins`.
+    pub bundled_plugins_dir: Option<PathBuf>,
     pub hwaccel: String,
     /// The GPU hardware transcodes use; `None` for the backend's first device.
     pub hwaccel_device: Option<String>,
@@ -164,6 +170,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("./app_data"),
             media_dir: default_media_dir,
             web_dir: None,
+            bundled_plugins_dir: None,
             hwaccel: "none".to_string(),
             hwaccel_device: None,
             tmdb_api_key: None,
@@ -200,6 +207,9 @@ impl ServerConfig {
         }
         if let Some(web_dir) = &args.web_dir {
             cfg.web_dir = Some(web_dir.clone());
+        }
+        if let Some(dir) = &args.bundled_plugins_dir {
+            cfg.bundled_plugins_dir = Some(dir.clone());
         }
         if let Some(hw) = &args.hwaccel {
             cfg.hwaccel = hw.clone();
@@ -269,6 +279,15 @@ impl ServerConfig {
             .map_err(|e| anyhow::anyhow!("invalid trusted_proxies: {e}"))
     }
 
+    /// The bundled plugins folder: the setting, or `<exe dir>/plugins` when that exists.
+    pub fn bundled_plugins_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.bundled_plugins_dir {
+            return Some(dir.clone());
+        }
+        let exe_plugins = std::env::current_exe().ok()?.parent()?.join("plugins");
+        exe_plugins.is_dir().then_some(exe_plugins)
+    }
+
     /// The configured hardware backend. A name it does not know is logged and means none.
     pub fn parsed_hwaccel(&self) -> HwAccel {
         self.hwaccel.parse().unwrap_or_else(|e| {
@@ -329,6 +348,21 @@ mod tests {
     fn an_unknown_hwaccel_means_none() {
         assert_eq!(load(&["--hwaccel", "vappi"]).parsed_hwaccel(), HwAccel::None);
         assert_eq!(load(&["--hwaccel", "NVENC"]).parsed_hwaccel(), HwAccel::Nvenc);
+    }
+
+    #[test]
+    fn bundled_plugins_dir_comes_from_the_flag_or_the_executable_folder() {
+        let args = CliArgs::try_parse_from(["jf-server", "--bundled-plugins-dir", "/opt/plugins"]).unwrap();
+        let cfg = ServerConfig::load(&args).unwrap();
+        assert_eq!(cfg.bundled_plugins_dir(), Some(PathBuf::from("/opt/plugins")));
+
+        let cfg: ServerConfig = toml::from_str("bundled_plugins_dir = \"/srv/plugins\"").unwrap();
+        assert_eq!(cfg.bundled_plugins_dir(), Some(PathBuf::from("/srv/plugins")));
+
+        // Without a setting: `<exe dir>/plugins`, only when it exists.
+        let default = ServerConfig::default().bundled_plugins_dir();
+        let exe_plugins = std::env::current_exe().unwrap().parent().unwrap().join("plugins");
+        assert_eq!(default, exe_plugins.is_dir().then_some(exe_plugins));
     }
 
     #[test]

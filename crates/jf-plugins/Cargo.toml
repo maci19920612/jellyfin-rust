@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Discovers, launches, supervises and calls jellyfin-rust plugins"
 
+[features]
+# Helpers for other crates' tests (building the test and example plugins).
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 jf-db.workspace = true

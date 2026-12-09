@@ -29,6 +29,8 @@ pub struct AppState {
     pub trusted_proxies: crate::client_ip::TrustedProxies,
     /// Token required to run the setup wizard from a non-local client.
     pub setup_token: Option<Arc<str>>,
+    /// Running plugins. Starts without any; the server replaces it with a sandboxed host.
+    pub plugins: jf_plugins::PluginHost,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -51,7 +53,18 @@ impl AppState {
         tmdb_api_key: Option<String>,
     ) -> Self {
         let transcode_dir = data_dir.join("transcodes");
+        // Unsandboxed: only tests start plugins through this default host. The server installs
+        // its own, which launches plugins through the sandbox, with `with_plugins`.
+        let plugins = jf_plugins::PluginHost::new(
+            db.clone(),
+            jf_plugins::Launcher::Direct,
+            data_dir.join("plugin-data"),
+            jf_plugin_sdk::ServerInfo { name: "Jellyfin Rust".into(), version: "12.4.0".into() },
+            "en".into(),
+            "US".into(),
+        );
         Self {
+            plugins,
             db,
             data_dir,
             media_dir: PathBuf::from("/"),
@@ -93,6 +106,11 @@ impl AppState {
     /// Makes hardware transcodes use `device`, see [`TranscodeManager::with_hwaccel_device`].
     pub fn with_hwaccel_device(mut self, device: Option<String>) -> Self {
         self.transcode = self.transcode.with_hwaccel_device(device);
+        self
+    }
+
+    pub fn with_plugins(mut self, plugins: jf_plugins::PluginHost) -> Self {
+        self.plugins = plugins;
         self
     }
 

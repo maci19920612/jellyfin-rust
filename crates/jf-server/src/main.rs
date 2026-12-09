@@ -99,11 +99,21 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         .await?
         .unwrap_or_else(jf_db::new_id);
 
-    let plugins_dir = cfg.data_dir.join("plugins");
-    let found = jf_plugins::discover(None, &plugins_dir);
+    let user_plugins = cfg.data_dir.join("plugins");
+    let bundled_plugins = cfg.bundled_plugins_dir();
+    let found = jf_plugins::discover(bundled_plugins.as_deref(), &user_plugins);
     match jf_plugins::sync_registry(&db, &found).await {
-        Ok(()) if !found.is_empty() => info!(count = found.len(), "discovered plugins"),
-        Ok(()) => {}
+        Ok(()) => {
+            for p in &found {
+                info!(
+                    plugin = %p.manifest.name,
+                    version = %p.manifest.version,
+                    source = p.source.as_str(),
+                    problems = %p.problems.join("; "),
+                    "discovered plugin"
+                );
+            }
+        }
         Err(e) => warn!(error = %e, "plugin discovery failed"),
     }
 
@@ -161,6 +171,24 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     // Stops idle HLS sessions and keeps the transcode directory under its cap until exit.
     state.transcode.spawn_background_reaper();
 
+    // Plugins run as sandboxed child processes, launched through this binary.
+    let plugin_host = jf_plugins::PluginHost::new(
+        state.db.clone(),
+        jf_plugins::Launcher::Sandboxed { server_exe: std::env::current_exe()? },
+        cfg.data_dir.join("plugin-data"),
+        jf_plugin_sdk::ServerInfo {
+            name: "Jellyfin Rust".into(),
+            version: state.server_version.clone(),
+        },
+        state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into()),
+        state.db.get_config("metadata_country").await?.unwrap_or_else(|| "US".into()),
+    );
+    let state = state.with_plugins(plugin_host.clone());
+    {
+        let host = plugin_host.clone();
+        tokio::spawn(async move { host.start_all().await });
+    }
+
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);
     }
@@ -201,6 +229,7 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             info!("shutting down Jellyfin Rust server");
             cleanup_state.transcode.cleanup_all().await;
+            cleanup_state.plugins.shutdown_all().await;
         })
         .await?;
 

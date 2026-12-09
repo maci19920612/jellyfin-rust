@@ -693,7 +693,7 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     std::fs::create_dir_all(&plugins_dir).unwrap();
     std::fs::write(
         plugins_dir.join("plugin.json"),
-        r#"{"id":"00000000-0000-4000-8000-0000000000a1","name":"Sample Plugin","version":"1.0.0","description":"Test plugin","entry":"run"}"#,
+        r#"{"id":"00000000-0000-4000-8000-0000000000a1","name":"Sample Plugin","version":"1.0.0","description":"Test plugin","entry":"run","settings":[{"key":"enabledFeature","label":"Enabled feature","type":"boolean"}]}"#,
     )
     .unwrap();
     std::fs::write(plugins_dir.join("run"), "#!/bin/sh\n").unwrap();
