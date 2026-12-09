@@ -3301,3 +3301,23 @@ button,
   font-size: 12.5px;
   margin-top: 4px;
 }
+
+/* Library editor: provider order */
+.jf-provider-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  flex: 1;
+  min-width: 0;
+}
+
+.jf-provider-move {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.jf-provider-move .jf-icon-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}

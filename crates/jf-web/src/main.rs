@@ -3,6 +3,7 @@ mod app;
 mod cast;
 mod dashboard;
 mod icons;
+mod library_providers;
 mod models;
 mod player;
 mod plugins_page;

@@ -38,10 +38,8 @@ pub struct LibrarySettings {
     pub disable_embedded_subtitles: String,
     pub real_time_monitoring: bool,
     pub auto_add_to_collection: bool,
-    pub metadata_downloaders: Vec<RankedProvider>,
     pub auto_refresh_interval: String,
     pub save_nfo: bool,
-    pub image_fetchers: Vec<RankedProvider>,
     pub similar_providers: Vec<RankedProvider>,
     pub save_artwork_into_media_folders: bool,
     pub enable_trickplay: bool,
@@ -62,40 +60,8 @@ impl Default for LibrarySettings {
             disable_embedded_subtitles: "Allow All".into(),
             real_time_monitoring: true,
             auto_add_to_collection: false,
-            metadata_downloaders: vec![
-                RankedProvider {
-                    name: "TheMovieDb".into(),
-                    enabled: true,
-                },
-                RankedProvider {
-                    name: "The Open Movie Database".into(),
-                    enabled: true,
-                },
-                RankedProvider {
-                    name: "TVMaze".into(),
-                    enabled: true,
-                },
-            ],
             auto_refresh_interval: "Never".into(),
             save_nfo: false,
-            image_fetchers: vec![
-                RankedProvider {
-                    name: "TheMovieDb".into(),
-                    enabled: true,
-                },
-                RankedProvider {
-                    name: "The Open Movie Database".into(),
-                    enabled: true,
-                },
-                RankedProvider {
-                    name: "Embedded Image Extractor".into(),
-                    enabled: true,
-                },
-                RankedProvider {
-                    name: "Screen Grabber".into(),
-                    enabled: true,
-                },
-            ],
             similar_providers: vec![
                 RankedProvider {
                     name: "TheMovieDb".into(),
@@ -3014,28 +2980,11 @@ fn render_library_settings_modal(
                     {admin_check("Enable real time monitoring", cfg.real_time_monitoring, Some("Changes to files will be processed immediately on supported file systems."), upd_bool(|s, v| s.real_time_monitoring = v))}
                     {admin_check("Automatically add to collection", cfg.auto_add_to_collection, Some("When at least 2 movies have the same collection name, they will be automatically added to the collection."), upd_bool(|s, v| s.auto_add_to_collection = v))}
 
-                    <h3 class="jf-settings-subtitle">{"Metadata downloaders"}</h3>
-                    <div class="jf-lib-order-list">
-                        {
-                            for cfg.metadata_downloaders.iter().enumerate().map(|(idx, prov)| {
-                                let admin_cfg_t = admin_cfg.clone();
-                                let lk = lib_key.clone();
-                                html! {
-                                    <div class="jf-lib-order-row">
-                                        {admin_check(&prov.name, prov.enabled, None, Callback::from(move |v: bool| {
-                                            let mut next = (*admin_cfg_t).clone();
-                                            let entry = next.library_settings.entry(lk.clone()).or_default();
-                                            if let Some(p) = entry.metadata_downloaders.get_mut(idx) {
-                                                p.enabled = v;
-                                            }
-                                            admin_cfg_t.set(next);
-                                        }))}
-                                    </div>
-                                }
-                            })
-                        }
-                    </div>
-                    <div class="jf-field-help">{"Enable and rank your preferred metadata downloaders in order of priority."}</div>
+                    <crate::library_providers::LibraryProviders
+                        auth={auth.clone()}
+                        library_id={lib.item_id.clone()}
+                        on_toast={on_toast.clone()}
+                    />
 
                     {admin_select(
                         "Automatically refresh metadata from the internet",
@@ -3048,28 +2997,6 @@ fn render_library_settings_modal(
                     <h3 class="jf-settings-subtitle">{"Metadata savers"}</h3>
                     <div class="jf-admin-card">
                         {admin_check("Nfo", cfg.save_nfo, None, upd_bool(|s, v| s.save_nfo = v))}
-                    </div>
-
-                    <h3 class="jf-settings-subtitle">{"Image fetchers"}</h3>
-                    <div class="jf-lib-order-list">
-                        {
-                            for cfg.image_fetchers.iter().enumerate().map(|(idx, prov)| {
-                                let admin_cfg_t = admin_cfg.clone();
-                                let lk = lib_key.clone();
-                                html! {
-                                    <div class="jf-lib-order-row">
-                                        {admin_check(&prov.name, prov.enabled, None, Callback::from(move |v: bool| {
-                                            let mut next = (*admin_cfg_t).clone();
-                                            let entry = next.library_settings.entry(lk.clone()).or_default();
-                                            if let Some(p) = entry.image_fetchers.get_mut(idx) {
-                                                p.enabled = v;
-                                            }
-                                            admin_cfg_t.set(next);
-                                        }))}
-                                    </div>
-                                }
-                            })
-                        }
                     </div>
 
                     <h3 class="jf-settings-subtitle">{"Similar item providers"}</h3>
