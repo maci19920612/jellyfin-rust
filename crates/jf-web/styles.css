@@ -2865,6 +2865,12 @@ input, select { font: inherit; color: var(--text); }
     margin: 0 auto;
   }
 
+  .jf-detail-ribbon {
+    /* Title block above the actions: side by side, both get squeezed and wrap */
+    flex-direction: column;
+    align-items: stretch;
+  }
+
   .jf-detail-title {
     font-size: 24px;
     text-align: center;
@@ -2874,6 +2880,16 @@ input, select { font: inherit; color: var(--text); }
   .jf-detail-meta {
     justify-content: center;
     text-align: center;
+  }
+
+  .jf-detail-meta {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .jf-detail-meta > span {
+    /* Wrap between items such as "2019 - Present" and "1h 8m", never inside one */
+    white-space: nowrap;
   }
 
   .jf-detail-actions {
