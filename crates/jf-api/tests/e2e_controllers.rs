@@ -2,7 +2,6 @@ mod common;
 
 use axum::body::Body;
 use http::{header, Method, Request, StatusCode};
-use jf_api::routes::plugins::discover_plugins;
 use jf_api::{build_router, AppState};
 use serde_json::json;
 use tower::ServiceExt;
@@ -694,13 +693,19 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     std::fs::create_dir_all(&plugins_dir).unwrap();
     std::fs::write(
         plugins_dir.join("plugin.json"),
-        r#"{"id":"p1","name":"Sample Plugin","version":"1.0.0","description":"Test plugin"}"#,
+        r#"{"id":"00000000-0000-4000-8000-0000000000a1","name":"Sample Plugin","version":"1.0.0","description":"Test plugin","entry":"run"}"#,
     )
     .unwrap();
-    let discovered = discover_plugins(&h.state.db, &h.tmp_dir.join("plugins"))
-        .await
-        .unwrap();
-    assert_eq!(discovered, 1);
+    std::fs::write(plugins_dir.join("run"), "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(plugins_dir.join("run"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    let discovered = jf_plugins::discover(None, &h.tmp_dir.join("plugins"));
+    assert_eq!(discovered.len(), 1);
+    jf_plugins::sync_registry(&h.state.db, &discovered).await.unwrap();
 
     let (st, plugins) = h
         .json_req(Method::GET, "/Plugins", Some(&token), None)
@@ -711,7 +716,7 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     let (st, _) = h
         .json_req(
             Method::POST,
-            "/Plugins/p1/1.0.0/Disable",
+            "/Plugins/000000000000400080000000000000a1/1.0.0/Disable",
             Some(&token),
             None,
         )
@@ -721,7 +726,7 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     let (st, _) = h
         .json_req(
             Method::POST,
-            "/Plugins/p1/Configuration",
+            "/Plugins/000000000000400080000000000000a1/Configuration",
             Some(&token),
             Some(json!({ "enabledFeature": true })),
         )
@@ -729,7 +734,7 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     assert_eq!(st, StatusCode::NO_CONTENT);
 
     let (st, pcfg) = h
-        .json_req(Method::GET, "/Plugins/p1/Configuration", Some(&token), None)
+        .json_req(Method::GET, "/Plugins/000000000000400080000000000000a1/Configuration", Some(&token), None)
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(pcfg["enabledFeature"], true);

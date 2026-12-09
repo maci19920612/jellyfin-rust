@@ -32,4 +32,5 @@ uuid.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+jf-plugins.workspace = true
 tower.workspace = true

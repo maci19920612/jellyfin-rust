@@ -13,6 +13,7 @@ jf-auth = { workspace = true }
 jf-db = { workspace = true }
 jf-import = { workspace = true }
 jf-media = { workspace = true }
+jf-plugins = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }

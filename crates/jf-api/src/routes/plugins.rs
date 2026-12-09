@@ -1,11 +1,9 @@
-use std::path::Path as FsPath;
-
 use axum::extract::{Path, State};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http::StatusCode;
-use jf_db::{new_id, Db, PluginRow};
-use serde::{Deserialize, Serialize};
+use jf_db::PluginRow;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::ApiError;
@@ -22,16 +20,6 @@ pub fn routes() -> Router<AppState> {
             "/Plugins/{plugin_id}/Configuration",
             get(get_plugin_config).post(update_plugin_config),
         )
-}
-
-#[derive(Debug, Deserialize)]
-struct PluginManifest {
-    id: Option<String>,
-    name: String,
-    version: String,
-    #[serde(default)]
-    description: String,
-    entry: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,55 +46,6 @@ impl From<PluginRow> for PluginInfoDto {
             has_image: false,
         }
     }
-}
-
-pub async fn discover_plugins(db: &Db, plugins_dir: &FsPath) -> anyhow::Result<usize> {
-    if !plugins_dir.is_dir() {
-        return Ok(0);
-    }
-    let mut count = 0;
-    for entry in std::fs::read_dir(plugins_dir)?.filter_map(Result::ok) {
-        let manifest_path = entry.path().join("plugin.json");
-        if !manifest_path.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) else {
-            continue;
-        };
-        let id = manifest.id.unwrap_or_else(new_id);
-        let plugin_dir_canon = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
-        let entry_path = manifest.entry.and_then(|e| {
-            let p = entry.path().join(&e);
-            if p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return None;
-            }
-            let canon = std::fs::canonicalize(&p).ok()?;
-            canon
-                .starts_with(&plugin_dir_canon)
-                .then(|| canon.to_string_lossy().to_string())
-        });
-        db.upsert_plugin(&PluginRow {
-            id,
-            name: manifest.name,
-            version: manifest.version,
-            description: manifest.description,
-            status: "Active".to_string(),
-            entry_path,
-            config_json: "{}".to_string(),
-            manifest_json: raw.clone(),
-            source: "user".to_string(),
-            dir_path: Some(entry.path().to_string_lossy().to_string()),
-            last_error: None,
-        })
-        .await?;
-        count += 1;
-    }
-    Ok(count)
 }
 
 async fn list_plugins(

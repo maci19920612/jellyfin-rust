@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use axum::response::Redirect;
 use axum::routing::get;
 use clap::Parser;
-use jf_api::routes::{dlna, plugins};
+use jf_api::routes::dlna;
 use jf_api::{build_router, AppState};
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
@@ -93,9 +93,10 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         .unwrap_or_else(jf_db::new_id);
 
     let plugins_dir = cfg.data_dir.join("plugins");
-    match plugins::discover_plugins(&db, &plugins_dir).await {
-        Ok(n) if n > 0 => info!(count = n, "discovered local plugins"),
-        Ok(_) => {}
+    let found = jf_plugins::discover(None, &plugins_dir);
+    match jf_plugins::sync_registry(&db, &found).await {
+        Ok(()) if !found.is_empty() => info!(count = found.len(), "discovered plugins"),
+        Ok(()) => {}
         Err(e) => warn!(error = %e, "plugin discovery failed"),
     }
 
