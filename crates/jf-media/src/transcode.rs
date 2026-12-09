@@ -1490,6 +1490,49 @@ fn open_hw_encoder(
     Ok((encoder, frames))
 }
 
+/// Checks that hardware encoding with `mode` works here: opens its devices and encoder as a
+/// transcode would and encodes a few black frames. Returns the encoder and device used, for the
+/// log.
+pub(crate) fn probe_hw_encoding_sync(mode: HwAccel, device: Option<&str>) -> Result<String, String> {
+    ensure_ffmpeg_init();
+    let devices = HwDevices::open(mode, device)?;
+    let (width, height) = (640, 360);
+    let fps = ffmpeg::Rational::new(24, 1);
+    let (mut encoder, mut pool) =
+        open_hw_encoder(&devices, width, height, fps, 1_000_000, false).map_err(|e| e.to_string())?;
+    let mut black = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::NV12, width, height);
+    black.data_mut(0).fill(16);
+    black.data_mut(1).fill(128);
+    let mut packet = ffmpeg::Packet::empty();
+    let mut packets = 0;
+    for pts in 0..8 {
+        pool.upload(&black)?;
+        pool.frame_mut().set_pts(Some(pts));
+        encoder
+            .send_frame(pool.frame())
+            .map_err(|e| format!("the encoder took no frame: {e}"))?;
+        while encoder.receive_packet(&mut packet).is_ok() {
+            packets += 1;
+        }
+    }
+    encoder
+        .send_eof()
+        .map_err(|e| format!("the encoder could not be flushed: {e}"))?;
+    while encoder.receive_packet(&mut packet).is_ok() {
+        packets += 1;
+    }
+    if packets == 0 {
+        return Err(format!("{} encoded nothing", mode.video_encoder()));
+    }
+    let codec = encoder
+        .codec()
+        .map_or_else(|| mode.video_encoder().to_string(), |c| c.name().to_string());
+    Ok(match device.filter(|_| mode.takes_device()) {
+        Some(device) => format!("{codec} on {device}"),
+        None => format!("{codec} on the default device"),
+    })
+}
+
 impl VideoTranscoder {
     #[allow(clippy::too_many_arguments)]
     fn new(

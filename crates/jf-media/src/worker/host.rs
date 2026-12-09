@@ -63,8 +63,8 @@ async fn start(exe: &Path, request: &WorkerRequest) -> io::Result<Started> {
     };
     let job = request.kind();
     tokio::spawn(forward_log(stderr, job));
-    let (input, _) = request.paths();
-    debug!(job, pid = child.id(), input = %input.display(), "started media worker");
+    let input = request.paths().0.map(|p| p.display().to_string());
+    debug!(job, pid = child.id(), input = input.as_deref().unwrap_or(""), "started media worker");
     // A worker that dies before reading the request shows that in its exit status.
     let _ = stdin.write_all(&line).await;
     Ok(Started {

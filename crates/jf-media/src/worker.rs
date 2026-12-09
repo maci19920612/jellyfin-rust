@@ -91,6 +91,13 @@ pub enum WorkerRequest {
         video_bitrate: Option<u32>,
         audio_stream_index: Option<usize>,
     },
+    /// Opens the hardware backend's devices and encodes a few frames with it, answering with
+    /// the encoder and device used: the startup check of `--hwaccel`.
+    #[serde(rename = "hwaccel_probe")]
+    HwAccelProbe {
+        hwaccel: HwAccel,
+        device: Option<String>,
+    },
 }
 
 impl WorkerRequest {
@@ -105,20 +112,22 @@ impl WorkerRequest {
             Self::ResolveStart { .. } => "resolve_start",
             Self::Hls { .. } => "hls",
             Self::Fmp4 { .. } => "fmp4",
+            Self::HwAccelProbe { .. } => "hwaccel_probe",
         }
     }
 
-    /// The media file the job reads, and the file or directory it writes, if any.
-    pub fn paths(&self) -> (&Path, Option<&Path>) {
+    /// The media file the job reads, if any, and the file or directory it writes, if any.
+    pub fn paths(&self) -> (Option<&Path>, Option<&Path>) {
         match self {
             Self::Probe { path }
             | Self::Keyframes { path }
             | Self::ExtractSubtitle { path, .. }
-            | Self::ResolveStart { path, .. } => (path, None),
-            Self::Thumbnail { media, out } => (media, Some(out)),
-            Self::ResizeImage { src, dst, .. } => (src, Some(dst)),
-            Self::Hls { input, out_dir, .. } => (input, Some(out_dir)),
-            Self::Fmp4 { input, .. } => (input, None),
+            | Self::ResolveStart { path, .. } => (Some(path), None),
+            Self::Thumbnail { media, out } => (Some(media), Some(out)),
+            Self::ResizeImage { src, dst, .. } => (Some(src), Some(dst)),
+            Self::Hls { input, out_dir, .. } => (Some(input), Some(out_dir)),
+            Self::Fmp4 { input, .. } => (Some(input), None),
+            Self::HwAccelProbe { .. } => (None, None),
         }
     }
 
@@ -139,14 +148,16 @@ impl WorkerRequest {
             | Self::Keyframes { .. }
             | Self::ExtractSubtitle { .. }
             | Self::ResolveStart { .. }
-            | Self::Fmp4 { .. } => Vec::new(),
+            | Self::Fmp4 { .. }
+            | Self::HwAccelProbe { .. } => Vec::new(),
         };
         let cpu_secs = match self {
             Self::Probe { .. }
             | Self::Keyframes { .. }
             | Self::ResolveStart { .. }
             | Self::Thumbnail { .. }
-            | Self::ResizeImage { .. } => Some(60),
+            | Self::ResizeImage { .. }
+            | Self::HwAccelProbe { .. } => Some(60),
             Self::ExtractSubtitle { .. } => Some(120),
             Self::Hls { .. } | Self::Fmp4 { .. } => None,
         };
@@ -161,10 +172,13 @@ impl WorkerRequest {
             } | Self::Fmp4 {
                 hwaccel: HwAccel::Nvenc,
                 ..
+            } | Self::HwAccelProbe {
+                hwaccel: HwAccel::Nvenc,
+                ..
             }
         );
         SandboxPolicy {
-            read_paths: vec![input.to_path_buf()],
+            read_paths: input.map(Path::to_path_buf).into_iter().collect(),
             write_paths,
             cpu_secs,
             // CUDA opens the NVIDIA device nodes and reserves a lot of address space.
@@ -180,6 +194,8 @@ impl WorkerRequest {
                 Some(Duration::from_secs(30))
             }
             Self::Thumbnail { .. } | Self::ResizeImage { .. } => Some(Duration::from_secs(60)),
+            // Opening a GPU and encoding a few frames takes seconds at most.
+            Self::HwAccelProbe { .. } => Some(Duration::from_secs(30)),
             // It reads through the whole file, which takes long on slow network storage.
             Self::ExtractSubtitle { .. } => Some(Duration::from_secs(600)),
             Self::Hls { .. } | Self::Fmp4 { .. } => None,
@@ -360,6 +376,9 @@ fn run(request: WorkerRequest) -> i32 {
             video_bitrate,
             audio_stream_index,
         ),
+        WorkerRequest::HwAccelProbe { hwaccel, device } => respond(
+            crate::transcode::probe_hw_encoding_sync(hwaccel, device.as_deref()),
+        ),
     }
 }
 
@@ -499,7 +518,7 @@ mod tests {
         assert!(line.starts_with(r#"{"job":"hls","#), "{line}");
         let back: WorkerRequest = serde_json::from_str(&line).unwrap();
         let (input, output) = back.paths();
-        assert_eq!(input, Path::new("/media/a.mkv"));
+        assert_eq!(input, Some(Path::new("/media/a.mkv")));
         assert_eq!(output, Some(Path::new("/data/transcodes/s1")));
         let WorkerRequest::Hls { hwaccel_device, .. } = &back else {
             panic!("{back:?}");
@@ -511,6 +530,22 @@ mod tests {
         assert!(!line.contains("hwaccel_device"), "{line}");
         let back: WorkerRequest = serde_json::from_str(&line).unwrap();
         assert!(matches!(back, WorkerRequest::Hls { hwaccel_device: None, .. }));
+    }
+
+    #[test]
+    fn the_hwaccel_probe_reads_no_media() {
+        let request = WorkerRequest::HwAccelProbe {
+            hwaccel: HwAccel::Vaapi,
+            device: Some("/dev/dri/renderD129".into()),
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(line.starts_with(r#"{"job":"hwaccel_probe","#), "{line}");
+        assert_eq!(request.paths(), (None, None));
+        assert_eq!(request.timeout(), Some(Duration::from_secs(30)));
+        let policy = request.sandbox_policy();
+        assert!(policy.read_paths.is_empty());
+        assert!(policy.write_paths.is_empty());
+        assert_eq!(policy.cpu_secs, Some(60));
     }
 
     #[test]

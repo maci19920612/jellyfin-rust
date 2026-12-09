@@ -9,7 +9,7 @@ pub mod subtitles;
 pub mod transcode;
 pub mod worker;
 
-pub use hwaccel::{HwAccel, UnknownHwAccel};
+pub use hwaccel::{check_hwaccel, HwAccel, UnknownHwAccel};
 pub use keyframes::{extract_keyframes, KeyframeData};
 pub use limits::TranscodeLimits;
 pub use probe::{ensure_ffmpeg_init, probe_file, ProbeResult};

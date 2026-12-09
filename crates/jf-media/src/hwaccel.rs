@@ -1,5 +1,5 @@
-//! Hardware video acceleration: the backends and the libav device and frame contexts a hardware
-//! transcode needs.
+//! Hardware video acceleration: the backends, the libav device and frame contexts a hardware
+//! transcode needs, and the startup check of the configured backend.
 //!
 //! A hardware transcode decodes on the GPU when the decoder supports the source's codec there
 //! (software otherwise), copies each frame to system memory, scales it to NV12 on the CPU,
@@ -15,6 +15,7 @@ use std::str::FromStr;
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi;
 use serde::{Deserialize, Serialize};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -417,6 +418,58 @@ impl Drop for HwFrames {
     }
 }
 
+/// Checks at startup that `mode` works on this machine: opens its devices and encodes a few
+/// frames as a transcode would, in a media worker sandboxed like a transcode's or, when jobs
+/// run in-process, in this process. Logs the outcome and returns the backend transcodes are to
+/// use: `mode`, or [`HwAccel::None`] when it does not work, so that a broken setup is reported
+/// once and loudly instead of every transcode falling back to libx264 on its own.
+pub async fn check_hwaccel(mode: HwAccel, device: Option<String>) -> HwAccel {
+    if mode == HwAccel::None {
+        return mode;
+    }
+    let in_worker = crate::worker::worker_executable();
+    let result = match &in_worker {
+        Some(exe) => {
+            let request = crate::worker::WorkerRequest::HwAccelProbe {
+                hwaccel: mode,
+                device: device.clone(),
+            };
+            crate::worker::run_for_result::<String>(exe, request).await
+        }
+        None => {
+            let device = device.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::transcode::probe_hw_encoding_sync(mode, device.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("the probe panicked: {e}")))
+        }
+    };
+    match result {
+        Ok(used) => {
+            info!(hwaccel = %mode, "hardware transcoding works: {used}");
+            mode
+        }
+        Err(e) => {
+            error!(
+                hwaccel = %mode,
+                device = device.as_deref().unwrap_or("default"),
+                error = %e,
+                "hardware transcoding does not work here: every transcode will encode with \
+                 libx264 on the CPU"
+            );
+            // Only Linux workers have a sandbox (Landlock) that can keep a driver from its GPU.
+            if cfg!(target_os = "linux") && in_worker.is_some() && mode.uses_device_nodes() {
+                warn!(
+                    "if hardware transcoding works with --media-isolation in-process, the media \
+                     worker's sandbox blocks the GPU driver: please report it"
+                );
+            }
+            HwAccel::None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +544,20 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("/dev/dri/no-such-render-node"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_does_not_work_is_turned_off_at_startup() {
+        assert_eq!(check_hwaccel(missing_backend(), None).await, HwAccel::None);
+        assert_eq!(check_hwaccel(HwAccel::None, None).await, HwAccel::None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn videotoolbox_passes_the_startup_check() {
+        assert_eq!(
+            check_hwaccel(HwAccel::VideoToolbox, None).await,
+            HwAccel::VideoToolbox
+        );
     }
 }
