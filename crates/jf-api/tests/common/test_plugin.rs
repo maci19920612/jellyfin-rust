@@ -4,6 +4,8 @@ use axum::body::Body;
 use http::{header, Method, Request, StatusCode};
 use serde_json::{json, Value};
 
+use jf_db::{ItemQuery, ItemRow, LibraryRow};
+
 use super::TestHarness;
 
 pub const ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -66,4 +68,38 @@ pub async fn login_as_viewer(h: &TestHarness, admin: &str) -> String {
     let (st, _, bytes) = h.send(req).await;
     assert_eq!(st, StatusCode::OK);
     serde_json::from_slice::<Value>(&bytes).unwrap()["AccessToken"].as_str().unwrap().to_owned()
+}
+
+pub const OFFLINE: [&str; 2] = ["TheMovieDb", "TVMaze"];
+
+/// A TV library with `Show (2001)/Season 01/Show - S01E01.mkv`, scanned, with the test plugin
+/// running (plugin settings `settings`) and `disabled` providers off.
+pub async fn tv_library(h: &TestHarness, settings: Value, disabled: &[&str]) -> LibraryRow {
+    install(h, false, settings).await;
+    h.state.plugins.start(ID).await.unwrap();
+    let season = h.tmp_dir.join("media").join("Show (2001)").join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    std::fs::write(season.join("Show - S01E01.mkv"), b"not really a video").unwrap();
+    let root = h.tmp_dir.join("media").to_string_lossy().to_string();
+    let lib = h.state.db.create_library("Shows", "tvshows", &[root]).await.unwrap();
+    let options = json!({ "DisabledMetadataFetchers": disabled, "DisabledImageFetchers": disabled });
+    h.state.db.set_library_options(&lib.id, &options.to_string()).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib).await.unwrap();
+    h.state.db.get_library(&lib.id).await.unwrap().unwrap()
+}
+
+pub async fn item_of(h: &TestHarness, kind: &str) -> ItemRow {
+    let (items, _) = h
+        .state
+        .db
+        .query_items(&ItemQuery { include_item_types: vec![kind.to_string()], ..Default::default() })
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 1, "one {kind}");
+    items.into_iter().next().unwrap()
+}
+
+pub async fn refresh(h: &TestHarness, token: &str, id: &str) {
+    let (st, _) = h.json_req(Method::POST, &format!("/Items/{id}/Refresh"), Some(token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
 }
