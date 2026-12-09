@@ -59,7 +59,7 @@ pub fn discover(bundled: Option<&Path>, user: &Path) -> Vec<DiscoveredPlugin> {
         }
     }
     let mut found: Vec<DiscoveredPlugin> = by_id.into_values().collect();
-    found.sort_by(|a, b| a.manifest.name.to_lowercase().cmp(&b.manifest.name.to_lowercase()));
+    found.sort_by_key(|p| p.manifest.name.to_lowercase());
     found
 }
 

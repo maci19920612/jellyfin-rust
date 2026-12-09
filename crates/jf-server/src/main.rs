@@ -23,6 +23,13 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(jf_media::worker::worker_main());
     }
+    // `jf-server __plugin-launch …` sandboxes itself and becomes a plugin.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == jf_plugins::launch::LAUNCH_ARG)
+    {
+        std::process::exit(jf_plugins::launch::launch_main());
+    }
     let args = CliArgs::parse();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
