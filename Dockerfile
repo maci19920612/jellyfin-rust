@@ -55,6 +55,9 @@ RUN cargo build --release --bin jf-server
 # ---------------------------------------------------------------------------
 FROM debian:trixie-slim AS runtime
 
+# VA-API drivers for JF_HWACCEL=vaapi (Mesa for AMD, the Intel media drivers on amd64) and the
+# oneVPL GPU runtime for JF_HWACCEL=qsv (Intel, amd64). NVENC needs the NVIDIA Container
+# Toolkit, which adds the driver's libraries when the container starts.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -65,6 +68,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libswresample5 \
         libavfilter10 \
         libavdevice61 \
+        mesa-va-drivers \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        apt-get install -y --no-install-recommends \
+            intel-media-va-driver \
+            i965-va-driver \
+            libmfx-gen1.2; \
+    fi \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 jellyfin \
