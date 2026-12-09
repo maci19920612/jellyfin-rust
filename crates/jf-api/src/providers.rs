@@ -45,8 +45,9 @@ impl Builtin {
         use ItemKind::*;
         match self {
             Builtin::Nfo => &[Series, Season, Episode, Movie],
-            Builtin::Tmdb => &[Movie, Series],
-            Builtin::TvMaze => &[Series],
+            // Seasons: posters only (they give no season details).
+            Builtin::Tmdb => &[Movie, Series, Season],
+            Builtin::TvMaze => &[Series, Season],
             Builtin::MusicBrainz => &[],
             Builtin::EmbeddedImages | Builtin::ScreenGrabber => &[Movie, Episode],
         }
