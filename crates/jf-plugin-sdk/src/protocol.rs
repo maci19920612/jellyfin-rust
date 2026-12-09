@@ -373,6 +373,8 @@ pub struct PersonInfo {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// `Actor`, `GuestStar`, `Director`, `Writer` or `Producer`; `type` on the wire.
+    #[serde(rename = "type")]
     pub kind: PersonKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_url: Option<String>,
@@ -607,6 +609,16 @@ mod tests {
     fn capabilities_use_camel_case() {
         assert_eq!(serde_json::to_value(Capability::EpisodeList).unwrap(), json!("episodeList"));
         assert_eq!(serde_json::to_value(Capability::Metadata).unwrap(), json!("metadata"));
+    }
+
+    #[test]
+    fn person_kind_field_is_named_type() {
+        let p = PersonInfo { name: "A".into(), kind: PersonKind::GuestStar, ..Default::default() };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["type"], "GuestStar");
+        assert!(v.get("kind").is_none());
+        let back: PersonInfo = serde_json::from_value(json!({"name": "B", "type": "Director"})).unwrap();
+        assert_eq!(back.kind, PersonKind::Director);
     }
 
     #[test]
