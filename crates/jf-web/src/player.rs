@@ -2384,11 +2384,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         class="jf-range jf-scrubber"
                         min="0"
                         max={duration_secs.max(1.0).to_string()}
-                        step="1"
+                        step="any"
                         value={displayed_time.to_string()}
                         style={format!(
-                            "--jf-range-pct:{:.3}%;",
-                            ((displayed_time / duration_secs.max(1.0)) * 100.0).clamp(0.0, 100.0)
+                            "--jf-range-frac:{:.5};",
+                            (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0)
                         )}
                         oninput={on_scrubber_input}
                         onchange={on_scrubber_change}
@@ -2534,8 +2534,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             step="0.05"
                             value={if *muted { "0".to_string() } else { volume.to_string() }}
                             style={format!(
-                                "--jf-range-pct:{:.1}%;",
-                                if *muted { 0.0 } else { (*volume * 100.0).clamp(0.0, 100.0) }
+                                "--jf-range-frac:{:.3};",
+                                if *muted { 0.0 } else { volume.clamp(0.0, 1.0) }
                             )}
                             oninput={on_volume_input}
                         />

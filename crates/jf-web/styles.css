@@ -1372,7 +1372,12 @@ input, select { font: inherit; color: var(--text); }
   text-align: right;
 }
 
+/* --jf-range-frac (0 to 1) is the value's position. WebKit and Blink move the 14px thumb's
+   centre from 7px to (width - 7px), so the fill ends there rather than at a share of the full
+   width. Without --jf-range-frac, --jf-range-fill is invalid and the fill is empty. Firefox
+   paints the fill with ::-moz-range-progress below. */
 .jf-range {
+  --jf-range-fill: calc(7px + (100% - 14px) * var(--jf-range-frac));
   -webkit-appearance: none;
   appearance: none;
   flex: 1;
@@ -1380,8 +1385,8 @@ input, select { font: inherit; color: var(--text); }
   background: linear-gradient(
     to right,
     var(--accent, #00a4dc) 0%,
-    var(--accent, #00a4dc) var(--jf-range-pct, 0%),
-    rgba(255, 255, 255, 0.34) var(--jf-range-pct, 0%),
+    var(--accent, #00a4dc) var(--jf-range-fill, 0%),
+    rgba(255, 255, 255, 0.34) var(--jf-range-fill, 0%),
     rgba(255, 255, 255, 0.34) 100%
   );
   border-radius: 1.5px;
