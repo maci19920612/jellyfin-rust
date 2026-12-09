@@ -380,12 +380,25 @@ fn supported_images(source: &Source) -> Vec<&'static str> {
     }
 }
 
-/// The admin's item, with its library and kind.
-async fn picker_item(auth: &AuthUser, state: &AppState, item_id: &str) -> Result<jf_db::ItemRow, ApiError> {
+/// What the image picker works on: an item, or a person (who has a photo only).
+enum PickerTarget {
+    Item(Box<jf_db::ItemRow>),
+    Person(Box<jf_db::PersonRow>),
+}
+
+/// The admin's item or person.
+async fn picker_target(auth: &AuthUser, state: &AppState, id: &str) -> Result<PickerTarget, ApiError> {
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    state.get_accessible_item(&auth.user, item_id).await
+    match state.get_accessible_item(&auth.user, id).await {
+        Ok(item) => Ok(PickerTarget::Item(Box::new(item))),
+        Err(ApiError::NotFound(msg)) => match state.db.get_person(id).await? {
+            Some(person) => Ok(PickerTarget::Person(Box::new(person))),
+            None => Err(ApiError::NotFound(msg)),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// The providers the item's library uses for images that can offer remote images.
@@ -394,7 +407,20 @@ async fn remote_image_providers(
     State(state): State<AppState>,
     Path(item_id): Path<String>,
 ) -> Result<Json<Vec<ImageProviderInfo>>, ApiError> {
-    let item = picker_item(&auth, &state, &item_id).await?;
+    let item = match picker_target(&auth, &state, &item_id).await? {
+        PickerTarget::Item(item) => *item,
+        PickerTarget::Person(_) => {
+            let providers = state
+                .plugins
+                .active()
+                .await
+                .iter()
+                .filter(|p| p.supports(jf_plugin_sdk::Capability::Images, ItemKind::Person))
+                .map(|p| ImageProviderInfo { name: p.provider_name.clone(), supported_images: vec!["Primary"] })
+                .collect();
+            return Ok(Json(providers));
+        }
+    };
     let (Some(kind), Some(library)) = (ItemKind::parse(&item.item_type), state.db.get_library(&item.library_id).await?) else {
         return Ok(Json(Vec::new()));
     };
@@ -456,7 +482,7 @@ async fn list_remote_images(
     Path(item_id): Path<String>,
     Query(q): Query<RemoteImagesQuery>,
 ) -> Result<Json<RemoteImagesResult>, ApiError> {
-    let item = picker_item(&auth, &state, &item_id).await?;
+    let target = picker_target(&auth, &state, &item_id).await?;
     let wanted_type = match q.r#type.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => Some(ImageType::parse(t).ok_or_else(|| ApiError::BadRequest(format!("unknown image type {t}")))?),
         None => None,
@@ -465,7 +491,10 @@ async fn list_remote_images(
     let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
     let all_languages = q.include_all_languages.unwrap_or(false);
 
-    let offered = crate::refresh::remote_images(&state, &item).await?;
+    let (target_id, offered) = match &target {
+        PickerTarget::Item(item) => (item.id.clone(), crate::refresh::remote_images(&state, item).await?),
+        PickerTarget::Person(person) => (person.id.clone(), crate::refresh::person_remote_images(&state, person, &language).await),
+    };
     let mut providers: Vec<String> = Vec::new();
     for (name, _) in &offered {
         if !providers.contains(name) {
@@ -493,7 +522,7 @@ async fn list_remote_images(
             vote_count: i.vote_count,
         })
         .collect();
-    state.offered_images.offer(&item.id, images.iter().map(|i| i.url.clone()));
+    state.offered_images.offer(&target_id, images.iter().map(|i| i.url.clone()));
     Ok(Json(RemoteImagesResult { total_record_count: images.len(), images, providers }))
 }
 
@@ -514,16 +543,34 @@ async fn download_remote_image(
     Path(item_id): Path<String>,
     Query(q): Query<DownloadQuery>,
 ) -> Result<StatusCode, ApiError> {
-    let item = picker_item(&auth, &state, &item_id).await?;
+    let target = picker_target(&auth, &state, &item_id).await?;
     let image_type = ImageType::parse(q.r#type.trim()).ok_or_else(|| ApiError::BadRequest(format!("unknown image type {}", q.r#type)))?;
+    let id = match &target {
+        PickerTarget::Item(item) => item.id.clone(),
+        PickerTarget::Person(_) if image_type != ImageType::Primary => {
+            return Err(ApiError::BadRequest("a person has a photo only".into()));
+        }
+        PickerTarget::Person(person) => person.id.clone(),
+    };
     let url = q.image_url.trim();
-    if !state.offered_images.was_offered(&item.id, url) {
+    if !state.offered_images.was_offered(&id, url) {
         return Err(ApiError::BadRequest("this image was not offered for the item".into()));
     }
     let bytes = state.image_fetcher.fetch(url).await?;
-    if !crate::refresh::store_image(&state, &item.id, image_type, &bytes).await {
+    let stored = match target {
+        PickerTarget::Item(item) => crate::refresh::store_image(&state, &item.id, image_type, &bytes).await,
+        PickerTarget::Person(mut person) => match crate::refresh::store_person_photo(&state, &person.id, &bytes).await {
+            Some(path) => {
+                person.primary_image_path = Some(path);
+                state.db.update_person_metadata(&person).await?;
+                true
+            }
+            None => false,
+        },
+    };
+    if !stored {
         return Err(ApiError::Internal(anyhow::anyhow!("the image could not be stored")));
     }
-    crate::routes::metadata::clear_resized_images(&state, &item.id).await;
+    crate::routes::metadata::clear_resized_images(&state, &id).await;
     Ok(StatusCode::NO_CONTENT)
 }

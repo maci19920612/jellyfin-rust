@@ -131,3 +131,30 @@ async fn image_proxy_serves_only_offered_urls() {
     assert_eq!(st, StatusCode::FORBIDDEN);
     h.state.plugins.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn person_photo_can_be_picked() {
+    let mut h = TestHarness::new("remote_images_person").await;
+    h.state = h.state.clone().with_image_fetcher(Arc::new(Stub));
+    h.app = jf_api::build_router(h.state.clone());
+    let (token, _) = h.complete_setup_and_login().await;
+    tv_library(&h, json!({ "people": [{ "name": "Ada Example", "type": "Actor" }] }), &OFFLINE).await;
+    let series = item_of(&h, "Series").await;
+    common::test_plugin::refresh(&h, &token, &series.id).await;
+    let ada = h.state.db.get_person_by_name("Ada Example").await.unwrap().unwrap();
+
+    let (st, providers) = h.json_req(Method::GET, &format!("/Items/{}/RemoteImages/Providers", ada.id), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(providers, json!([{ "Name": "Test provider", "SupportedImages": ["Primary"] }]));
+    let (st, list) = h.json_req(Method::GET, &format!("/Items/{}/RemoteImages", ada.id), Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["Images"][0]["Url"], OFFERED);
+    let uri = format!("/Items/{}/RemoteImages/Download?Type=Primary&ImageUrl={}", ada.id, enc(OFFERED));
+    let (st, _) = h.json_req(Method::POST, &uri, Some(&token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let ada = h.state.db.get_person(&ada.id).await.unwrap().unwrap();
+    assert_eq!(std::fs::read(ada.primary_image_path.unwrap()).unwrap(), JPEG);
+    let (st, _) = h.json_req(Method::POST, &uri.replace("Type=Primary", "Type=Backdrop"), Some(&token), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "people have a photo only");
+    h.state.plugins.shutdown_all().await;
+}

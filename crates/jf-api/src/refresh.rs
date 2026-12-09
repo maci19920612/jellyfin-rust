@@ -148,30 +148,57 @@ pub async fn refresh_person(state: &AppState, person_id: &str, opts: RefreshOpti
     }
 
     if person.primary_image_path.is_none() || opts.replace_images {
-        for plugin in plugins.iter().filter(|p| p.supports(Capability::Images, ItemKind::Person)) {
-            let params = ImagesParams {
-                kind: ItemKind::Person,
-                lookup: lookup(&person),
-                language: language.clone(),
-                types: vec![ImageType::Primary],
-            };
-            let images = state.plugins.list_images(&plugin.id, params).await.unwrap_or_default();
+        let mut by_provider: Vec<(String, Vec<RemoteImage>)> = Vec::new();
+        for (provider, image) in person_remote_images(state, &person, &language).await {
+            match by_provider.iter_mut().find(|(p, _)| *p == provider) {
+                Some((_, images)) => images.push(image),
+                None => by_provider.push((provider, vec![image])),
+            }
+        }
+        for (provider, images) in by_provider {
             let Some(image) = best_image(&images, ImageType::Primary, &language) else { continue };
             match state.image_fetcher.fetch(&image.url).await {
                 Ok(bytes) => {
-                    let dir = state.data_dir.join("people");
-                    let path = dir.join(format!("person-{}.jpg", person.id));
-                    if tokio::fs::create_dir_all(&dir).await.is_ok() && tokio::fs::write(&path, &bytes).await.is_ok() {
-                        person.primary_image_path = Some(path.to_string_lossy().to_string());
+                    if let Some(path) = store_person_photo(state, &person.id, &bytes).await {
+                        person.primary_image_path = Some(path);
                         break;
                     }
                 }
-                Err(e) => tracing::warn!(plugin = %plugin.name, person = %person.id, error = %e, "person photo not downloaded"),
+                Err(e) => tracing::warn!(provider = %provider, person = %person.id, error = %e, "person photo not downloaded"),
             }
         }
     }
     state.db.update_person_metadata(&person).await?;
     Ok(())
+}
+
+/// The photos the active plugins that know people offer for the person, with each plugin's
+/// provider name.
+pub async fn person_remote_images(state: &AppState, person: &jf_db::PersonRow, language: &str) -> Vec<(String, RemoteImage)> {
+    let mut out = Vec::new();
+    for plugin in state.plugins.active().await.iter().filter(|p| p.supports(Capability::Images, ItemKind::Person)) {
+        let params = ImagesParams {
+            kind: ItemKind::Person,
+            lookup: Lookup { name: person.name.clone(), provider_ids: person.provider_ids(), ..Default::default() },
+            language: language.to_owned(),
+            types: vec![ImageType::Primary],
+        };
+        match state.plugins.list_images(&plugin.id, params).await {
+            Ok(images) => out.extend(
+                images.into_iter().filter(|i| i.image_type == ImageType::Primary).map(|i| (plugin.provider_name.clone(), i)),
+            ),
+            Err(e) => tracing::warn!(plugin = %plugin.name, person = %person.id, error = %e, "person images failed"),
+        }
+    }
+    out
+}
+
+/// Stores a person's photo; returns its path.
+pub(crate) async fn store_person_photo(state: &AppState, person_id: &str, bytes: &[u8]) -> Option<String> {
+    let dir = state.data_dir.join("people");
+    let path = dir.join(format!("person-{person_id}.jpg"));
+    (tokio::fs::create_dir_all(&dir).await.is_ok() && tokio::fs::write(&path, bytes).await.is_ok())
+        .then(|| path.to_string_lossy().to_string())
 }
 
 /// Local data: the NFO next to the file, a probe of the file, local images and a thumbnail.
