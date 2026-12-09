@@ -1,9 +1,13 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::{ffmpeg, ffprobe};
+use jf_media::input::open_input;
 use jf_media::{
     extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg, probe_file,
-    start_fmp4_stream, HlsParams, HwAccel, TranscodeManager,
+    resize_image_jpeg, HlsParams, HwAccel, TranscodeManager,
 };
 
 #[tokio::test]
@@ -15,7 +19,7 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     std::fs::write(&srt_path, "1\n00:00:00,500 --> 00:00:02,500\nNative libav subtitle\n").unwrap();
 
     // Generate a 3s MKV fixture with H.264 + EAC3 5.1 + SubRip
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y",
             "-loglevel",
@@ -59,7 +63,11 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(vtt.contains("WEBVTT") && vtt.contains("Native libav subtitle"));
 
     // 5. Native fMP4 remux (H.264 copy + EAC3 -> AAC stereo)
-    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, None);
+    let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+    let mut rx = mgr
+        .start_fmp4_stream("", &mkv_path, true, HwAccel::None, None, None, None, None)
+        .await
+        .unwrap();
     let mut remux_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         remux_bytes.extend_from_slice(&chunk.unwrap());
@@ -71,15 +79,19 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(pr.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
 
     // 6. Native fMP4 transcode (720p -> 480p) with VideoToolbox fallback + seek
-    let mut rx2 = start_fmp4_stream(
-        &mkv_path,
-        false,
-        HwAccel::VideoToolbox,
-        Some(1.0),
-        Some(480),
-        Some(1_500_000),
-        None,
-    );
+    let mut rx2 = mgr
+        .start_fmp4_stream(
+            "",
+            &mkv_path,
+            false,
+            HwAccel::VideoToolbox,
+            Some(1.0),
+            Some(480),
+            Some(1_500_000),
+            None,
+        )
+        .await
+        .unwrap();
     let mut trans_bytes = Vec::new();
     while let Some(chunk) = rx2.recv().await {
         trans_bytes.extend_from_slice(&chunk.unwrap());
@@ -91,7 +103,6 @@ async fn real_mkv_eac3_probe_keyframes_thumb_sub_fmp4_and_hls() {
     assert!(pt.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
 
     // 7. Native HLS muxer
-    let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
     let session_dir = mgr
         .ensure_hls_session("sess1", &mkv_path, &HlsParams::default())
         .await
@@ -111,7 +122,7 @@ async fn fmp4_selects_requested_audio_stream_index() {
     // Stream 0: H.264 video
     // Stream 1: Japanese audio (440 Hz tone)
     // Stream 2: English audio (silence -> dramatically smaller AAC payload)
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y",
             "-loglevel",
@@ -163,13 +174,38 @@ async fn fmp4_selects_requested_audio_stream_index() {
     let idx_eng = audio_streams[1].index as usize;
     assert_ne!(idx_jpn, idx_eng);
 
-    let mut rx_jpn = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, Some(idx_jpn));
+    let mgr = TranscodeManager::new(dir.join("transcodes"), HwAccel::None);
+    let mut rx_jpn = mgr
+        .start_fmp4_stream(
+            "",
+            &mkv_path,
+            true,
+            HwAccel::None,
+            None,
+            None,
+            None,
+            Some(idx_jpn),
+        )
+        .await
+        .unwrap();
     let mut bytes_jpn = Vec::new();
     while let Some(chunk) = rx_jpn.recv().await {
         bytes_jpn.extend_from_slice(&chunk.unwrap());
     }
 
-    let mut rx_eng = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, Some(idx_eng));
+    let mut rx_eng = mgr
+        .start_fmp4_stream(
+            "",
+            &mkv_path,
+            true,
+            HwAccel::None,
+            None,
+            None,
+            None,
+            Some(idx_eng),
+        )
+        .await
+        .unwrap();
     let mut bytes_eng = Vec::new();
     while let Some(chunk) = rx_eng.recv().await {
         bytes_eng.extend_from_slice(&chunk.unwrap());
@@ -193,7 +229,7 @@ async fn fmp4_remuxes_hevc_with_hvc1_tag() {
     std::fs::create_dir_all(&dir).unwrap();
     let mkv_path = dir.join("hevc_sample.mkv");
 
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y",
             "-loglevel",
@@ -225,7 +261,11 @@ async fn fmp4_remuxes_hevc_with_hvc1_tag() {
     assert!(status.success());
 
     // Remux HEVC video directly (copy_video = true) + transcode EAC3 -> AAC
-    let mut rx = start_fmp4_stream(&mkv_path, true, HwAccel::None, None, None, None, None);
+    let mgr = TranscodeManager::new(dir.join("transcodes"), HwAccel::None);
+    let mut rx = mgr
+        .start_fmp4_stream("", &mkv_path, true, HwAccel::None, None, None, None, None)
+        .await
+        .unwrap();
     let mut out_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         out_bytes.extend_from_slice(&chunk.unwrap());
@@ -253,7 +293,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
     let hevc_mkv = dir.join("hevc_eac3.mkv");
 
     // 1. Generate 7s H.264 + EAC3 MKV (so HLS creates multiple segments + supports seeking)
-    let st1 = Command::new("/opt/homebrew/bin/ffmpeg")
+    let st1 = Command::new(ffmpeg())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=7:size=640x360:rate=24",
@@ -268,7 +308,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
     assert!(st1.success());
 
     // 2. Generate 7s HEVC + EAC3 MKV (forces libx264 transcode in HLS)
-    let st2 = Command::new("/opt/homebrew/bin/ffmpeg")
+    let st2 = Command::new(ffmpeg())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=7:size=640x360:rate=24",
@@ -320,7 +360,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
         let probe = probe_file(&seg_path).await.expect("probe remux segment");
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("h264")));
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
-        let out = Command::new("/opt/homebrew/bin/ffmpeg")
+        let out = Command::new(ffmpeg())
             .args(["-v", "error", "-i"])
             .arg(&seg_path)
             .args(["-f", "null", "-"])
@@ -366,7 +406,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
         let probe = probe_file(&seg_path).await.expect("probe transcode segment");
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("h264")));
         assert!(probe.streams.iter().any(|s| s.codec.as_deref() == Some("aac")));
-        let out = Command::new("/opt/homebrew/bin/ffmpeg")
+        let out = Command::new(ffmpeg())
             .args(["-v", "error", "-i"])
             .arg(&seg_path)
             .args(["-f", "null", "-"])
@@ -387,7 +427,7 @@ async fn hls_segments_are_independently_decodable_for_h264_remux_and_hevc_transc
 /// ffprobe. The duration is the sum of the audio packet durations, which is also reliable for
 /// fragmented MP4 (whose header carries no duration).
 fn ffprobe_audio(path: &Path) -> (String, u32, f64) {
-    let stream = Command::new("/opt/homebrew/bin/ffprobe")
+    let stream = Command::new(ffprobe())
         .args([
             "-v", "error", "-select_streams", "a:0",
             "-show_entries", "stream=codec_name,channels",
@@ -409,7 +449,7 @@ fn ffprobe_audio(path: &Path) -> (String, u32, f64) {
     let codec = field("codec_name");
     let channels = field("channels").parse().expect("channels is a number");
 
-    let packets = Command::new("/opt/homebrew/bin/ffprobe")
+    let packets = Command::new(ffprobe())
         .args([
             "-v", "error", "-select_streams", "a:0",
             "-show_entries", "packet=duration_time",
@@ -435,7 +475,7 @@ async fn fmp4_survives_ac3_layout_change_mid_stream() {
     // PIDs, so their concatenation is one stream whose audio layout drops from 5.1 to 2.0 mid-way
     // (as broadcast AC-3 does between programmes).
     for (name, channels) in [("a.ts", "6"), ("b.ts", "2")] {
-        let status = Command::new("/opt/homebrew/bin/ffmpeg")
+        let status = Command::new(ffmpeg())
             .args([
                 "-y", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
@@ -454,7 +494,11 @@ async fn fmp4_survives_ac3_layout_change_mid_stream() {
     let ts_path = dir.join("layout-change.ts");
     std::fs::write(&ts_path, &joined).unwrap();
 
-    let mut rx = start_fmp4_stream(&ts_path, true, HwAccel::None, None, None, None, None);
+    let mgr = TranscodeManager::new(dir.join("transcodes"), HwAccel::None);
+    let mut rx = mgr
+        .start_fmp4_stream("", &ts_path, true, HwAccel::None, None, None, None, None)
+        .await
+        .unwrap();
     let mut out_bytes = Vec::new();
     while let Some(chunk) = rx.recv().await {
         out_bytes.extend_from_slice(&chunk.expect("fMP4 stream yielded an error item"));
@@ -479,7 +523,7 @@ async fn hls_transcodes_ten_channel_opus() {
 
     // Opus mapping family 255 carries 10 discrete channels with no defined layout. Planar audio
     // with more than 8 channels keeps the extra planes only in `extended_data`.
-    let status = Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = Command::new(ffmpeg())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=24",
@@ -526,4 +570,111 @@ async fn hls_transcodes_ten_channel_opus() {
 
     mgr.cleanup_all().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn ff(args: &[&str]) {
+    let status = Command::new(ffmpeg())
+        .args(["-y", "-loglevel", "error"])
+        .args(args)
+        .status()
+        .expect("failed to run ffmpeg");
+    assert!(status.success(), "ffmpeg failed: {args:?}");
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jf-{tag}-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const TESTSRC: [&str; 4] = ["-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"];
+
+#[test]
+fn open_input_rejects_hls_playlist() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("hls-reject");
+    let mkv = dir.join("a.mkv");
+    let mut args = TESTSRC.to_vec();
+    args.push(mkv.to_str().unwrap());
+    ff(&args);
+    let m3u8 = dir.join("list.m3u8");
+    std::fs::write(
+        &m3u8,
+        format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\n{}\n#EXT-X-ENDLIST\n",
+            mkv.display()
+        ),
+    )
+    .unwrap();
+    assert!(open_input(&m3u8).is_err());
+    assert!(open_input(&mkv).is_ok());
+}
+
+#[test]
+fn open_input_rejects_concat_script() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("concat-reject");
+    let mkv = dir.join("a.mkv");
+    let mut args = TESTSRC.to_vec();
+    args.push(mkv.to_str().unwrap());
+    ff(&args);
+    let script = dir.join("list.ffconcat");
+    std::fs::write(&script, format!("ffconcat version 1.0\nfile '{}'\n", mkv.display())).unwrap();
+    assert!(open_input(&script).is_err());
+}
+
+#[test]
+fn open_input_accepts_fixture_formats() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("accept");
+    let mut files = Vec::new();
+    for name in ["a.mkv", "a.mp4", "a.ts"] {
+        let p = dir.join(name);
+        let mut args = TESTSRC.to_vec();
+        args.extend(["-pix_fmt", "yuv420p", p.to_str().unwrap()]);
+        ff(&args);
+        files.push(p);
+    }
+    for name in ["a.jpg", "a.png", "a.tif"] {
+        let p = dir.join(name);
+        ff(&["-f", "lavfi", "-i", "testsrc=size=160x120", "-frames:v", "1", p.to_str().unwrap()]);
+        files.push(p);
+    }
+    // Less common containers, each made with an encoder every FFmpeg build has.
+    let video = |rate: &str, size: &str| format!("testsrc=duration=1:size={size}:rate={rate}");
+    for (name, input, codec) in [
+        ("a.nut", video("10", "160x120"), ["-c:v", "ffv1"]),
+        ("a.mxf", video("25", "160x120"), ["-c:v", "mpeg2video"]),
+        ("a.wtv", video("10", "160x120"), ["-c:v", "mpeg2video"]),
+        ("a.m2v", video("10", "160x120"), ["-c:v", "mpeg2video"]),
+        ("a.rm", video("10", "160x128"), ["-c:v", "rv10"]),
+        ("a.dv", video("25", "720x576"), ["-c:v", "dvvideo"]),
+        ("a.tta", "sine=duration=1".to_string(), ["-c:a", "tta"]),
+        ("a.caf", "sine=duration=1".to_string(), ["-c:a", "pcm_s16le"]),
+    ] {
+        let p = dir.join(name);
+        let mut args = vec!["-f", "lavfi", "-i", &input];
+        args.extend(codec);
+        if codec[0] == "-c:v" {
+            args.extend(["-pix_fmt", "yuv420p"]);
+        }
+        args.push(p.to_str().unwrap());
+        ff(&args);
+        files.push(p);
+    }
+    for f in files {
+        assert!(open_input(&f).is_ok(), "{} rejected", f.display());
+    }
+}
+
+#[tokio::test]
+async fn resize_rejects_oversized_image() {
+    jf_media::ensure_ffmpeg_init();
+    let dir = tmp_dir("oversize");
+    let png = dir.join("huge.png");
+    ff(&["-f", "lavfi", "-i", "color=s=10000x10000", "-frames:v", "1", "-compression_level", "0", png.to_str().unwrap()]);
+    let start = std::time::Instant::now();
+    let out = resize_image_jpeg(&png, &dir.join("out.jpg"), Some(200), Some(200), None).await;
+    assert!(out.is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
 }

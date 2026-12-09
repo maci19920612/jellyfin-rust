@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use clap::Parser;
-use jf_media::HwAccel;
+use clap::{Parser, ValueEnum};
+use jf_media::{HwAccel, TranscodeLimits};
 use serde::{Deserialize, Serialize};
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(name = "jf-server", about = "Jellyfin Media Server in Rust")]
@@ -46,6 +49,37 @@ pub struct CliArgs {
     /// Comma-separated IPs/CIDRs of reverse proxies whose X-Forwarded-For is trusted (loopback always is)
     #[arg(long, env = "JF_TRUSTED_PROXIES")]
     pub trusted_proxies: Option<String>,
+
+    /// Most video transcodes (HLS and fMP4) one user may run at once
+    #[arg(long, env = "JF_MAX_TRANSCODES_PER_USER")]
+    pub max_transcodes_per_user: Option<usize>,
+
+    /// Most video transcodes the server runs at once
+    #[arg(long, env = "JF_MAX_TRANSCODES")]
+    pub max_transcodes: Option<usize>,
+
+    /// Seconds an HLS session may go without segment requests before it is stopped and deleted
+    #[arg(long, env = "JF_TRANSCODE_IDLE_SECS")]
+    pub transcode_idle_secs: Option<u64>,
+
+    /// Most GiB the transcode directory may hold
+    #[arg(long, env = "JF_MAX_TRANSCODE_DIR_GB")]
+    pub max_transcode_dir_gb: Option<u64>,
+
+    /// Where FFmpeg decoding runs: process (a worker process per job) or in-process
+    #[arg(long, env = "JF_MEDIA_ISOLATION", value_enum)]
+    pub media_isolation: Option<MediaIsolation>,
+}
+
+/// Where probing, thumbnails, image resizing, subtitle extraction and transcoding run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaIsolation {
+    /// A fresh worker process per job, so a decoder crash or exploit stays out of the server.
+    #[default]
+    Process,
+    /// Inside the server process.
+    InProcess,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +95,16 @@ pub struct ServerConfig {
     pub enable_dlna: bool,
     /// Comma-separated IPs/CIDRs of trusted reverse proxies.
     pub trusted_proxies: String,
+    /// Most video transcodes one user may run at once.
+    pub max_transcodes_per_user: usize,
+    /// Most video transcodes the server runs at once.
+    pub max_transcodes: usize,
+    /// Seconds an HLS session may go without segment requests before it is stopped and deleted.
+    pub transcode_idle_secs: u64,
+    /// Most GiB the transcode directory may hold.
+    pub max_transcode_dir_gb: u64,
+    /// Where FFmpeg decoding runs.
+    pub media_isolation: MediaIsolation,
 }
 
 impl Default for ServerConfig {
@@ -79,6 +123,11 @@ impl Default for ServerConfig {
             tmdb_api_key: None,
             enable_dlna: false,
             trusted_proxies: String::new(),
+            max_transcodes_per_user: TranscodeLimits::default().per_user,
+            max_transcodes: TranscodeLimits::default().global,
+            transcode_idle_secs: TranscodeLimits::default().idle_timeout.as_secs(),
+            max_transcode_dir_gb: TranscodeLimits::default().max_dir_bytes / GIB,
+            media_isolation: MediaIsolation::default(),
         }
     }
 }
@@ -123,6 +172,28 @@ impl ServerConfig {
         jf_api::client_ip::TrustedProxies::parse(&cfg.trusted_proxies)
             .map_err(|e| anyhow::anyhow!("invalid trusted_proxies: {e}"))?;
 
+        if let Some(n) = args.max_transcodes_per_user {
+            cfg.max_transcodes_per_user = n;
+        }
+        if let Some(n) = args.max_transcodes {
+            cfg.max_transcodes = n;
+        }
+        if cfg.max_transcodes_per_user == 0 || cfg.max_transcodes == 0 {
+            anyhow::bail!("max_transcodes_per_user and max_transcodes must be at least 1");
+        }
+        if let Some(n) = args.transcode_idle_secs {
+            cfg.transcode_idle_secs = n;
+        }
+        if let Some(n) = args.max_transcode_dir_gb {
+            cfg.max_transcode_dir_gb = n;
+        }
+        if cfg.transcode_idle_secs == 0 || cfg.max_transcode_dir_gb == 0 {
+            anyhow::bail!("transcode_idle_secs and max_transcode_dir_gb must be at least 1");
+        }
+        if let Some(mode) = args.media_isolation {
+            cfg.media_isolation = mode;
+        }
+
         if cfg.web_dir.is_none() {
             let candidates = [
                 PathBuf::from("crates/jf-web/dist"),
@@ -147,9 +218,40 @@ impl ServerConfig {
     pub fn parsed_hwaccel(&self) -> HwAccel {
         HwAccel::parse(&self.hwaccel)
     }
+
+    pub fn transcode_limits(&self) -> TranscodeLimits {
+        TranscodeLimits {
+            per_user: self.max_transcodes_per_user,
+            global: self.max_transcodes,
+            idle_timeout: Duration::from_secs(self.transcode_idle_secs),
+            max_dir_bytes: self.max_transcode_dir_gb.saturating_mul(GIB),
+            ..TranscodeLimits::default()
+        }
+    }
 }
 
 fn load_toml(path: &Path) -> anyhow::Result<ServerConfig> {
     let raw = std::fs::read_to_string(path)?;
     Ok(toml::from_str(&raw)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_isolation_defaults_to_process_and_parses_both_modes() {
+        assert_eq!(ServerConfig::default().media_isolation, MediaIsolation::Process);
+
+        let args =
+            CliArgs::try_parse_from(["jf-server", "--media-isolation", "in-process"]).unwrap();
+        assert_eq!(args.media_isolation, Some(MediaIsolation::InProcess));
+        assert!(CliArgs::try_parse_from(["jf-server", "--media-isolation", "none"]).is_err());
+
+        let cfg: ServerConfig = toml::from_str("media_isolation = \"in-process\"").unwrap();
+        assert_eq!(cfg.media_isolation, MediaIsolation::InProcess);
+        let cfg: ServerConfig = toml::from_str("media_isolation = \"process\"").unwrap();
+        assert_eq!(cfg.media_isolation, MediaIsolation::Process);
+        assert!(toml::from_str::<ServerConfig>("media_isolation = \"sandbox\"").is_err());
+    }
 }

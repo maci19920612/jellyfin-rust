@@ -18,6 +18,9 @@ pub enum ApiError {
     BadGateway(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A `503` with `Retry-After: 10`, for capacity limits such as busy transcode slots.
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("auth error: {0}")]
     Auth(#[from] jf_auth::AuthError),
     #[error("database error: {0}")]
@@ -46,6 +49,7 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             ApiError::BadGateway(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             ApiError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
+            ApiError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             ApiError::Auth(jf_auth::AuthError::InvalidCredentials) => {
                 (StatusCode::UNAUTHORIZED, "Invalid username or password".to_string())
             }
@@ -66,6 +70,13 @@ impl IntoResponse for ApiError {
                 )
             }
         };
-        (status, Json(json!({ "error": msg }))).into_response()
+        let mut resp = (status, Json(json!({ "error": msg }))).into_response();
+        if matches!(self, ApiError::ServiceUnavailable(_)) {
+            resp.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_static("10"),
+            );
+        }
+        resp
     }
 }

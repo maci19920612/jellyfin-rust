@@ -10,7 +10,7 @@ use jf_db::{new_id, UserRow};
 use jf_media::{
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
-    shift_vtt_timestamps, start_fmp4_stream, HlsParams,
+    shift_vtt_timestamps, HlsParams, TranscodeError,
 };
 use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
@@ -74,6 +74,19 @@ struct StopEncodingQuery {
     play_session_id: Option<String>,
 }
 
+fn transcode_error(e: TranscodeError) -> ApiError {
+    match e {
+        TranscodeError::Busy => ApiError::ServiceUnavailable(
+            "All transcode slots are busy, try again shortly".to_string(),
+        ),
+        // A 404 makes the player restart with a new play session.
+        TranscodeError::JobFailed => ApiError::NotFound(
+            "The transcode of this play session failed, start a new one".to_string(),
+        ),
+        other => ApiError::Internal(anyhow::anyhow!(other)),
+    }
+}
+
 async fn playback_info(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -119,15 +132,20 @@ async fn transcode_fmp4(
 
     let max_height = q.max_height.map(|h| h.clamp(144, 2160));
     let video_bitrate = q.video_bitrate.map(|b| b.clamp(150_000, 40_000_000));
-    let rx = start_fmp4_stream(
-        FsPath::new(input_path),
-        can_copy_video,
-        state.transcode.default_hwaccel(),
-        start_secs,
-        max_height,
-        video_bitrate,
-        q.audio_stream_index,
-    );
+    let rx = state
+        .transcode
+        .start_fmp4_stream(
+            &auth.user.id,
+            FsPath::new(input_path),
+            can_copy_video,
+            state.transcode.default_hwaccel(),
+            start_secs,
+            max_height,
+            video_bitrate,
+            q.audio_stream_index,
+        )
+        .await
+        .map_err(transcode_error)?;
 
     let stream = ReceiverStream::new(rx);
     Ok(Response::builder()
@@ -282,17 +300,26 @@ async fn hls_file(
                 &params,
             )
             .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
+            .map_err(transcode_error)?;
     }
 
-    state.transcode.touch_session(&play_session_id).await;
+    // Only segment requests keep a session alive and move the client position its transcode
+    // is paced to. A paused player may keep polling the playlist, which must not hold a slot.
+    if let Some(index) = jf_media::transcode::hls_segment_index(&filename) {
+        state
+            .transcode
+            .note_segment_request(&play_session_id, index)
+            .await
+            .map_err(transcode_error)?;
+    }
     let file_path = state
         .transcode
         .session_file_path(&play_session_id, &filename)
         .ok_or_else(|| ApiError::BadRequest("Invalid HLS filename".to_string()))?;
 
+    // The session's media worker wrote these files: see `jf_media::open_worker_output`.
     if filename.ends_with(".m3u8") {
-        let raw = tokio::fs::read_to_string(&file_path)
+        let raw = read_worker_playlist(&file_path)
             .await
             .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
         let effective_token = q
@@ -330,7 +357,7 @@ async fn hls_file(
     }
 
     // Serve .ts segments with Content-Length, Accept-Ranges, and 206 Partial Content for AVPlayer
-    let mut resp = jf_media::stream_file(&file_path, &headers)
+    let mut resp = jf_media::stream_worker_output(&file_path, &headers)
         .await
         .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
     resp.headers_mut().insert(
@@ -342,6 +369,16 @@ async fn hls_file(
         http::HeaderValue::from_static("private, max-age=3600"),
     );
     Ok(resp)
+}
+
+async fn read_worker_playlist(path: &FsPath) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut playlist = String::new();
+    jf_media::open_worker_output(path)
+        .await?
+        .read_to_string(&mut playlist)
+        .await?;
+    Ok(playlist)
 }
 
 async fn stop_active_encoding(

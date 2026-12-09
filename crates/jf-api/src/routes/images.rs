@@ -121,6 +121,7 @@ async fn get_cast_image(
         &format!("person_{hash}"),
         "Primary",
         &person_path,
+        ImageOrigin::Trusted,
         &headers,
         &q,
     )
@@ -128,10 +129,23 @@ async fn get_cast_image(
     .ok_or_else(|| ApiError::NotFound("Cast image unavailable".to_string()))
 }
 
+/// Who wrote an image file the server serves.
+#[derive(Clone, Copy)]
+enum ImageOrigin {
+    /// Library artwork, or a download of the server's own: symlinks are followed.
+    Trusted,
+    /// A thumbnail or resized image a media worker wrote: served only as a regular file (see
+    /// `jf_media::open_worker_output`).
+    Worker,
+}
+
 /// Computes a lightweight metadata fingerprint (`len` + `mtime` nanos) so cache
 /// hits and `If-None-Match` checks never need to read multi-MB image files into RAM.
-async fn file_meta_tag(path: &FsPath) -> Option<(u64, String)> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
+async fn file_meta_tag(path: &FsPath, origin: ImageOrigin) -> Option<(u64, String)> {
+    let meta = match origin {
+        ImageOrigin::Trusted => tokio::fs::metadata(path).await.ok()?,
+        ImageOrigin::Worker => tokio::fs::symlink_metadata(path).await.ok()?,
+    };
     if !meta.is_file() {
         return None;
     }
@@ -148,11 +162,12 @@ async fn file_meta_tag(path: &FsPath) -> Option<(u64, String)> {
 
 async fn serve_file_streamed(
     path: &FsPath,
+    origin: ImageOrigin,
     mime: String,
     req_headers: &HeaderMap,
     query_tag: Option<&str>,
 ) -> Option<Response> {
-    let (len, meta_hash) = file_meta_tag(path).await?;
+    let (len, meta_hash) = file_meta_tag(path, origin).await?;
     let etag = format!("\"{meta_hash}\"");
     let cache_control = if query_tag.is_some_and(|t| !t.trim().is_empty()) {
         "public, max-age=31536000, immutable"
@@ -173,7 +188,10 @@ async fn serve_file_streamed(
         );
     }
 
-    let file = tokio::fs::File::open(path).await.ok()?;
+    let file = match origin {
+        ImageOrigin::Trusted => tokio::fs::File::open(path).await.ok()?,
+        ImageOrigin::Worker => jf_media::open_worker_output(path).await.ok()?,
+    };
     let stream = ReaderStream::with_capacity(file, 32 * 1024);
     Response::builder()
         .status(StatusCode::OK)
@@ -241,10 +259,11 @@ async fn serve_file_with_resize_cache(
     norm_id: &str,
     image_type: &str,
     src_path: &FsPath,
+    src_origin: ImageOrigin,
     req_headers: &HeaderMap,
     q: &ImageQuery,
 ) -> Option<Response> {
-    let (_, src_meta_hash) = file_meta_tag(src_path).await?;
+    let (_, src_meta_hash) = file_meta_tag(src_path, src_origin).await?;
     let eff_w = bucket_dimension(q.max_width);
     let eff_h = bucket_dimension(q.max_height);
     let has_resize = eff_w.is_some() || eff_h.is_some();
@@ -258,9 +277,14 @@ async fn serve_file_with_resize_cache(
             image_type.to_ascii_lowercase()
         ));
 
-        if let Some(resp) =
-            serve_file_streamed(&cache_file, "image/jpeg".to_string(), req_headers, q.tag.as_deref())
-                .await
+        if let Some(resp) = serve_file_streamed(
+            &cache_file,
+            ImageOrigin::Worker,
+            "image/jpeg".to_string(),
+            req_headers,
+            q.tag.as_deref(),
+        )
+        .await
         {
             return Some(resp);
         }
@@ -278,6 +302,7 @@ async fn serve_file_with_resize_cache(
             enforce_image_cache_quota(&cache_dir, 256 * 1024 * 1024).await;
             if let Some(resp) = serve_file_streamed(
                 &cache_file,
+                ImageOrigin::Worker,
                 "image/jpeg".to_string(),
                 req_headers,
                 q.tag.as_deref(),
@@ -292,7 +317,7 @@ async fn serve_file_with_resize_cache(
     let mime = mime_guess::from_path(src_path)
         .first_or_octet_stream()
         .to_string();
-    serve_file_streamed(src_path, mime, req_headers, q.tag.as_deref()).await
+    serve_file_streamed(src_path, src_origin, mime, req_headers, q.tag.as_deref()).await
 }
 
 async fn serve_image(
@@ -320,8 +345,16 @@ async fn serve_image(
 
     if let Some(img) = state.db.get_item_image(item_id, image_type).await? {
         let path = FsPath::new(&img.path);
-        if let Some(resp) =
-            serve_file_with_resize_cache(state, &norm_id, image_type, path, req_headers, q).await
+        if let Some(resp) = serve_file_with_resize_cache(
+            state,
+            &norm_id,
+            image_type,
+            path,
+            ImageOrigin::Trusted,
+            req_headers,
+            q,
+        )
+        .await
         {
             return Ok(resp);
         }
@@ -332,9 +365,16 @@ async fn serve_image(
     // with TVMaze fallback for Series / Season before falling back to video frame thumbnails.
     if (image_type.eq_ignore_ascii_case("Primary") || image_type.eq_ignore_ascii_case("Backdrop"))
         && let Some(art_path) = try_fetch_remote_artwork(state, item.clone(), image_type).await
-        && let Some(resp) =
-            serve_file_with_resize_cache(state, &norm_id, image_type, &art_path, req_headers, q)
-                .await
+        && let Some(resp) = serve_file_with_resize_cache(
+            state,
+            &norm_id,
+            image_type,
+            &art_path,
+            ImageOrigin::Trusted,
+            req_headers,
+            q,
+        )
+        .await
     {
         return Ok(resp);
     }
@@ -353,6 +393,7 @@ async fn serve_image(
                 &norm_id,
                 image_type,
                 &thumb_path,
+                ImageOrigin::Worker,
                 req_headers,
                 q,
             )

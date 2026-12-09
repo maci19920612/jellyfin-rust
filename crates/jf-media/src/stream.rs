@@ -94,14 +94,78 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-pub async fn stream_file(path: &Path, request_headers: &HeaderMap) -> Result<Response, StreamError> {
-    let mut file = File::open(path).await.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            StreamError::NotFound
-        } else {
-            StreamError::Io(e)
+/// Opens a file a media worker wrote (an HLS playlist or segment, a thumbnail, a resized image)
+/// for reading. Anything there but a regular file, such as a symlink, a FIFO or a directory,
+/// counts as not found: a compromised worker must not make the server read or serve another
+/// file through its output.
+pub fn open_worker_output_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    let not_regular = || std::io::Error::new(std::io::ErrorKind::NotFound, "not a regular file");
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW refuses a symlink (ELOOP). O_NONBLOCK keeps the open of a FIFO from waiting
+        // for a writer; it does not change how a regular file reads.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    not_regular()
+                } else {
+                    e
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(not_regular());
         }
-    })?;
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+/// [`open_worker_output_sync`] on the blocking pool.
+pub async fn open_worker_output(path: &Path) -> std::io::Result<File> {
+    let path = path.to_path_buf();
+    let file = tokio::task::spawn_blocking(move || open_worker_output_sync(&path))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(File::from_std(file))
+}
+
+fn open_error(e: std::io::Error) -> StreamError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        StreamError::NotFound
+    } else {
+        StreamError::Io(e)
+    }
+}
+
+pub async fn stream_file(path: &Path, request_headers: &HeaderMap) -> Result<Response, StreamError> {
+    let file = File::open(path).await.map_err(open_error)?;
+    stream_open_file(file, path, request_headers).await
+}
+
+/// [`stream_file`] for a file a media worker wrote: see [`open_worker_output_sync`].
+pub async fn stream_worker_output(
+    path: &Path,
+    request_headers: &HeaderMap,
+) -> Result<Response, StreamError> {
+    let file = open_worker_output(path).await.map_err(open_error)?;
+    stream_open_file(file, path, request_headers).await
+}
+
+async fn stream_open_file(
+    mut file: File,
+    path: &Path,
+    request_headers: &HeaderMap,
+) -> Result<Response, StreamError> {
     let file_size = file.metadata().await?.len();
     let content_type = content_type_for_path(path);
 
@@ -158,5 +222,63 @@ mod tests {
         assert_eq!(parse_range_header("bytes=-100", 1000), Some(ByteRange { start: 900, end: 999 }));
         assert_eq!(parse_range_header("bytes=0-5000", 1000), Some(ByteRange { start: 0, end: 999 }));
         assert!(parse_range_header("bytes=1000-1005", 1000).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_output_must_be_a_regular_file() {
+        use std::io::{ErrorKind, Read};
+
+        let dir = std::env::temp_dir().join(format!(
+            "jf-worker-output-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seg_00000.ts"), b"segment").unwrap();
+        std::fs::write(dir.join("secret"), b"secret").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), dir.join("seg_00001.ts")).unwrap();
+        let fifo = std::ffi::CString::new(
+            dir.join("seg_00002.ts")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::create_dir(dir.join("seg_00003.ts")).unwrap();
+
+        let mut segment = String::new();
+        open_worker_output_sync(&dir.join("seg_00000.ts"))
+            .unwrap()
+            .read_to_string(&mut segment)
+            .unwrap();
+        assert_eq!(segment, "segment");
+        let headers = HeaderMap::new();
+        let served = stream_worker_output(&dir.join("seg_00000.ts"), &headers).await;
+        assert_eq!(served.unwrap().status(), StatusCode::OK);
+
+        // A symlink, a FIFO (opened without blocking), a directory, nothing.
+        for name in [
+            "seg_00001.ts",
+            "seg_00002.ts",
+            "seg_00003.ts",
+            "seg_00004.ts",
+        ] {
+            let path = dir.join(name);
+            let opened = open_worker_output_sync(&path).map(drop);
+            assert_eq!(opened.unwrap_err().kind(), ErrorKind::NotFound, "{name}");
+            let opened =
+                tokio::time::timeout(std::time::Duration::from_secs(5), open_worker_output(&path))
+                    .await
+                    .expect("opening does not block");
+            assert_eq!(
+                opened.map(drop).unwrap_err().kind(),
+                ErrorKind::NotFound,
+                "{name}"
+            );
+            let served = stream_worker_output(&path, &headers).await;
+            assert!(matches!(served, Err(StreamError::NotFound)), "{name}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

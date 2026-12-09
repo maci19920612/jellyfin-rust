@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use ffmpeg_next as ffmpeg;
 use jf_model::{ChapterInfo, MediaStreamInfo};
+use serde::{Deserialize, Serialize};
 
 static FFMPEG_INIT: OnceLock<()> = OnceLock::new();
 
@@ -14,7 +15,7 @@ pub fn ensure_ffmpeg_init() {
     });
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub container: Option<String>,
     pub runtime_ticks: Option<i64>,
@@ -27,6 +28,13 @@ pub struct ProbeResult {
 /// Probe a media file in-process using `libavformat` and `libavcodec` (no `ffprobe` binary).
 pub async fn probe_file(path: &Path) -> Option<ProbeResult> {
     let path_buf = path.to_path_buf();
+    if let Some(exe) = crate::worker::worker_executable() {
+        let request = crate::worker::WorkerRequest::Probe { path: path_buf };
+        return crate::worker::run_for_result(&exe, request)
+            .await
+            .ok()
+            .flatten();
+    }
     tokio::task::spawn_blocking(move || probe_file_sync(&path_buf))
         .await
         .ok()
@@ -35,7 +43,7 @@ pub async fn probe_file(path: &Path) -> Option<ProbeResult> {
 
 pub fn probe_file_sync(path: &Path) -> Option<ProbeResult> {
     ensure_ffmpeg_init();
-    let ictx = ffmpeg::format::input(path).ok()?;
+    let ictx = crate::input::open_input(path).ok()?;
 
     let mut result = ProbeResult {
         container: ictx

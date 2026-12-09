@@ -12,10 +12,24 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{CliArgs, ServerConfig};
+use crate::config::{CliArgs, MediaIsolation, ServerConfig};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // The server binary is also its media worker: `jf-server __media-worker` runs one media job
+    // from stdin, before any logging, runtime or configuration of the server is set up.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == jf_media::worker::WORKER_ARG)
+    {
+        std::process::exit(jf_media::worker::worker_main());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -28,6 +42,16 @@ async fn main() -> anyhow::Result<()> {
 
     let args = CliArgs::parse();
     let cfg = ServerConfig::load(&args)?;
+
+    match cfg.media_isolation {
+        MediaIsolation::Process => {
+            jf_media::worker::set_worker_executable(Some(std::env::current_exe()?));
+            info!("media decoding runs in a worker process per job");
+        }
+        MediaIsolation::InProcess => {
+            warn!("media decoding runs inside the server process (media_isolation = in-process)");
+        }
+    }
 
     std::fs::create_dir_all(&cfg.data_dir)?;
     let db_path = cfg.data_dir.join("jellyfin.db");
@@ -83,7 +107,11 @@ async fn main() -> anyhow::Result<()> {
     .with_media_dir(cfg.media_dir.clone())
     .with_dlna_enabled(cfg.enable_dlna)
     .with_trusted_proxies(cfg.parsed_trusted_proxies()?)
+    .with_transcode_limits(cfg.transcode_limits())
     .with_setup_token(setup_token);
+
+    // Stops idle HLS sessions and keeps the transcode directory under its cap until exit.
+    state.transcode.spawn_background_reaper();
 
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);

@@ -16,15 +16,22 @@ pub struct KeyframeData {
 /// Extract video keyframe timestamps in-process via `libavformat` packet scan.
 pub async fn extract_keyframes(path: &Path) -> Option<KeyframeData> {
     let p = path.to_path_buf();
+    if let Some(exe) = crate::worker::worker_executable() {
+        let request = crate::worker::WorkerRequest::Keyframes { path: p };
+        return crate::worker::run_for_result(&exe, request)
+            .await
+            .ok()
+            .flatten();
+    }
     tokio::task::spawn_blocking(move || extract_keyframes_sync(&p))
         .await
         .ok()
         .flatten()
 }
 
-fn extract_keyframes_sync(path: &Path) -> Option<KeyframeData> {
+pub(crate) fn extract_keyframes_sync(path: &Path) -> Option<KeyframeData> {
     ensure_ffmpeg_init();
-    let mut ictx = ffmpeg::format::input(path).ok()?;
+    let mut ictx = crate::input::open_input(path).ok()?;
     let total_duration = ictx.duration().max(0).saturating_mul(10);
     let vid = ictx.streams().best(ffmpeg::media::Type::Video)?;
     let vid_idx = vid.index();
