@@ -1128,7 +1128,7 @@ fn render_shelf_poster_card(
     let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
-    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
     let sub_line = item
         .production_year
         .map(|y| {
@@ -1207,7 +1207,7 @@ fn render_landscape_card(
     let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
-    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
     let top_line = item
         .series_name
         .clone()
@@ -1562,7 +1562,7 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                             let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
                                             let on_navigate = props.on_navigate.clone();
                                             let on_play = props.on_play.clone();
-                                            let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+                                            let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
                                             let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
                                             html! {
                                                 <div
@@ -1885,8 +1885,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
         .collect();
 
     let playable_id = match cur.item_type.as_str() {
-        "Movie" | "Episode" | "Audio" => Some(cur.id.clone()),
-        "Season" => episodes.first().map(|e| e.id.clone()),
+        "Movie" | "Episode" | "Audio" if crate::models::is_playable(&cur) => Some(cur.id.clone()),
+        "Season" => episodes.iter().find(|e| crate::models::is_playable(e)).map(|e| e.id.clone()),
         "Series" => (*series_first_ep).clone(),
         _ => None,
     };
@@ -2057,6 +2057,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             >{icons::replay(20)}</button>
                                         </>
                                     }
+                                } else if !crate::models::is_playable(&cur) {
+                                    html! { <span class="jf-missing-badge jf-missing-badge-lg">{"Missing"}</span> }
                                 } else {
                                     html! {}
                                 }
@@ -2083,7 +2085,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
 
                             {
                                 if *more_open {
-                                    let is_playable_file = matches!(cur.item_type.as_str(), "Movie" | "Episode" | "Audio");
+                                    let is_playable_file = matches!(cur.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(&cur);
                                     let dl_url = format!("/Videos/{}/stream?static=true&api_key={}", cur.id, props.auth.token);
                                     let is_admin = props.auth.user.policy.is_administrator;
                                     let cur_for_edit = cur.clone();
@@ -2833,23 +2835,32 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     None => ep.name.clone(),
                                                 };
                                                 let ep_ends = format_item_ends_at(ep.run_time_ticks);
+                                                let ep_playable = crate::models::is_playable(ep);
                                                 html! {
                                                     <div
-                                                        class="jf-episode-row"
+                                                        class={classes!("jf-episode-row", (!ep_playable).then_some("jf-episode-missing"))}
                                                         onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
                                                     >
                                                         <div class="jf-episode-thumb">
                                                             <img src={img} alt={ep.name.clone()} loading="lazy" />
-                                                            <div class="jf-card-hover-overlay">
-                                                                <button
-                                                                    class="jf-overlay-play-btn"
-                                                                    title="Play Episode"
-                                                                    onclick={Callback::from(move |e: MouseEvent| {
-                                                                        e.stop_propagation();
-                                                                        on_play.emit((play_id.clone(), None, None, false));
-                                                                    })}
-                                                                >{icons::play_arrow(24)}</button>
-                                                            </div>
+                                                            {
+                                                                if ep_playable {
+                                                                    html! {
+                                                                        <div class="jf-card-hover-overlay">
+                                                                            <button
+                                                                                class="jf-overlay-play-btn"
+                                                                                title="Play Episode"
+                                                                                onclick={Callback::from(move |e: MouseEvent| {
+                                                                                    e.stop_propagation();
+                                                                                    on_play.emit((play_id.clone(), None, None, false));
+                                                                                })}
+                                                                            >{icons::play_arrow(24)}</button>
+                                                                        </div>
+                                                                    }
+                                                                } else {
+                                                                    html! {}
+                                                                }
+                                                            }
                                                             { if ep_played { html! { <span class="jf-badge">{icons::check(14)}</span> } } else { html! {} } }
                                                             {
                                                                 if ep_pct > 0.5 {
@@ -2864,7 +2875,10 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             }
                                                         </div>
                                                         <div class="jf-episode-info">
-                                                            <div class="jf-episode-name">{label}</div>
+                                                            <div class="jf-episode-name">
+                                                                {label}
+                                                                { if ep_playable { html! {} } else { html! { <span class="jf-missing-badge">{"Missing"}</span> } } }
+                                                            </div>
                                                             <div class="jf-episode-meta">
                                                                 { if let Some(rt) = ep.runtime_minutes_label() { html! { <span>{rt}</span> } } else { html! {} } }
                                                                 {
@@ -2898,6 +2912,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     on_nav_info.emit(Route::ItemDetail(id_info.clone()));
                                                                 })}
                                                             >{icons::info_icon(19)}</button>
+                                                            if ep_playable {
                                                             <button
                                                                 class={classes!("jf-ep-icon-btn", ep_played.then_some("played"))}
                                                                 title="Mark Played"
@@ -2934,6 +2949,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     on_nav_more.emit(Route::ItemDetail(id_more.clone()));
                                                                 })}
                                                             >{icons::more_vert(19)}</button>
+                                                            }
                                                         </div>
                                                     </div>
                                                 }
@@ -2988,13 +3004,15 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             Some(n) => format!("{n}. {}", ep.name),
                                                             None => ep.name.clone(),
                                                         };
+                                                        let ep_playable = crate::models::is_playable(ep);
                                                         html! {
                                                             <div
-                                                                class="jf-landscape-card"
+                                                                class={classes!("jf-landscape-card", (!ep_playable).then_some("jf-episode-missing"))}
                                                                 onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
                                                             >
                                                                 <div class="jf-thumb-box">
                                                                     <img src={img} alt={ep.name.clone()} loading="lazy" />
+                                                                    if ep_playable {
                                                                     <div class="jf-card-hover-overlay">
                                                                         <button
                                                                             class="jf-overlay-play-btn"
@@ -3005,6 +3023,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                             })}
                                                                         >{icons::play_arrow(26)}</button>
                                                                     </div>
+                                                                    }
                                                                     { if played { html! { <span class="jf-badge">{icons::check(14)}</span> } } else { html! {} } }
                                                                     {
                                                                         if pct > 0.5 {

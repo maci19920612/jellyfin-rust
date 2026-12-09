@@ -320,6 +320,12 @@ pub struct BaseItemDto {
     pub is_missing: bool,
 }
 
+/// Whether the item has a file to play: missing-episode placeholders (`LocationType: Virtual`,
+/// `IsMissing`) do not.
+pub fn is_playable(item: &BaseItemDto) -> bool {
+    !item.is_missing && item.location_type.as_deref() != Some("Virtual")
+}
+
 /// What the metadata editor offers for an item (`GET /Items/{id}/MetadataEditor`).
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
@@ -588,6 +594,17 @@ pub struct PluginManifestView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_episode_is_not_playable() {
+        let real = BaseItemDto { id: "e1".into(), item_type: "Episode".into(), location_type: Some("FileSystem".into()), ..Default::default() };
+        assert!(is_playable(&real));
+        assert!(is_playable(&BaseItemDto { id: "e0".into(), ..Default::default() }), "older servers send no LocationType");
+        let missing = BaseItemDto { location_type: Some("Virtual".into()), is_missing: true, ..real.clone() };
+        assert!(!is_playable(&missing));
+        assert!(!is_playable(&BaseItemDto { location_type: Some("Virtual".into()), ..real.clone() }));
+        assert!(!is_playable(&BaseItemDto { is_missing: true, ..real }));
+    }
 
     #[test]
     fn metadata_editor_rows_and_payload() {

@@ -3350,3 +3350,33 @@ button,
   font-weight: 600;
   margin-bottom: 8px;
 }
+
+/* Missing episodes (listed by a metadata plugin, no file) */
+.jf-episode-missing {
+  opacity: 0.55;
+}
+
+.jf-episode-missing:hover,
+.jf-episode-missing:focus-within {
+  opacity: 0.8;
+}
+
+.jf-missing-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  vertical-align: middle;
+  color: #d0d0d0;
+}
+
+.jf-missing-badge-lg {
+  margin-left: 0;
+  padding: 4px 12px;
+  font-size: 12px;
+}
