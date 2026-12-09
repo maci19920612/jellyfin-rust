@@ -1968,6 +1968,8 @@ button,
   border-radius: 4px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   overflow: hidden;
+  /* In the library modal's scrolling flex column, overflow: hidden would let it shrink to 0. */
+  flex-shrink: 0;
 }
 
 .jf-lib-order-row {
