@@ -15,5 +15,6 @@ pub mod plugin;
 pub mod season;
 pub mod series;
 pub mod settings;
+pub mod tasks;
 pub mod tvdb;
 pub mod util;

@@ -202,6 +202,18 @@ impl Db {
         Ok(())
     }
 
+    /// People whose provider id `key` is `value`.
+    pub async fn find_persons_by_provider_id(&self, key: &str, value: &str) -> Result<Vec<PersonRow>, sqlx::Error> {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(sqlx::Error::Protocol(format!("invalid provider id key {key:?}")));
+        }
+        sqlx::query_as::<_, PersonRow>("SELECT * FROM persons WHERE json_extract(provider_ids_json, '$.' || ?) = ?")
+            .bind(key)
+            .bind(value)
+            .fetch_all(self.pool())
+            .await
+    }
+
     /// Notes that providers were asked about the person now.
     pub async fn mark_person_refreshed(&self, id: &str) -> Result<(), sqlx::Error> {
         sqlx::query("UPDATE persons SET last_refreshed = ? WHERE id = ?")

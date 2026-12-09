@@ -200,6 +200,10 @@ impl Plugin for TestPlugin {
 
     async fn run_task(&self, params: TaskRunParams, ctx: Context) -> Result<TaskRunResult, RpcError> {
         ctx.report_progress(50.0);
+        // Lets tests watch the progress while the task runs.
+        if let Some(ms) = self.setting("taskDelayMs").and_then(|v| v.as_u64()) {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         Ok(TaskRunResult {
             refresh: vec![RefreshTarget {
                 kind: ItemKind::Series,

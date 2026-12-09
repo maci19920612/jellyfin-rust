@@ -105,6 +105,11 @@ impl Plugin for TvdbPlugin {
         found.or_else(not_found_is_empty).map_err(|e| e.to_rpc())
     }
 
+    async fn run_task(&self, params: TaskRunParams, ctx: Context) -> Result<TaskRunResult, RpcError> {
+        let rt = self.runtime()?;
+        crate::tasks::run(&rt, &params, &ctx).await
+    }
+
     async fn list_episodes(&self, params: EpisodesParams, _ctx: Context) -> Result<EpisodeListResult, RpcError> {
         let rt = self.runtime()?;
         crate::missing::list(&rt, &params).await.or_else(not_found_is_empty).map_err(|e| e.to_rpc())
