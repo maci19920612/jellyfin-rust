@@ -361,6 +361,21 @@ pub async fn fetch_item(auth: &SessionAuth, id: &str) -> Result<BaseItemDto, Str
     get_json(&format!("/Users/{}/Items/{id}", auth.user.id), Some(&auth.token)).await
 }
 
+/// A person, by name.
+pub async fn fetch_person(auth: &SessionAuth, name: &str) -> Result<BaseItemDto, String> {
+    get_json(&format!("/Persons/{}", crate::router::encode_param(name)), Some(&auth.token)).await
+}
+
+/// The library items a person appears in, newest first.
+pub async fn fetch_person_items(auth: &SessionAuth, person_id: &str) -> Result<Vec<BaseItemDto>, String> {
+    let url = format!(
+        "/Items?Recursive=true&PersonIds={}&SortBy=PremiereDate&SortOrder=Descending&Limit=200",
+        crate::router::encode_param(person_id)
+    );
+    let q: QueryResult<BaseItemDto> = get_json(&url, Some(&auth.token)).await?;
+    Ok(q.items)
+}
+
 pub async fn fetch_similar(auth: &SessionAuth, id: &str) -> Result<Vec<BaseItemDto>, String> {
     let q: QueryResult<BaseItemDto> =
         get_json(&format!("/Items/{id}/Similar?Limit=12"), Some(&auth.token)).await?;

@@ -536,6 +536,18 @@ pub fn app() -> Html {
                             />
                         }
                     }
+                    Route::Person(name) => {
+                        let key = name.clone();
+                        html! {
+                            <crate::person::PersonPage
+                                key={key}
+                                auth={auth.clone()}
+                                name={name}
+                                on_navigate={on_navigate.clone()}
+                                on_play={on_play.clone()}
+                            />
+                        }
+                    }
                     Route::Video { .. } => html! {},
                     Route::Search => html! {
                         <SearchView auth={auth.clone()} on_navigate={on_navigate.clone()} />
@@ -1117,7 +1129,7 @@ fn home_view(props: &HomeProps) -> Html {
     }
 }
 
-fn render_shelf_poster_card(
+pub(crate) fn render_shelf_poster_card(
     item: &BaseItemDto,
     token: &str,
     on_navigate: Callback<Route>,
@@ -3070,24 +3082,37 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             .filter(|r| !r.is_empty())
                                                             .map(|r| format!("as {r}"))
                                                             .unwrap_or_else(|| p.person_type.clone());
+                                                        let person_name = p.name.clone();
+                                                        let on_person = props.on_navigate.clone();
+                                                        // The person's stored photo, else the cast list's portrait.
+                                                        let photo = match (&p.id, &p.primary_image_tag) {
+                                                            (Some(id), Some(tag)) => Some(format!(
+                                                                "/Items/{id}/Images/Primary?maxWidth=240&quality=90&tag={tag}&api_key={}",
+                                                                props.auth.token
+                                                            )),
+                                                            _ => p.image_url.is_some().then(|| format!(
+                                                                "/Items/{}/Cast/{}/Image?maxWidth=240&quality=90&api_key={}",
+                                                                people_owner_id, idx, props.auth.token
+                                                            )),
+                                                        };
                                                         html! {
-                                                            <div class="jf-cast-card">
+                                                            <button
+                                                                type="button"
+                                                                class="jf-cast-card"
+                                                                title={format!("{}: open their page", p.name)}
+                                                                onclick={Callback::from(move |_| on_person.emit(Route::Person(person_name.clone())))}
+                                                            >
                                                                 <div class={bg_cls}>
                                                                     {
-                                                                        if p.image_url.is_some() {
-                                                                            let cast_src = format!(
-                                                                                "/Items/{}/Cast/{}/Image?maxWidth=240&quality=90&api_key={}",
-                                                                                people_owner_id, idx, props.auth.token
-                                                                            );
-                                                                            html! { <img src={cast_src} alt={p.name.clone()} loading="lazy" /> }
-                                                                        } else {
-                                                                            icons::person(52)
+                                                                        match photo {
+                                                                            Some(src) => html! { <img src={src} alt={p.name.clone()} loading="lazy" /> },
+                                                                            None => icons::person(52),
                                                                         }
                                                                     }
                                                                 </div>
                                                                 <div class="jf-card-caption">{&p.name}</div>
                                                                 <div class="jf-card-sub">{role_txt}</div>
-                                                            </div>
+                                                            </button>
                                                         }
                                                     })
                                                 }
@@ -3450,7 +3475,7 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
 }
 
 /// The "Links" row of a detail page: each link opens the other site in a new tab.
-fn render_links(links: &[crate::models::ExternalUrlDto]) -> Html {
+pub(crate) fn render_links(links: &[crate::models::ExternalUrlDto]) -> Html {
     let safe: Vec<&crate::models::ExternalUrlDto> = links
         .iter()
         .filter(|l| l.url.starts_with("https://") || l.url.starts_with("http://"))

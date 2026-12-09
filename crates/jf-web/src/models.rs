@@ -243,6 +243,11 @@ pub struct PersonDto {
     pub person_type: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    /// The person's id, when the server linked the cast to people.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub primary_image_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
@@ -314,6 +319,12 @@ pub struct BaseItemDto {
     pub air_time: Option<String>,
     #[serde(default)]
     pub end_date: Option<String>,
+    /// A person's birth date; an item's premiere.
+    #[serde(default)]
+    pub premiere_date: Option<String>,
+    /// A person's birthplace.
+    #[serde(default)]
+    pub production_locations: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
