@@ -102,6 +102,9 @@ impl Plugin for TestPlugin {
             let max = self.max_in_flight.load(Ordering::SeqCst);
             return Ok(vec![RemoteSearchResult { name: max.to_string(), ..Default::default() }]);
         }
+        if self.mode() == "fail-search" {
+            return Err(RpcError::new(error_codes::INTERNAL_ERROR, "search failed on purpose"));
+        }
         Ok(vec![RemoteSearchResult {
             name: format!("{} (test)", params.name),
             production_year: params.year,

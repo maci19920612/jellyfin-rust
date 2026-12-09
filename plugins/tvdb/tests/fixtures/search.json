@@ -1,29 +1,135 @@
 [
   {
-    "objectID": "series-1001", "id": "series-1001", "tvdb_id": "1001", "type": "series",
-    "name": "Synthetic Show", "slug": "synthetic-show", "year": "2001", "first_air_time": "2001-09-14",
+    "objectID": "series-1001",
+    "id": "series-1001",
+    "tvdb_id": "1001",
+    "type": "series",
+    "name": "Synthetic Show",
+    "slug": "synthetic-show",
+    "year": "2001",
+    "first_air_time": "2001-09-14",
     "image_url": "https://artworks.example.invalid/series/1001/poster.jpg",
     "overview": "A show invented for tests.",
-    "overviews": { "eng": "A show invented for tests.", "hun": "Egy tesztekhez kitalált sorozat." },
-    "translations": { "eng": "Synthetic Show", "hun": "Szintetikus sorozat" },
-    "primary_language": "eng", "country": "usa", "network": "Example Network",
-    "remote_ids": [ { "id": "tt0000001", "type": 2, "sourceName": "IMDB" }, { "id": "5001", "type": 12, "sourceName": "TheMovieDB.com" } ]
+    "overviews": {
+      "eng": "A show invented for tests.",
+      "hun": "Egy tesztekhez kitalált sorozat."
+    },
+    "translations": {
+      "eng": "Synthetic Show",
+      "hun": "Szintetikus sorozat"
+    },
+    "primary_language": "eng",
+    "country": "usa",
+    "network": "Example Network",
+    "remote_ids": [
+      {
+        "id": "tt0000001",
+        "type": 2,
+        "sourceName": "IMDB"
+      },
+      {
+        "id": "5001",
+        "type": 12,
+        "sourceName": "TheMovieDB.com"
+      }
+    ]
   },
   {
-    "objectID": "series-1002", "id": "series-1002", "tvdb_id": "1002", "type": "series",
-    "name": "Synthetic Show Reunion", "slug": "synthetic-show-reunion", "year": "2019",
-    "overview": "A later show with a similar name.", "primary_language": "eng"
+    "objectID": "series-1002",
+    "id": "series-1002",
+    "tvdb_id": "1002",
+    "type": "series",
+    "name": "Synthetic Show Reunion",
+    "slug": "synthetic-show-reunion",
+    "year": "2019",
+    "overview": "A later show with a similar name.",
+    "primary_language": "eng"
   },
   {
-    "objectID": "movie-2001", "id": "movie-2001", "tvdb_id": "2001", "type": "movie",
-    "name": "Synthetic Movie", "slug": "synthetic-movie", "year": "2008",
+    "objectID": "movie-2001",
+    "id": "movie-2001",
+    "tvdb_id": "2001",
+    "type": "movie",
+    "name": "Synthetic Movie",
+    "slug": "synthetic-movie",
+    "year": "2008",
     "image_url": "https://artworks.example.invalid/movies/2001/poster.jpg",
-    "overview": "A film invented for tests.", "overviews": { "eng": "A film invented for tests." },
-    "translations": { "eng": "Synthetic Movie" }, "primary_language": "eng",
-    "remote_ids": [ { "id": "tt0000002", "type": 2, "sourceName": "IMDB" } ]
+    "overview": "A film invented for tests.",
+    "overviews": {
+      "eng": "A film invented for tests."
+    },
+    "translations": {
+      "eng": "Synthetic Movie"
+    },
+    "primary_language": "eng",
+    "remote_ids": [
+      {
+        "id": "tt0000002",
+        "type": 2,
+        "sourceName": "IMDB"
+      }
+    ]
   },
   {
-    "objectID": "people-3001", "id": "people-3001", "tvdb_id": "3001", "type": "person",
-    "name": "Ada Example", "image_url": "https://artworks.example.invalid/person/3001.jpg"
+    "objectID": "people-3001",
+    "id": "people-3001",
+    "tvdb_id": "3001",
+    "type": "person",
+    "name": "Ada Example",
+    "image_url": "https://artworks.example.invalid/person/3001.jpg"
+  },
+  {
+    "objectID": "series-1101",
+    "type": "series",
+    "tvdb_id": "1101",
+    "name": "Another Example 1",
+    "year": "1991",
+    "first_air_time": "1991-01-01",
+    "image_url": "https://artworks.example.invalid/series/1101/poster.jpg"
+  },
+  {
+    "objectID": "series-1102",
+    "type": "series",
+    "tvdb_id": "1102",
+    "name": "Another Example 2",
+    "year": "1992",
+    "first_air_time": "1992-01-01",
+    "image_url": "https://artworks.example.invalid/series/1102/poster.jpg"
+  },
+  {
+    "objectID": "series-1103",
+    "type": "series",
+    "tvdb_id": "1103",
+    "name": "Another Example 3",
+    "year": "1993",
+    "first_air_time": "1993-01-01",
+    "thumbnail": "https://artworks.example.invalid/series/1103/poster_t.jpg"
+  },
+  {
+    "objectID": "series-1104",
+    "type": "series",
+    "tvdb_id": "1104",
+    "name": "Another Example 4",
+    "year": "1994",
+    "first_air_time": "1994-01-01",
+    "image_url": "https://artworks.example.invalid/series/1104/poster.jpg"
+  },
+  {
+    "objectID": "series-1105",
+    "type": "series",
+    "tvdb_id": "1105",
+    "name": "Another Example 5",
+    "year": "1995",
+    "first_air_time": "1995-01-01",
+    "image_url": "https://artworks.example.invalid/series/1105/poster.jpg"
+  },
+  {
+    "objectID": "series-1106",
+    "type": "series",
+    "tvdb_id": "1106",
+    "name": "Another Example 6",
+    "year": "1996",
+    "first_air_time": "1996-01-01",
+    "image_url": "https://artworks.example.invalid/series/1106/poster.jpg"
   }
 ]

@@ -148,3 +148,18 @@ async fn season_in_dvd_order_uses_dvd_season() {
     assert_eq!(s.provider_ids.get("Tvdb").map(String::as_str), Some("12002"));
     assert_eq!(s.overview.as_deref(), Some("Second DVD season."));
 }
+
+#[tokio::test]
+async fn search_series_returns_five_with_images() {
+    let fake = fake_tvdb().await;
+    let h = start(&fake, json!({}), "en").await;
+    let results = support::plugin::search(&h, "Series", "Another Example", None, json!({})).await;
+    assert_eq!(results.len(), 5);
+    let req = fake.requests().into_iter().find(|r| r.path == "/search").unwrap();
+    assert_eq!(req.query.get("limit").map(String::as_str), Some("5"));
+    for r in &results {
+        assert!(r.image_url.as_deref().is_some_and(|u| u.starts_with("https://artworks.example.invalid/")), "{r:?}");
+    }
+    let third = results.iter().find(|r| r.name == "Another Example 3").unwrap();
+    assert_eq!(third.image_url.as_deref(), Some("https://artworks.example.invalid/series/1103/poster_t.jpg"), "thumbnail when there is no image");
+}

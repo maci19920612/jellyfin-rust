@@ -46,7 +46,7 @@ pub fn rank_results(rt: &Runtime, results: Vec<SearchResult>, name: &str, year: 
                 production_year: year_of(first_aired.as_deref()).or_else(|| year_of(r.year.as_deref())),
                 premiere_date: first_aired,
                 overview: r.overviews.get(&language).cloned().or_else(|| r.overview.clone()),
-                image_url: valid_image_url(r.image_url.as_deref()),
+                image_url: valid_image_url(r.image_url.as_deref()).or_else(|| valid_image_url(r.thumbnail.as_deref())),
                 provider_ids: ids,
             };
             (i, titles, r, remote)

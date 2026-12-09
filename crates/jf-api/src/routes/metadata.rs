@@ -6,7 +6,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use http::StatusCode;
 use jf_db::ItemQuery;
-use jf_metadata::{MusicBrainzProvider, RemoteSearchResult, TmdbProvider, TvMazeProvider};
+use jf_metadata::TvMazeProvider;
 use jf_model::make_sort_name;
 use serde::{Deserialize, Serialize};
 
@@ -16,32 +16,12 @@ use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/Items/RemoteSearch/Movie", post(search_movie))
-        .route("/Items/RemoteSearch/Series", post(search_series))
-        .route("/Items/RemoteSearch/MusicArtist", post(search_artist))
-        .route("/Items/RemoteSearch/MusicAlbum", post(search_album))
         .route("/Items/{item_id}/Refresh", post(refresh_item))
         .route("/Items/{item_id}/MetadataEditor", get(metadata_editor))
         .route(
             "/Items/{item_id}/Images/{image_type}/Url",
             post(set_item_image_url),
         )
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct RemoteSearchQueryBody {
-    #[serde(default, alias = "searchInfo")]
-    search_info: SearchInfoBody,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct SearchInfoBody {
-    #[serde(default, alias = "name")]
-    name: String,
-    #[serde(alias = "year")]
-    year: Option<i32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -87,56 +67,6 @@ pub struct UpdateMetadataBody {
 struct SetImageUrlBody {
     #[serde(alias = "url")]
     url: String,
-}
-
-async fn search_movie(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(body): Json<RemoteSearchQueryBody>,
-) -> Result<Json<Vec<RemoteSearchResult>>, ApiError> {
-    let provider = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
-    let results = provider
-        .search_movie(&body.search_info.name, body.search_info.year)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
-    Ok(Json(results))
-}
-
-async fn search_series(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(body): Json<RemoteSearchQueryBody>,
-) -> Result<Json<Vec<RemoteSearchResult>>, ApiError> {
-    let provider = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
-    let results = provider
-        .search_series(&body.search_info.name, body.search_info.year)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
-    Ok(Json(results))
-}
-
-async fn search_artist(
-    _auth: AuthUser,
-    Json(body): Json<RemoteSearchQueryBody>,
-) -> Result<Json<Vec<RemoteSearchResult>>, ApiError> {
-    let provider = MusicBrainzProvider::new();
-    let results = provider
-        .search_artist(&body.search_info.name)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
-    Ok(Json(results))
-}
-
-async fn search_album(
-    _auth: AuthUser,
-    Json(body): Json<RemoteSearchQueryBody>,
-) -> Result<Json<Vec<RemoteSearchResult>>, ApiError> {
-    let provider = MusicBrainzProvider::new();
-    let results = provider
-        .search_album(&body.search_info.name)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
-    Ok(Json(results))
 }
 
 pub async fn update_item_metadata(

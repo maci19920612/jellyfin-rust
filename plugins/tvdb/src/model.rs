@@ -36,6 +36,7 @@ pub struct SearchResult {
     pub year: Option<String>,
     pub slug: Option<String>,
     pub image_url: Option<String>,
+    pub thumbnail: Option<String>,
     pub overview: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub overviews: BTreeMap<String, String>,

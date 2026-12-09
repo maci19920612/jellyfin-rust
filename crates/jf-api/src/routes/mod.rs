@@ -8,6 +8,7 @@ pub mod metadata;
 pub mod persons;
 pub mod playback;
 pub mod plugins;
+pub mod remote;
 pub mod sessions;
 pub mod shows;
 pub mod startup;
@@ -33,6 +34,7 @@ pub fn router() -> Router<AppState> {
         .merge(playback::routes())
         .merge(sessions::routes())
         .merge(metadata::routes())
+        .merge(remote::routes())
         .merge(tasks::routes())
         .merge(ws::routes())
         .merge(syncplay::routes())
