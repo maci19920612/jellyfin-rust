@@ -1285,12 +1285,14 @@ name = "jf-plugins"
 version = "12.4.0"
 dependencies = [
  "anyhow",
+ "futures",
  "jf-db",
  "jf-media",
  "jf-plugin-sdk",
  "libc",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "tracing",
 ]
