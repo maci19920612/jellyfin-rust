@@ -83,6 +83,12 @@ pub struct ItemsQueryParams {
     pub genres: Option<String>,
     #[serde(alias = "Years")]
     pub years: Option<String>,
+    /// `true`: only missing-episode placeholders; `false`: none.
+    #[serde(alias = "IsMissing")]
+    pub is_missing: Option<bool>,
+    /// `FileSystem` and/or `Virtual`.
+    #[serde(alias = "LocationTypes")]
+    pub location_types: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -214,6 +220,7 @@ async fn run_item_query(
         start_index: params.start_index.map(|s| s.max(0)),
         limit: params.limit.map(|l| l.clamp(0, 1000)),
         access: ItemAccess::for_user(user),
+        virtual_items: crate::missing::virtual_filter(params.is_missing, params.location_types.as_deref(), false),
         ..Default::default()
     };
 

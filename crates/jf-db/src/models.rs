@@ -18,6 +18,8 @@ pub struct UserRow {
     pub created_at: String,
     pub last_login_date: Option<String>,
     pub last_activity_date: Option<String>,
+    /// Show missing-episode placeholders within seasons.
+    pub display_missing_episodes: bool,
 }
 
 impl UserRow {
@@ -375,6 +377,18 @@ impl ItemAccess {
     }
 }
 
+/// Which items a query returns by whether they are missing-episode placeholders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VirtualItems {
+    /// Only items with a file (the default everywhere).
+    #[default]
+    Hide,
+    /// Both.
+    Show,
+    /// Only placeholders.
+    Only,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ItemQuery {
     pub library_id: Option<String>,
@@ -397,6 +411,7 @@ pub struct ItemQuery {
     pub limit: Option<i64>,
     /// Per-user restrictions; `None` returns every matching item.
     pub access: Option<ItemAccess>,
+    pub virtual_items: VirtualItems,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

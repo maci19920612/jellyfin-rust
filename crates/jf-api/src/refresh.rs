@@ -94,6 +94,15 @@ pub async fn refresh_item(state: &AppState, item_id: &str, opts: RefreshOptions)
     locks.restore_locked(&mut item, &original);
     item.date_modified = Utc::now().to_rfc3339();
     state.db.upsert_item(&item).await?;
+
+    if item.item_type == "Series" {
+        let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
+        match crate::missing::refresh_missing(state, &item, &language).await {
+            Ok(Some(s)) => tracing::debug!(series = %item.id, added = s.added, removed = s.removed, "missing episodes updated"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(series = %item.id, error = %e, "missing episodes not updated"),
+        }
+    }
     Ok(())
 }
 

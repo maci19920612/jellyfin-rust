@@ -274,6 +274,8 @@ async fn scan_episode(
 
     let existing = db.get_item_by_path(&path_str).await?;
     let id = existing.as_ref().map(|i| i.id.clone()).unwrap_or_else(new_id);
+    // The file replaces a missing-episode placeholder at its numbers.
+    db.delete_virtual_episode_at(&series_id, season_num, episode_num).await?;
 
     let probe = probe_file(path).await.unwrap_or_default();
     let size_bytes = probe
@@ -436,10 +438,19 @@ async fn ensure_season(
     } else {
         format!("Season {season_num}")
     };
-    if let Some(existing) = db
-        .find_container_item(&lib.id, "Season", Some(series_id), &season_name)
-        .await?
-    {
+    // By number first (the season may have been renamed by a provider), then by name.
+    let found = match db.find_season_by_number(series_id, season_num).await? {
+        Some(season) => Some(season),
+        None => {
+            db.find_container_item(&lib.id, "Season", Some(series_id), &season_name)
+                .await?
+        }
+    };
+    if let Some(existing) = found {
+        // A missing-season placeholder becomes the real season once a file is in it.
+        if existing.is_virtual {
+            db.clear_virtual(&existing.id).await?;
+        }
         return Ok(existing.id);
     }
 

@@ -23,3 +23,6 @@ CREATE INDEX IF NOT EXISTS idx_items_is_virtual ON items(series_id, is_virtual);
 
 -- Per-library options: the order of metadata and image providers, and the disabled ones.
 ALTER TABLE libraries ADD COLUMN options_json TEXT NOT NULL DEFAULT '{}';
+
+-- Per-user: show missing-episode placeholders within seasons (off by default, as upstream).
+ALTER TABLE users ADD COLUMN display_missing_episodes INTEGER NOT NULL DEFAULT 0;

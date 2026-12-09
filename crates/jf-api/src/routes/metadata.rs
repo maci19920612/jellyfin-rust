@@ -222,6 +222,13 @@ pub async fn update_item_metadata(
 /// changed, their numbers mean other episodes).
 fn refresh_series_children(state: AppState, series_id: String) {
     tokio::spawn(async move {
+        // Missing-episode placeholders follow the new order too.
+        if let Ok(Some(series)) = state.db.get_item_by_id(&series_id).await {
+            let language = state.db.get_config("metadata_language").await.ok().flatten().unwrap_or_else(|| "en".into());
+            if let Err(e) = crate::missing::refresh_missing(&state, &series, &language).await {
+                tracing::warn!(series = %series_id, error = %e, "missing episodes not updated after an episode order change");
+            }
+        }
         let children = state
             .db
             .query_items(&ItemQuery {

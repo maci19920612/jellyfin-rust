@@ -5,7 +5,7 @@ use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::{
     ItemAccess, ItemImageRow, ItemLocks, ItemQuery, ItemRow, LibraryRow, SessionRow,
-    UserItemDataRow, UserRow,
+    UserItemDataRow, UserRow, VirtualItems,
 };
 use crate::{new_id, normalize_id};
 
@@ -882,7 +882,7 @@ impl Db {
         limit: i64,
         access: Option<&ItemAccess>,
     ) -> Result<Vec<ItemRow>, sqlx::Error> {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT i.* FROM items i WHERE 1=1");
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT i.* FROM items i WHERE i.is_virtual = 0");
         if let Some(pid) = parent_id {
             let norm = normalize_id(pid);
             qb.push(" AND (i.library_id = ")
@@ -914,7 +914,7 @@ impl Db {
         present_paths: &[String],
     ) -> Result<u64, sqlx::Error> {
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, path FROM items WHERE library_id = ? AND path IS NOT NULL")
+            sqlx::query_as("SELECT id, path FROM items WHERE library_id = ? AND path IS NOT NULL AND is_virtual = 0")
                 .bind(library_id)
                 .fetch_all(&self.pool)
                 .await?;
@@ -931,6 +931,73 @@ impl Db {
             }
         }
         Ok(removed)
+    }
+
+    // ---- Missing-episode placeholders ----
+
+    /// Deletes a series' virtual seasons and episodes; returns how many.
+    pub async fn delete_virtual_children(&self, series_id: &str) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM items WHERE series_id = ? AND is_virtual = 1")
+            .bind(normalize_id(series_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Deletes the virtual episodes at a series' season and episode number (a file now has it).
+    pub async fn delete_virtual_episode_at(&self, series_id: &str, season: i32, episode: i32) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query(
+            "DELETE FROM items WHERE series_id = ? AND item_type = 'Episode' AND is_virtual = 1
+             AND parent_index_number = ? AND index_number = ?",
+        )
+        .bind(normalize_id(series_id))
+        .bind(season)
+        .bind(episode)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Deletes a series' virtual seasons that no longer hold any episode; returns how many.
+    pub async fn delete_empty_virtual_seasons(&self, series_id: &str) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query(
+            "DELETE FROM items WHERE series_id = ? AND item_type = 'Season' AND is_virtual = 1
+             AND NOT EXISTS (SELECT 1 FROM items e WHERE e.parent_id = items.id)",
+        )
+        .bind(normalize_id(series_id))
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// A series' season by number, a real one before a virtual one.
+    pub async fn find_season_by_number(&self, series_id: &str, number: i32) -> Result<Option<ItemRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemRow>(
+            "SELECT * FROM items WHERE series_id = ? AND item_type = 'Season' AND index_number = ?
+             ORDER BY is_virtual ASC LIMIT 1",
+        )
+        .bind(normalize_id(series_id))
+        .bind(number)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Makes a placeholder a real item (a file arrived for it).
+    pub async fn clear_virtual(&self, item_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE items SET is_virtual = 0 WHERE id = ?")
+            .bind(normalize_id(item_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_user_display_missing_episodes(&self, user_id: &str, on: bool) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE users SET display_missing_episodes = ? WHERE id = ?")
+            .bind(on)
+            .bind(normalize_id(user_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     // ---- Images ----
@@ -1196,6 +1263,15 @@ pub(crate) fn push_access_filter(qb: &mut QueryBuilder<'_, Sqlite>, access: &Ite
 }
 
 fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
+    match q.virtual_items {
+        VirtualItems::Hide => {
+            qb.push(" AND i.is_virtual = 0");
+        }
+        VirtualItems::Only => {
+            qb.push(" AND i.is_virtual = 1");
+        }
+        VirtualItems::Show => {}
+    }
     if let Some(ref lib_id) = q.library_id {
         qb.push(" AND i.library_id = ")
             .push_bind(normalize_id(lib_id));

@@ -111,7 +111,7 @@ impl UserDto {
             last_activity_date: row.last_activity_date.clone(),
             configuration: UserConfigurationDto {
                 play_default_audio_track: true,
-                display_missing_episodes: false,
+                display_missing_episodes: row.display_missing_episodes,
                 subtitle_mode: "Default".to_string(),
                 enable_local_password: false,
                 ordered_views: vec![],
