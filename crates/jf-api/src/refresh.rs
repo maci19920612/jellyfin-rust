@@ -157,7 +157,7 @@ pub async fn refresh_person(state: &AppState, person_id: &str, opts: RefreshOpti
             };
             let images = state.plugins.list_images(&plugin.id, params).await.unwrap_or_default();
             let Some(image) = best_image(&images, ImageType::Primary, &language) else { continue };
-            match crate::net::fetch_public_image(&image.url).await {
+            match state.image_fetcher.fetch(&image.url).await {
                 Ok(bytes) => {
                     let dir = state.data_dir.join("people");
                     let path = dir.join(format!("person-{}.jpg", person.id));
@@ -408,7 +408,7 @@ async fn refresh_images(
         }
         for source in &sources {
             let Some(url) = online.image_url(source, kind, image_type, item, series).await else { continue };
-            match crate::net::fetch_public_image(&url).await {
+            match state.image_fetcher.fetch(&url).await {
                 Ok(bytes) => {
                     store_image(state, &item.id, image_type, &bytes).await;
                     break;
@@ -420,17 +420,50 @@ async fn refresh_images(
 }
 
 /// Writes a downloaded image where refresh has always kept them and records it.
-async fn store_image(state: &AppState, item_id: &str, image_type: ImageType, bytes: &[u8]) {
-    let dir = match image_type {
-        ImageType::Backdrop => "backdrops",
-        _ => "posters",
+/// Stores downloaded image bytes as the item's image of `image_type` (replacing it).
+pub(crate) async fn store_image(state: &AppState, item_id: &str, image_type: ImageType, bytes: &[u8]) -> bool {
+    let (dir, file) = match image_type {
+        ImageType::Backdrop => ("backdrops", format!("{item_id}.jpg")),
+        ImageType::Primary => ("posters", format!("{item_id}.jpg")),
+        other => ("posters", format!("{item_id}_{}.jpg", other.as_str().to_ascii_lowercase())),
     };
     let dir = state.data_dir.join(dir);
     let _ = tokio::fs::create_dir_all(&dir).await;
-    let path = dir.join(format!("{item_id}.jpg"));
-    if tokio::fs::write(&path, bytes).await.is_ok() {
-        let _ = state.db.upsert_item_image(item_id, image_type.as_str(), &path.to_string_lossy()).await;
+    let path = dir.join(file);
+    tokio::fs::write(&path, bytes).await.is_ok()
+        && state.db.upsert_item_image(item_id, image_type.as_str(), &path.to_string_lossy()).await.is_ok()
+}
+
+/// Every image the item's enabled image providers offer, in provider order, with the
+/// provider's name: TheMovieDb's and TVMaze's poster and backdrop, and the plugins' lists.
+pub async fn remote_images(state: &AppState, item: &ItemRow) -> Result<Vec<(String, RemoteImage)>, ApiError> {
+    let Some(kind) = ItemKind::parse(&item.item_type) else { return Ok(Vec::new()) };
+    let Some(library) = state.db.get_library(&item.library_id).await? else { return Ok(Vec::new()) };
+    let series = match &item.series_id {
+        Some(id) if kind != ItemKind::Series => state.db.get_item_by_id(id).await?,
+        _ => None,
+    };
+    let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
+    let mut online = Online::new(state, language);
+    let mut out = Vec::new();
+    for source in providers::image_sources(state, &library, kind).await {
+        match &source.id {
+            SourceId::Builtin(Builtin::Tmdb | Builtin::TvMaze) => {
+                for image_type in [ImageType::Primary, ImageType::Backdrop] {
+                    if let Some(url) = online.image_url(&source, kind, image_type, item, series.as_ref()).await {
+                        out.push((source.name.clone(), RemoteImage { image_type, url, ..Default::default() }));
+                    }
+                }
+            }
+            SourceId::Builtin(_) => {}
+            SourceId::Plugin(id) => {
+                for image in online.plugin_images(id, kind, item, series.as_ref()).await {
+                    out.push((source.name.clone(), image));
+                }
+            }
+        }
     }
+    Ok(out)
 }
 
 /// The image of `image_type` to use: the metadata language first, then images without a

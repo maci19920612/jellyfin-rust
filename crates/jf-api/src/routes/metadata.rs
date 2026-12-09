@@ -335,7 +335,11 @@ pub(crate) async fn clear_cached_visuals(state: &AppState, norm_id: &str, image_
         )
         .await;
     }
-    // Remove any cached downscaled image variants for this item
+    clear_resized_images(state, norm_id).await;
+}
+
+/// Removes the item's cached downscaled image variants.
+pub(crate) async fn clear_resized_images(state: &AppState, norm_id: &str) {
     let cache_dir = state.data_dir.join("cache").join("images");
     if let Ok(mut rd) = tokio::fs::read_dir(&cache_dir).await {
         let prefix = format!("{norm_id}_");

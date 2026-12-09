@@ -1,16 +1,17 @@
 //! Identify: search every provider for an item (`POST /Items/RemoteSearch/{Type}`) and apply
 //! the chosen match (`POST /Items/RemoteSearch/Apply/{itemId}`).
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::future::{join_all, BoxFuture, FutureExt};
 use jf_metadata::{MusicBrainzProvider, TmdbProvider};
-use jf_plugin_sdk::{ItemKind, SearchParams};
+use jf_plugin_sdk::{ImageType, ItemKind, SearchParams};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
@@ -25,10 +26,40 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// One provider's search, still running.
 type Search<'a> = BoxFuture<'a, Result<Vec<RemoteSearchResultDto>, String>>;
 
+/// How long the image picker may download a URL it offered.
+const OFFER_TTL: Duration = Duration::from_secs(60 * 60);
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/Items/RemoteSearch/Apply/{item_id}", post(apply))
         .route("/Items/RemoteSearch/{kind}", post(search))
+        .route("/Items/{item_id}/RemoteImages", get(list_remote_images))
+        .route("/Items/{item_id}/RemoteImages/Providers", get(remote_image_providers))
+        .route("/Items/{item_id}/RemoteImages/Download", post(download_remote_image))
+}
+
+/// The image URLs offered for each item in the last hour: the image picker downloads only
+/// these, so it cannot be pointed at arbitrary addresses.
+#[derive(Default)]
+pub struct OfferedImages {
+    offered: Mutex<HashMap<String, (Instant, HashSet<String>)>>,
+}
+
+impl OfferedImages {
+    pub fn offer(&self, item_id: &str, urls: impl IntoIterator<Item = String>) {
+        let mut offered = self.offered.lock().unwrap();
+        offered.retain(|_, (at, _)| at.elapsed() < OFFER_TTL);
+        let entry = offered.entry(jf_db::normalize_id(item_id)).or_insert_with(|| (Instant::now(), HashSet::new()));
+        entry.0 = Instant::now();
+        entry.1.extend(urls);
+    }
+
+    pub fn was_offered(&self, item_id: &str, url: &str) -> bool {
+        let offered = self.offered.lock().unwrap();
+        offered
+            .get(&jf_db::normalize_id(item_id))
+            .is_some_and(|(at, urls)| at.elapsed() < OFFER_TTL && urls.contains(url))
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -271,5 +302,170 @@ async fn apply(
     } else {
         return Err(ApiError::NotFound(format!("Item {item_id} not found")));
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ImageProviderInfo {
+    name: String,
+    supported_images: Vec<&'static str>,
+}
+
+/// The image types a provider can offer.
+fn supported_images(source: &Source) -> Vec<&'static str> {
+    match source.id {
+        SourceId::Builtin(Builtin::Tmdb) => vec!["Primary", "Backdrop"],
+        SourceId::Builtin(Builtin::TvMaze) => vec!["Primary"],
+        SourceId::Builtin(_) => Vec::new(),
+        SourceId::Plugin(_) => vec!["Primary", "Backdrop", "Banner", "Logo", "Art", "Thumb"],
+    }
+}
+
+/// The admin's item, with its library and kind.
+async fn picker_item(auth: &AuthUser, state: &AppState, item_id: &str) -> Result<jf_db::ItemRow, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state.get_accessible_item(&auth.user, item_id).await
+}
+
+/// The providers the item's library uses for images that can offer remote images.
+async fn remote_image_providers(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<Json<Vec<ImageProviderInfo>>, ApiError> {
+    let item = picker_item(&auth, &state, &item_id).await?;
+    let (Some(kind), Some(library)) = (ItemKind::parse(&item.item_type), state.db.get_library(&item.library_id).await?) else {
+        return Ok(Json(Vec::new()));
+    };
+    let providers = providers::image_sources(&state, &library, kind)
+        .await
+        .iter()
+        .map(|s| ImageProviderInfo { name: s.name.clone(), supported_images: supported_images(s) })
+        .filter(|p| !p.supported_images.is_empty())
+        .collect();
+    Ok(Json(providers))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteImagesQuery {
+    #[serde(default, alias = "Type")]
+    r#type: Option<String>,
+    #[serde(default, alias = "ProviderName")]
+    provider_name: Option<String>,
+    #[serde(default, alias = "IncludeAllLanguages")]
+    include_all_languages: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RemoteImageInfo {
+    provider_name: String,
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbnail_url: Option<String>,
+    #[serde(rename = "Type")]
+    image_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    community_rating: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vote_count: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RemoteImagesResult {
+    images: Vec<RemoteImageInfo>,
+    total_record_count: usize,
+    providers: Vec<String>,
+}
+
+/// The images the item's providers offer, of `Type` and from `ProviderName` when given; in the
+/// metadata language or without text unless `IncludeAllLanguages`. The URLs are remembered for
+/// the download that may follow.
+async fn list_remote_images(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(q): Query<RemoteImagesQuery>,
+) -> Result<Json<RemoteImagesResult>, ApiError> {
+    let item = picker_item(&auth, &state, &item_id).await?;
+    let wanted_type = match q.r#type.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => Some(ImageType::parse(t).ok_or_else(|| ApiError::BadRequest(format!("unknown image type {t}")))?),
+        None => None,
+    };
+    let wanted_provider = q.provider_name.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
+    let all_languages = q.include_all_languages.unwrap_or(false);
+
+    let offered = crate::refresh::remote_images(&state, &item).await?;
+    let mut providers: Vec<String> = Vec::new();
+    for (name, _) in &offered {
+        if !providers.contains(name) {
+            providers.push(name.clone());
+        }
+    }
+    let language_ok = |l: Option<&str>| match l.map(str::trim).filter(|l| !l.is_empty()) {
+        None => true,
+        Some(l) => all_languages || l.eq_ignore_ascii_case(&language) || l.split('-').next().is_some_and(|p| p.eq_ignore_ascii_case(&language)),
+    };
+    let images: Vec<RemoteImageInfo> = offered
+        .into_iter()
+        .filter(|(name, _)| wanted_provider.is_none_or(|w| w.eq_ignore_ascii_case(name)))
+        .filter(|(_, i)| wanted_type.is_none_or(|t| i.image_type == t))
+        .filter(|(_, i)| language_ok(i.language.as_deref()))
+        .map(|(name, i)| RemoteImageInfo {
+            provider_name: name,
+            url: i.url,
+            thumbnail_url: None,
+            image_type: i.image_type.as_str(),
+            language: i.language,
+            width: i.width,
+            height: i.height,
+            community_rating: i.community_rating,
+            vote_count: i.vote_count,
+        })
+        .collect();
+    state.offered_images.offer(&item.id, images.iter().map(|i| i.url.clone()));
+    Ok(Json(RemoteImagesResult { total_record_count: images.len(), images, providers }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadQuery {
+    #[serde(default, alias = "Type")]
+    r#type: String,
+    #[serde(default, alias = "ImageUrl")]
+    image_url: String,
+}
+
+/// Downloads an image the picker offered for this item in the last hour and makes it the
+/// item's image of that type.
+async fn download_remote_image(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(q): Query<DownloadQuery>,
+) -> Result<StatusCode, ApiError> {
+    let item = picker_item(&auth, &state, &item_id).await?;
+    let image_type = ImageType::parse(q.r#type.trim()).ok_or_else(|| ApiError::BadRequest(format!("unknown image type {}", q.r#type)))?;
+    let url = q.image_url.trim();
+    if !state.offered_images.was_offered(&item.id, url) {
+        return Err(ApiError::BadRequest("this image was not offered for the item".into()));
+    }
+    let bytes = state.image_fetcher.fetch(url).await?;
+    if !crate::refresh::store_image(&state, &item.id, image_type, &bytes).await {
+        return Err(ApiError::Internal(anyhow::anyhow!("the image could not be stored")));
+    }
+    crate::routes::metadata::clear_resized_images(&state, &item.id).await;
     Ok(StatusCode::NO_CONTENT)
 }

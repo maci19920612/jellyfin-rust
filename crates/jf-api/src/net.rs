@@ -72,6 +72,21 @@ pub async fn fetch_public_image(url: &str) -> Result<Vec<u8>, ApiError> {
         .ok_or_else(|| ApiError::BadGateway("the image could not be downloaded".into()))
 }
 
+/// Downloads images for the server (refresh, person photos, the image picker). The server uses
+/// [`PublicImageFetcher`]; tests can install their own.
+pub trait ImageFetcher: Send + Sync {
+    fn fetch<'a>(&'a self, url: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<u8>, ApiError>>;
+}
+
+/// Downloads with [`fetch_public_image`]: public addresses only, no redirects.
+pub struct PublicImageFetcher;
+
+impl ImageFetcher for PublicImageFetcher {
+    fn fetch<'a>(&'a self, url: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<u8>, ApiError>> {
+        Box::pin(fetch_public_image(url))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

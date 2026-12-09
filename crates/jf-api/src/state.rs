@@ -31,6 +31,10 @@ pub struct AppState {
     pub setup_token: Option<Arc<str>>,
     /// Running plugins. Starts without any; the server replaces it with a sandboxed host.
     pub plugins: jf_plugins::PluginHost,
+    /// Downloads remote images (public addresses only).
+    pub image_fetcher: Arc<dyn crate::net::ImageFetcher>,
+    /// Image URLs recently offered to admins in the image picker, the only ones it downloads.
+    pub offered_images: Arc<crate::routes::remote::OfferedImages>,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -65,6 +69,8 @@ impl AppState {
         );
         Self {
             plugins,
+            image_fetcher: Arc::new(crate::net::PublicImageFetcher),
+            offered_images: Arc::default(),
             db,
             data_dir,
             media_dir: PathBuf::from("/"),
@@ -106,6 +112,11 @@ impl AppState {
     /// Makes hardware transcodes use `device`, see [`TranscodeManager::with_hwaccel_device`].
     pub fn with_hwaccel_device(mut self, device: Option<String>) -> Self {
         self.transcode = self.transcode.with_hwaccel_device(device);
+        self
+    }
+
+    pub fn with_image_fetcher(mut self, fetcher: Arc<dyn crate::net::ImageFetcher>) -> Self {
+        self.image_fetcher = fetcher;
         self
     }
 
