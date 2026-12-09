@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use jf_model::{ChapterInfo, MediaStreamInfo};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -113,9 +114,113 @@ pub struct ItemRow {
     pub size_bytes: Option<i64>,
     pub date_created: String,
     pub date_modified: String,
+    /// `{"Tvdb": "81189", "Imdb": "tt…"}`.
+    pub provider_ids_json: String,
+    pub tags_json: String,
+    pub production_locations_json: String,
+    /// Series: `Continuing` or `Ended`.
+    pub status: Option<String>,
+    pub air_days_json: String,
+    pub air_time: Option<String>,
+    pub end_date: Option<String>,
+    /// Series: the episode order (a plugin's display order id); `None` for the provider default.
+    pub display_order: Option<String>,
+    /// A missing season or episode known from a provider, without a file.
+    pub is_virtual: bool,
+    pub airs_before_season_number: Option<i32>,
+    pub airs_before_episode_number: Option<i32>,
+    pub airs_after_season_number: Option<i32>,
+    pub tagline: Option<String>,
+}
+
+impl Default for ItemRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            parent_id: None,
+            library_id: String::new(),
+            item_type: String::new(),
+            name: String::new(),
+            sort_name: String::new(),
+            original_title: None,
+            overview: None,
+            path: None,
+            container: None,
+            production_year: None,
+            premiere_date: None,
+            index_number: None,
+            parent_index_number: None,
+            series_id: None,
+            series_name: None,
+            season_id: None,
+            album_id: None,
+            album_name: None,
+            artist_names_json: "[]".into(),
+            genres_json: "[]".into(),
+            studios_json: "[]".into(),
+            people_json: "[]".into(),
+            chapters_json: "[]".into(),
+            community_rating: None,
+            official_rating: None,
+            runtime_ticks: None,
+            media_streams_json: "[]".into(),
+            size_bytes: None,
+            date_created: String::new(),
+            date_modified: String::new(),
+            provider_ids_json: "{}".into(),
+            tags_json: "[]".into(),
+            production_locations_json: "[]".into(),
+            status: None,
+            air_days_json: "[]".into(),
+            air_time: None,
+            end_date: None,
+            display_order: None,
+            is_virtual: false,
+            airs_before_season_number: None,
+            airs_before_episode_number: None,
+            airs_after_season_number: None,
+            tagline: None,
+        }
+    }
 }
 
 impl ItemRow {
+    pub fn provider_ids(&self) -> BTreeMap<String, String> {
+        serde_json::from_str(&self.provider_ids_json).unwrap_or_default()
+    }
+    pub fn set_provider_ids(&mut self, ids: &BTreeMap<String, String>) {
+        self.provider_ids_json = serde_json::to_string(ids).unwrap_or_else(|_| "{}".into());
+    }
+    pub fn tags(&self) -> Vec<String> {
+        serde_json::from_str(&self.tags_json).unwrap_or_default()
+    }
+    pub fn air_days(&self) -> Vec<String> {
+        serde_json::from_str(&self.air_days_json).unwrap_or_default()
+    }
+    pub fn production_locations(&self) -> Vec<String> {
+        serde_json::from_str(&self.production_locations_json).unwrap_or_default()
+    }
+
+    /// Keeps what metadata providers added to `existing` (provider ids, tags, series and episode
+    /// details) when the scanner rebuilds the row from the file. Ids this row already has (from
+    /// the file name) replace existing ones with the same key.
+    pub fn keep_provider_fields(&mut self, existing: &ItemRow) {
+        let mut ids = existing.provider_ids();
+        ids.extend(self.provider_ids());
+        self.set_provider_ids(&ids);
+        self.tags_json = existing.tags_json.clone();
+        self.production_locations_json = existing.production_locations_json.clone();
+        self.status = existing.status.clone();
+        self.air_days_json = existing.air_days_json.clone();
+        self.air_time = existing.air_time.clone();
+        self.end_date = existing.end_date.clone();
+        self.display_order = existing.display_order.clone();
+        self.airs_before_season_number = existing.airs_before_season_number;
+        self.airs_before_episode_number = existing.airs_before_episode_number;
+        self.airs_after_season_number = existing.airs_after_season_number;
+        self.tagline = existing.tagline.clone();
+    }
+
     pub fn artist_names(&self) -> Vec<String> {
         serde_json::from_str(&self.artist_names_json).unwrap_or_default()
     }

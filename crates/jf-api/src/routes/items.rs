@@ -901,6 +901,7 @@ mod tests {
             size_bytes: None,
             date_created: String::new(),
             date_modified: String::new(),
+            ..Default::default()
         };
 
         let segs = derive_segments_from_chapters(&item);

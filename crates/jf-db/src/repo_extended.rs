@@ -701,6 +701,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_ids_round_trip_and_lookup() {
+        let db = connect_in_memory().await.unwrap();
+        let lib = db.create_library("Shows", "tvshows", &[]).await.unwrap();
+        let mut series = crate::ItemRow {
+            id: "series1".into(),
+            library_id: lib.id.clone(),
+            item_type: "Series".into(),
+            name: "Example Show".into(),
+            sort_name: "example show".into(),
+            status: Some("Ended".into()),
+            display_order: Some("dvd".into()),
+            ..Default::default()
+        };
+        series.set_provider_ids(&[("Tvdb".to_string(), "81189".to_string())].into());
+        db.upsert_item(&series).await.unwrap();
+        let mut other = series.clone();
+        other.id = "series2".into();
+        other.set_provider_ids(&[("Tvdb".to_string(), "1".to_string())].into());
+        db.upsert_item(&other).await.unwrap();
+
+        let found = db.find_items_by_provider_id("Series", "Tvdb", "81189").await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "series1");
+        assert_eq!(found[0].provider_ids().get("Tvdb").map(String::as_str), Some("81189"));
+        assert_eq!(found[0].status.as_deref(), Some("Ended"));
+        assert_eq!(found[0].display_order.as_deref(), Some("dvd"));
+        assert!(!found[0].is_virtual);
+        assert!(db.find_items_by_provider_id("Movie", "Tvdb", "81189").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_provider_key() {
+        let db = connect_in_memory().await.unwrap();
+        for key in ["a'b", "", "Tvdb.x", "a b"] {
+            assert!(db.find_items_by_provider_id("Series", key, "1").await.is_err(), "{key:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn sync_keeps_status_and_config() {
         let db = connect_in_memory().await.unwrap();
         let id = "445e4c3f6d7f4a46a6456ccc653077bc";

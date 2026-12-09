@@ -473,11 +473,17 @@ impl Db {
                 parent_index_number, series_id, series_name, season_id, album_id, album_name,
                 artist_names_json, genres_json, studios_json, people_json, chapters_json,
                 community_rating, official_rating, parental_rating_value, runtime_ticks,
-                media_streams_json, size_bytes, date_created, date_modified
+                media_streams_json, size_bytes, date_created, date_modified,
+                provider_ids_json, tags_json, production_locations_json, status, air_days_json,
+                air_time, end_date, display_order, is_virtual, airs_before_season_number,
+                airs_before_episode_number, airs_after_season_number, tagline
              ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?
@@ -512,7 +518,20 @@ impl Db {
                 runtime_ticks = excluded.runtime_ticks,
                 media_streams_json = excluded.media_streams_json,
                 size_bytes = excluded.size_bytes,
-                date_modified = excluded.date_modified",
+                date_modified = excluded.date_modified,
+                provider_ids_json = excluded.provider_ids_json,
+                tags_json = excluded.tags_json,
+                production_locations_json = excluded.production_locations_json,
+                status = excluded.status,
+                air_days_json = excluded.air_days_json,
+                air_time = excluded.air_time,
+                end_date = excluded.end_date,
+                display_order = excluded.display_order,
+                is_virtual = excluded.is_virtual,
+                airs_before_season_number = excluded.airs_before_season_number,
+                airs_before_episode_number = excluded.airs_before_episode_number,
+                airs_after_season_number = excluded.airs_after_season_number,
+                tagline = excluded.tagline",
         )
         .bind(&item.id)
         .bind(&item.parent_id)
@@ -550,9 +569,44 @@ impl Db {
         .bind(item.size_bytes)
         .bind(&item.date_created)
         .bind(&item.date_modified)
+        .bind(&item.provider_ids_json)
+        .bind(&item.tags_json)
+        .bind(&item.production_locations_json)
+        .bind(&item.status)
+        .bind(&item.air_days_json)
+        .bind(&item.air_time)
+        .bind(&item.end_date)
+        .bind(&item.display_order)
+        .bind(item.is_virtual)
+        .bind(item.airs_before_season_number)
+        .bind(item.airs_before_episode_number)
+        .bind(item.airs_after_season_number)
+        .bind(&item.tagline)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Items of `kind` whose provider id `key` is `value`. `key` must be letters and digits only
+    /// (it becomes part of a JSON path).
+    pub async fn find_items_by_provider_id(
+        &self,
+        kind: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Vec<ItemRow>, sqlx::Error> {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(sqlx::Error::Protocol(format!("invalid provider id key {key:?}")));
+        }
+        sqlx::query_as::<_, ItemRow>(
+            "SELECT * FROM items
+             WHERE item_type = ? AND json_extract(provider_ids_json, '$.' || ?) = ?",
+        )
+        .bind(kind)
+        .bind(key)
+        .bind(value)
+        .fetch_all(&self.pool)
+        .await
     }
 
     /// Fill `parental_rating_value` for rows that have a rating but no value yet
@@ -1232,31 +1286,9 @@ mod tests {
             item_type: item_type.into(),
             name: id.into(),
             sort_name: id.into(),
-            original_title: None,
-            overview: None,
-            path: None,
-            container: None,
-            production_year: None,
-            premiere_date: None,
-            index_number: None,
-            parent_index_number: None,
-            series_id: None,
-            series_name: None,
-            season_id: None,
-            album_id: None,
-            album_name: None,
-            artist_names_json: "[]".into(),
-            genres_json: "[]".into(),
-            studios_json: "[]".into(),
-            people_json: "[]".into(),
-            chapters_json: "[]".into(),
-            community_rating: None,
-            official_rating: None,
-            runtime_ticks: None,
-            media_streams_json: "[]".into(),
-            size_bytes: None,
             date_created: "2026-01-01T00:00:00Z".into(),
             date_modified: "2026-01-01T00:00:00Z".into(),
+            ..ItemRow::default()
         }
     }
 
@@ -1320,6 +1352,7 @@ mod tests {
             size_bytes: Some(10),
             date_created: "2020-01-01T00:00:00+00:00".into(),
             date_modified: "2020-01-01T00:00:00+00:00".into(),
+            ..ItemRow::default()
         }
     }
 

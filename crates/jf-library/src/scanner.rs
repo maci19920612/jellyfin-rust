@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::Utc;
@@ -162,7 +163,7 @@ async fn scan_movie(db: &Db, lib: &LibraryRow, root: &Path, path: &Path) -> anyh
         .unwrap_or_else(|| make_sort_name(&name));
     let now = Utc::now().to_rfc3339();
 
-    let row = ItemRow {
+    let mut row = ItemRow {
         id: id.clone(),
         parent_id: None,
         library_id: lib.id.clone(),
@@ -197,7 +198,12 @@ async fn scan_movie(db: &Db, lib: &LibraryRow, root: &Path, path: &Path) -> anyh
             .map(|i| i.date_created.clone())
             .unwrap_or_else(|| now.clone()),
         date_modified: now,
+        ..Default::default()
     };
+    row.set_provider_ids(&ids_from_names(&[path.parent(), Some(path)]));
+    if let Some(existing) = &existing {
+        row.keep_provider_fields(existing);
+    }
 
     let locks = stored_locks(db, existing.as_ref()).await?;
     let row = merge_scanned(existing.as_ref(), row, guessed, &locks);
@@ -289,7 +295,7 @@ async fn scan_episode(
         .unwrap_or_else(|| format!("Episode {episode_num}"));
     let now = Utc::now().to_rfc3339();
 
-    let row = ItemRow {
+    let mut row = ItemRow {
         id: id.clone(),
         parent_id: Some(season_id.clone()),
         library_id: lib.id.clone(),
@@ -324,13 +330,28 @@ async fn scan_episode(
             .map(|i| i.date_created.clone())
             .unwrap_or_else(|| now.clone()),
         date_modified: now,
+        ..Default::default()
     };
+    row.set_provider_ids(&ids_from_names(&[Some(path)]));
+    if let Some(existing) = &existing {
+        row.keep_provider_fields(existing);
+    }
 
     let locks = stored_locks(db, existing.as_ref()).await?;
     let row = merge_scanned(existing.as_ref(), row, guessed, &locks);
     db.upsert_item(&row).await?;
     attach_images(db, &id, path, None, locks.is_locked).await?;
     Ok(series_dir_path.map(|d| d.to_string_lossy().to_string()))
+}
+
+/// Provider ids written in these file or folder names (`[tvdbid-123]`, `{imdb-tt…}`); later
+/// names win.
+fn ids_from_names(paths: &[Option<&Path>]) -> BTreeMap<String, String> {
+    let mut ids = BTreeMap::new();
+    for name in paths.iter().flatten().filter_map(|p| p.file_name()?.to_str()) {
+        ids.extend(jf_naming::parse_provider_ids(name));
+    }
+    ids
 }
 
 async fn ensure_series(
@@ -356,7 +377,7 @@ async fn ensure_series(
     let id = new_id();
     let now = Utc::now().to_rfc3339();
     let display_name = nfo.title.unwrap_or_else(|| series_name.to_string());
-    let row = ItemRow {
+    let mut row = ItemRow {
         id: id.clone(),
         parent_id: None,
         library_id: lib.id.clone(),
@@ -392,7 +413,9 @@ async fn ensure_series(
         size_bytes: None,
         date_created: now.clone(),
         date_modified: now,
+        ..Default::default()
     };
+    row.set_provider_ids(&ids_from_names(&[series_dir]));
     db.upsert_item(&row).await?;
     if let Some(dir) = series_dir {
         attach_dir_images(db, &id, dir).await?;
@@ -454,6 +477,7 @@ async fn ensure_season(
         size_bytes: None,
         date_created: now.clone(),
         date_modified: now,
+        ..Default::default()
     };
     db.upsert_item(&row).await?;
     if let Some(dir) = season_dir {
@@ -539,7 +563,7 @@ async fn scan_audio_track(
     });
     let now = Utc::now().to_rfc3339();
 
-    let row = ItemRow {
+    let mut row = ItemRow {
         id: id.clone(),
         parent_id: Some(album_id.clone()),
         library_id: lib.id.clone(),
@@ -574,7 +598,11 @@ async fn scan_audio_track(
             .map(|i| i.date_created.clone())
             .unwrap_or_else(|| now.clone()),
         date_modified: now,
+        ..Default::default()
     };
+    if let Some(existing) = &existing {
+        row.keep_provider_fields(existing);
+    }
 
     let locks = stored_locks(db, existing.as_ref()).await?;
     let row = merge_scanned(existing.as_ref(), row, guessed, &locks);
@@ -630,6 +658,7 @@ async fn ensure_artist(db: &Db, lib: &LibraryRow, artist_name: &str) -> anyhow::
         size_bytes: None,
         date_created: now.clone(),
         date_modified: now,
+        ..Default::default()
     };
     db.upsert_item(&row).await?;
     Ok(id)
@@ -684,6 +713,7 @@ async fn ensure_album(
         size_bytes: None,
         date_created: now.clone(),
         date_modified: now,
+        ..Default::default()
     };
     db.upsert_item(&row).await?;
     if let Some(dir) = album_dir {
@@ -848,6 +878,52 @@ mod tests {
 
         scan_library(&db, &lib).await.unwrap();
         assert!(db.get_item_image(&item.id, "Primary").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scan_stores_provider_ids_from_names() {
+        let db = connect_in_memory().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-ids-test-{}", new_id()));
+        let season = dir.join("shows").join("Show [tvdbid-123]").join("Season 01");
+        let movie_dir = dir.join("movies").join("Example Movie (2008) [tmdbid-55]");
+        std::fs::create_dir_all(&season).unwrap();
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        std::fs::write(season.join("Show - S01E01.mkv"), b"dummy").unwrap();
+        let movie_path = movie_dir.join("Example Movie (2008) {imdb-tt0000001}.mkv");
+        std::fs::write(&movie_path, b"dummy").unwrap();
+
+        let shows = db
+            .create_library("Shows", "tvshows", &[dir.join("shows").to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &shows).await.unwrap();
+        let series = db.find_items_by_provider_id("Series", "Tvdb", "123").await.unwrap();
+        assert_eq!(series.len(), 1, "series ids from the folder name");
+
+        let movies = db
+            .create_library("Movies", "movies", &[dir.join("movies").to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &movies).await.unwrap();
+        let movie = db.get_item_by_path(&movie_path.to_string_lossy()).await.unwrap().unwrap();
+        let ids = movie.provider_ids();
+        assert_eq!(ids.get("Tmdb").map(String::as_str), Some("55"), "{ids:?}");
+        assert_eq!(ids.get("Imdb").map(String::as_str), Some("tt0000001"), "{ids:?}");
+
+        // Ids and fields a metadata provider added survive a rescan.
+        let mut enriched = movie.clone();
+        let mut more = enriched.provider_ids();
+        more.insert("Tvdb".into(), "9".into());
+        enriched.set_provider_ids(&more);
+        enriched.tagline = Some("A tagline".into());
+        db.upsert_item(&enriched).await.unwrap();
+        scan_library(&db, &movies).await.unwrap();
+        let again = db.get_item_by_path(&movie_path.to_string_lossy()).await.unwrap().unwrap();
+        assert_eq!(again.provider_ids().get("Tvdb").map(String::as_str), Some("9"));
+        assert_eq!(again.provider_ids().get("Tmdb").map(String::as_str), Some("55"));
+        assert_eq!(again.tagline.as_deref(), Some("A tagline"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

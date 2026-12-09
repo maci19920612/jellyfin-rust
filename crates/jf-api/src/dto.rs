@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use jf_db::{
     ChapterInfo, ItemImageRow, ItemRow, LibraryRow, MediaStreamInfo, SessionRow, UserItemDataRow,
@@ -369,6 +369,47 @@ pub struct BaseItemDto {
     /// Upstream `MetadataField` names of locked fields (single-item responses only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked_fields: Option<Vec<String>>,
+    /// Always present (`{}` without ids): Jellyfin clients expect the object.
+    #[serde(default)]
+    pub provider_ids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub production_locations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub air_days: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_order: Option<String>,
+    /// `FileSystem`, or `Virtual` for a missing season or episode.
+    #[serde(default)]
+    pub location_type: String,
+    /// `true` for a missing (virtual) episode; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_missing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airs_before_season_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airs_before_episode_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airs_after_season_number: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taglines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_urls: Vec<ExternalUrlDto>,
+}
+
+/// A link to the item on another site, such as its TheTVDB page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExternalUrlDto {
+    pub name: String,
+    pub url: String,
 }
 
 impl BaseItemDto {
@@ -458,6 +499,21 @@ impl BaseItemDto {
             media_streams: parsed_streams,
             lock_data: None,
             locked_fields: None,
+            provider_ids: row.provider_ids(),
+            tags: row.tags(),
+            production_locations: row.production_locations(),
+            status: row.status.clone(),
+            air_days: row.air_days(),
+            air_time: row.air_time.clone(),
+            end_date: row.end_date.clone(),
+            display_order: row.display_order.clone(),
+            location_type: if row.is_virtual { "Virtual" } else { "FileSystem" }.to_string(),
+            is_missing: (row.is_virtual && row.item_type == "Episode").then_some(true),
+            airs_before_season_number: row.airs_before_season_number,
+            airs_before_episode_number: row.airs_before_episode_number,
+            airs_after_season_number: row.airs_after_season_number,
+            taglines: row.tagline.iter().cloned().collect(),
+            external_urls: Vec::new(),
         }
     }
 
@@ -509,6 +565,21 @@ impl BaseItemDto {
             media_streams: vec![],
             lock_data: None,
             locked_fields: None,
+            provider_ids: BTreeMap::new(),
+            tags: vec![],
+            production_locations: vec![],
+            status: None,
+            air_days: vec![],
+            air_time: None,
+            end_date: None,
+            display_order: None,
+            location_type: "FileSystem".to_string(),
+            is_missing: None,
+            airs_before_season_number: None,
+            airs_before_episode_number: None,
+            airs_after_season_number: None,
+            taglines: vec![],
+            external_urls: vec![],
         }
     }
 }
@@ -616,4 +687,53 @@ fn image_file_tag(path: &str) -> String {
         return stable_tag_hash(&format!("{path}:{len}:{mtime}"));
     }
     stable_tag_hash(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(item_type: &str) -> ItemRow {
+        ItemRow {
+            id: "i1".into(),
+            library_id: "l1".into(),
+            item_type: item_type.into(),
+            name: "Example".into(),
+            sort_name: "example".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dto_exposes_provider_ids_and_location_type() {
+        let mut series = row("Series");
+        series.set_provider_ids(&[("Tvdb".to_string(), "81189".to_string())].into());
+        series.status = Some("Continuing".into());
+        series.air_days_json = r#"["Sunday"]"#.into();
+        series.tagline = Some("A line".into());
+        series.display_order = Some("dvd".into());
+        let v = serde_json::to_value(BaseItemDto::from_item(&series, "s", None, None, false)).unwrap();
+        assert_eq!(v["ProviderIds"]["Tvdb"], "81189");
+        assert_eq!(v["LocationType"], "FileSystem");
+        assert!(v.get("IsMissing").is_none());
+        assert_eq!(v["Status"], "Continuing");
+        assert_eq!(v["AirDays"][0], "Sunday");
+        assert_eq!(v["Taglines"][0], "A line");
+        assert_eq!(v["DisplayOrder"], "dvd");
+        assert!(v.get("ExternalUrls").is_none(), "empty links are skipped");
+
+        // Jellyfin clients expect the object even without ids.
+        let v = serde_json::to_value(BaseItemDto::from_item(&row("Movie"), "s", None, None, false)).unwrap();
+        assert_eq!(v["ProviderIds"], serde_json::json!({}));
+        assert!(v.get("Taglines").is_none());
+
+        let mut missing = row("Episode");
+        missing.is_virtual = true;
+        missing.airs_before_season_number = Some(2);
+        let v = serde_json::to_value(BaseItemDto::from_item(&missing, "s", None, None, false)).unwrap();
+        assert_eq!(v["LocationType"], "Virtual");
+        assert_eq!(v["IsMissing"], true);
+        assert_eq!(v["AirsBeforeSeasonNumber"], 2);
+        assert!(v.get("MediaSources").is_none(), "a virtual episode has nothing to play");
+    }
 }
