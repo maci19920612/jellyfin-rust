@@ -463,6 +463,7 @@ pub struct MovieExtended {
     pub status: Option<Status>,
     pub original_country: Option<String>,
     pub original_language: Option<String>,
+    #[serde(rename = "first_release", alias = "firstRelease")]
     pub first_release: Option<Release>,
     #[serde(deserialize_with = "nullable")]
     pub releases: Vec<Release>,
@@ -484,6 +485,8 @@ pub struct MovieExtended {
     pub aliases: Vec<Alias>,
     #[serde(deserialize_with = "nullable")]
     pub production_countries: Vec<ProductionCountry>,
+    #[serde(deserialize_with = "nullable")]
+    pub lists: Vec<ListRef>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

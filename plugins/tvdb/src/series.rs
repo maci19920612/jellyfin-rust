@@ -68,17 +68,18 @@ pub fn rank_results(rt: &Runtime, results: Vec<SearchResult>, name: &str, year: 
     out.into_iter().map(|(_, _, r, remote)| (r, remote)).collect()
 }
 
-/// The series' TheTVDB id: from its ids, from its IMDb, Zap2It or TheMovieDb id, or the best
-/// name match.
-pub async fn find_series_id(rt: &Runtime, lookup: &Lookup) -> Result<Option<i64>, TvdbError> {
-    if let Some(id) = tvdb_id(&lookup.provider_ids) {
-        return Ok(Some(id));
-    }
+/// The TheTVDB id behind the item's IMDb, Zap2It or TheMovieDb id (in that order), through
+/// TheTVDB's remote id search; `pick` takes the id of the right kind from an answer.
+pub async fn find_by_remote_id(
+    rt: &Runtime,
+    ids: &ProviderIds,
+    pick: fn(&crate::model::RemoteIdResult) -> Option<i64>,
+) -> Result<Option<i64>, TvdbError> {
     for key in ["Imdb", "Zap2It", "Tmdb"] {
-        if let Some(remote) = lookup.provider_ids.get(key).filter(|v| !v.is_empty()) {
+        if let Some(remote) = ids.get(key).filter(|v| !v.is_empty()) {
             match rt.tvdb.search_remote_id(remote).await {
                 Ok(found) => {
-                    if let Some(id) = found.iter().find_map(|r| r.series.as_ref().map(|s| s.id)).filter(|id| *id > 0) {
+                    if let Some(id) = found.iter().find_map(pick).filter(|id| *id > 0) {
                         return Ok(Some(id));
                     }
                 }
@@ -87,13 +88,30 @@ pub async fn find_series_id(rt: &Runtime, lookup: &Lookup) -> Result<Option<i64>
             }
         }
     }
+    Ok(None)
+}
+
+/// The id of the best name match of `kind` (`series`, `movie`).
+pub async fn find_by_name(rt: &Runtime, lookup: &Lookup, kind: &str) -> Result<Option<i64>, TvdbError> {
     let (name, parsed_year) = split_year(&lookup.name);
     if name.is_empty() {
         return Ok(None);
     }
-    let results = search_by_name(rt, &name, "series").await?;
+    let results = search_by_name(rt, &name, kind).await?;
     let ranked = rank_results(rt, results, &name, lookup.year.or(parsed_year));
     Ok(ranked.first().and_then(|(r, _)| r.tvdb_id.parse().ok()))
+}
+
+/// The series' TheTVDB id: from its ids, from its IMDb, Zap2It or TheMovieDb id, or the best
+/// name match.
+pub async fn find_series_id(rt: &Runtime, lookup: &Lookup) -> Result<Option<i64>, TvdbError> {
+    if let Some(id) = tvdb_id(&lookup.provider_ids) {
+        return Ok(Some(id));
+    }
+    if let Some(id) = find_by_remote_id(rt, &lookup.provider_ids, |r| r.series.as_ref().map(|s| s.id)).await? {
+        return Ok(Some(id));
+    }
+    find_by_name(rt, lookup, "series").await
 }
 
 pub async fn search(rt: &Runtime, params: &SearchParams) -> Result<Vec<RemoteSearchResult>, TvdbError> {
@@ -134,7 +152,7 @@ pub async fn metadata(rt: &Runtime, lookup: &Lookup) -> Result<Option<ItemMetada
 }
 
 /// The country's name from TheTVDB's country list.
-async fn country_name(rt: &Runtime, id: Option<&str>) -> Option<String> {
+pub async fn country_name(rt: &Runtime, id: Option<&str>) -> Option<String> {
     let id = id.filter(|c| !c.trim().is_empty())?;
     let countries = rt.tvdb.countries().await.ok()?;
     countries.into_iter().find(|c| c.id.eq_ignore_ascii_case(id)).and_then(|c| c.name)

@@ -3,8 +3,11 @@
 
 pub mod cache;
 pub mod client;
+pub mod episode;
 pub mod lang;
 pub mod model;
+pub mod movie;
+pub mod people;
 pub mod plugin;
 pub mod season;
 pub mod series;

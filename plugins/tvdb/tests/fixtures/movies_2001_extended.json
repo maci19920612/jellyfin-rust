@@ -1,0 +1,27 @@
+{
+  "id": 2001, "name": "Synthetic Movie", "slug": "synthetic-movie", "year": "2008", "runtime": 101,
+  "image": "https://artworks.example.invalid/movies/2001/poster.jpg",
+  "originalCountry": "usa", "originalLanguage": "eng",
+  "first_release": { "country": "usa", "date": "2008-05-01" },
+  "genres": [ { "name": "Science Fiction" } ],
+  "companies": { "studio": [ { "id": 70, "name": "Example Studios" } ], "network": null, "production": [ { "id": 71, "name": "Example Productions" } ] },
+  "contentRatings": [ { "name": "PG-13", "country": "usa" } ],
+  "remoteIds": [
+    { "id": "tt0000002", "type": 2, "sourceName": "IMDB" },
+    { "id": "6001", "type": 12, "sourceName": "TheMovieDB.com" },
+    { "id": "MV000001", "type": 4, "sourceName": "Zap2It" }
+  ],
+  "characters": [
+    { "id": 1, "name": "Doctor Sample", "personName": "Ada Example", "peopleId": 3001, "peopleType": "Actor", "sort": 1,
+      "personImgURL": "https://artworks.example.invalid/person/3001.jpg" },
+    { "id": 2, "personName": "Cleo Director", "peopleId": 3003, "peopleType": "Director" },
+    { "id": 3, "personName": "Dan Writer", "peopleId": 3004, "peopleType": "Writer" },
+    { "id": 4, "personName": "Frank Producer", "peopleId": 3007, "peopleType": "Producer" },
+    { "id": 5, "personName": "Gus Composer", "peopleId": 3008, "peopleType": "Composer" }
+  ],
+  "translations": {
+    "nameTranslations": [ { "language": "eng", "name": "Synthetic Movie" } ],
+    "overviewTranslations": [ { "language": "eng", "overview": "A film invented for tests." } ]
+  },
+  "lists": [ { "id": 880, "name": "Synthetic Collection", "isOfficial": true }, { "id": 881, "isOfficial": false } ]
+}

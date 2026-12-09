@@ -1,0 +1,3 @@
+{ "id": 21000, "seriesId": 1001, "name": "A Holiday Special", "aired": "2002-12-24", "seasonNumber": 0, "number": 1,
+  "airsBeforeSeason": 2, "airsBeforeEpisode": 1, "runtime": 30,
+  "translations": { "nameTranslations": [ { "language": "eng", "name": "A Holiday Special" } ], "overviewTranslations": [] } }
