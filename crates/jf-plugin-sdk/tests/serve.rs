@@ -143,13 +143,56 @@ async fn malformed_line_gets_parse_error_and_loop_continues() {
 
 #[tokio::test]
 async fn client_fails_pending_requests_when_the_peer_closes() {
-    let h = harness(Echo::default());
-    let pending = h.client.request::<GetResult>(methods::METADATA_GET, get("x", 5000), None);
-    let closer = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        h.client.notify(methods::EXIT, Value::Null).await.unwrap();
+    let (client_io, peer_io) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(client_io);
+    let (client, _reader) = jf_plugin_sdk::client::RpcClient::spawn(read, write, Arc::new(|_, _| {}));
+    let pending = client.request::<GetResult>(methods::METADATA_GET, get("x", 0), None);
+    let peer_dies = async {
+        let mut peer = tokio::io::BufReader::new(peer_io);
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut peer, &mut line).await.unwrap();
+        assert!(line.contains("metadata.get"));
+        drop(peer); // the plugin goes away without answering
     };
-    let (r, ()) = tokio::join!(pending, closer);
+    let (r, ()) = tokio::join!(pending, peer_dies);
     assert!(matches!(r, Err(ClientError::Closed)), "{r:?}");
-    assert!(h.client.is_closed());
+    assert!(client.is_closed());
+}
+
+/// Runs `serve_on` over `input` (whole lines) and returns the answers it wrote, by id.
+async fn serve_lines(input: &str) -> std::collections::BTreeMap<i64, Value> {
+    let (plugin_out, mut host_in) = tokio::io::duplex(1 << 16);
+    let reader = std::io::Cursor::new(input.as_bytes().to_vec());
+    let served = tokio::spawn(jf_plugin_sdk::serve::serve_on(Arc::new(Echo::default()), reader, plugin_out));
+    let mut written = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut host_in, &mut written).await.unwrap();
+    served.await.unwrap().unwrap();
+    written
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .map(|v| (v["id"].as_i64().unwrap(), v))
+        .collect()
+}
+
+#[tokio::test]
+async fn requests_in_flight_at_end_of_input_are_answered() {
+    let answers = serve_lines(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"metadata.get","params":{"kind":"Series","lookup":{"name":"Slow","indexNumber":50}}}"#, "\n",
+    ))
+    .await;
+    assert_eq!(answers[&1]["result"]["ready"], true);
+    assert_eq!(answers[&2]["result"]["item"]["name"], "Slow");
+}
+
+#[tokio::test]
+async fn exit_answers_what_is_ready_and_cancels_the_rest() {
+    let answers = serve_lines(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#, "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"metadata.get","params":{"kind":"Series","lookup":{"name":"Hang","indexNumber":60000}}}"#, "\n",
+        r#"{"jsonrpc":"2.0","method":"exit"}"#, "\n",
+    ))
+    .await;
+    assert_eq!(answers[&1]["result"]["ready"], true, "{answers:?}");
+    assert_eq!(answers[&2]["error"]["code"], error_codes::REQUEST_CANCELLED, "{answers:?}");
 }

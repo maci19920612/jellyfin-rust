@@ -172,6 +172,11 @@ where
             }
             Message::Notification { method, params } => {
                 if method == methods::EXIT {
+                    // Stop now: cancel what is still running; answers already computed (and the
+                    // "cancelled" answers) are still written below.
+                    for token in tokens.lock().unwrap().values() {
+                        token.cancel();
+                    }
                     break Ok(());
                 }
                 if method == methods::CANCEL
@@ -185,7 +190,13 @@ where
         }
         while requests.try_join_next().is_some() {}
     };
-    requests.abort_all();
+    if result.is_err() {
+        // Reading failed: nobody is listening any more.
+        requests.abort_all();
+    }
+    // At the end of input (and after `exit`), finish the requests in flight, so a plugin driven
+    // by `printf '...' | ./plugin` answers everything it was asked.
+    while requests.join_next().await.is_some() {}
     drop(out);
     let written = writer_task.await.unwrap_or(Ok(()));
     result.and(written)
