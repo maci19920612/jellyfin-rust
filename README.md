@@ -141,7 +141,8 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--data-dir <path>` | `JF_DATA_DIR` | `data_dir` | `./app_data` (`/config` in Docker) | Writable `appData` directory for SQLite DB, image resize cache, thumbnails, metadata, plugins, and transcodes |
 | `--media-dir <path>` | `JF_MEDIA_DIR` | `media_dir` | `~/Downloads` (fallback `./media`, `/media` in Docker) | Read-only root directory exposed to the library Directory Chooser; all library paths are strictly confined inside this directory |
 | `--web-dir <path>` | `JF_WEB_DIR` | `web_dir` | Auto-detected `crates/jf-web/dist` | Directory containing the compiled Trunk WASM frontend |
-| `--hwaccel <mode>` | `JF_HWACCEL` | `hwaccel` | `none` (`videotoolbox` in `start.sh`) | Hardware video encoder backend: `none` (`libx264`), `videotoolbox` (macOS), `vaapi` (Linux Intel/AMD), `nvenc` (NVIDIA), `qsv` (Intel Quick Sync) |
+| `--hwaccel <mode>` | `JF_HWACCEL` | `hwaccel` | `none` (`videotoolbox` in `start.sh`) | Hardware transcoding backend: `none` (`libx264`), `videotoolbox` (macOS), `vaapi` (Linux Intel/AMD), `nvenc` (NVIDIA), `qsv` (Intel Quick Sync). Checked at startup, see *Hardware transcoding* below. An unknown value is logged at ERROR and means `none` |
+| `--hwaccel-device <device>` | `JF_HWACCEL_DEVICE` | `hwaccel_device` | *(the backend's first device)* | GPU for hardware transcoding: a DRM render node for `vaapi` and `qsv` (`/dev/dri/renderD129`, or a stable name such as `/dev/dri/by-path/pci-0000:00:02.0-render`), a CUDA device index for `nvenc` (`1`). Ignored, with a WARN, for `videotoolbox` and `none` |
 | `--tmdb-api-key <key>` | `JF_TMDB_API_KEY` | `tmdb_api_key` | *(none)* | Optional TMDB API key for online movie/show metadata lookups |
 | `--enable-dlna` | `JF_ENABLE_DLNA` | `enable_dlna` | `false` | Enable DLNA/UPnP SSDP responder (UDP `1900`) and `/dlna/*` HTTP endpoints |
 | `--trusted-proxies <list>` | `JF_TRUSTED_PROXIES` | `trusted_proxies` | *(empty; loopback is always trusted)* | Comma-separated IPs or CIDRs (IPv4/IPv6) of reverse proxies whose `X-Forwarded-For` header is trusted for client-IP detection. Invalid entries abort startup |
@@ -162,6 +163,7 @@ data_dir = "./app_data"
 media_dir = "/mnt/media"
 web_dir = "./crates/jf-web/dist"
 hwaccel = "none"
+# hwaccel_device = "/dev/dri/by-path/pci-0000:00:02.0-render"
 enable_dlna = false
 # tmdb_api_key = "your-tmdb-api-key"
 # List each proxy's exact address, not a range: any host inside a listed range can claim
