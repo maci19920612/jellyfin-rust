@@ -16,6 +16,7 @@ pub struct PersonPageProps {
     pub name: String,
     pub on_navigate: Callback<Route>,
     pub on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
+    pub on_toast: Callback<String>,
 }
 
 const MONTHS: [&str; 12] = [
@@ -52,18 +53,29 @@ pub fn life_lines(person: &BaseItemDto) -> Vec<String> {
     out
 }
 
+/// The admin dialog open on a person page.
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    None,
+    Identify,
+    Images,
+}
+
 #[function_component(PersonPage)]
 pub fn person_page(props: &PersonPageProps) -> Html {
     let person = use_state(|| None::<BaseItemDto>);
     let items = use_state(Vec::<BaseItemDto>::new);
     let error = use_state(|| None::<String>);
+    let dialog = use_state(|| Dialog::None);
+    // Bumped after an admin changed the person, to load them again.
+    let reload = use_state(|| 0u32);
 
     {
         let auth = props.auth.clone();
         let person = person.clone();
         let items = items.clone();
         let error = error.clone();
-        use_effect_with(props.name.clone(), move |name| {
+        use_effect_with((props.name.clone(), *reload), move |(name, _)| {
             let name = name.clone();
             spawn_local(async move {
                 match api::fetch_person(&auth, &name).await {
@@ -139,8 +151,62 @@ pub fn person_page(props: &PersonPageProps) -> Html {
                             html! { <div class="jf-meta-table">{render_links(&p.external_urls)}</div> }
                         }
                     }
+                    if props.auth.user.policy.is_administrator {
+                        <div class="jf-person-actions">
+                            <button type="button" class="jf-btn-secondary" onclick={{
+                                let dialog = dialog.clone();
+                                Callback::from(move |_| dialog.set(Dialog::Identify))
+                            }}>{icons::search(16)}{" Identify"}</button>
+                            <button type="button" class="jf-btn-secondary" onclick={{
+                                let dialog = dialog.clone();
+                                Callback::from(move |_| dialog.set(Dialog::Images))
+                            }}>{icons::image_icon(16)}{" Edit images"}</button>
+                        </div>
+                    }
                 </div>
             </div>
+            {
+                match *dialog {
+                    Dialog::None => html! {},
+                    Dialog::Identify => {
+                        let close = dialog.clone();
+                        let (done, reload) = (dialog.clone(), reload.clone());
+                        html! {
+                            <crate::identify::IdentifyDialog
+                                auth={props.auth.clone()}
+                                item_id={p.id.clone()}
+                                item_type="Person"
+                                name={p.name.clone()}
+                                year={None::<i32>}
+                                provider_ids={p.provider_ids.clone()}
+                                on_close={Callback::from(move |_| close.set(Dialog::None))}
+                                on_applied={Callback::from(move |_| {
+                                    done.set(Dialog::None);
+                                    reload.set(*reload + 1);
+                                })}
+                                on_toast={props.on_toast.clone()}
+                            />
+                        }
+                    }
+                    Dialog::Images => {
+                        let close = dialog.clone();
+                        let (done, reload) = (dialog.clone(), reload.clone());
+                        html! {
+                            <crate::image_picker::RemoteImagePicker
+                                auth={props.auth.clone()}
+                                item_id={p.id.clone()}
+                                image_type="Primary"
+                                on_close={Callback::from(move |_| close.set(Dialog::None))}
+                                on_downloaded={Callback::from(move |_| {
+                                    done.set(Dialog::None);
+                                    reload.set(*reload + 1);
+                                })}
+                                on_toast={props.on_toast.clone()}
+                            />
+                        }
+                    }
+                }
+            }
             {
                 if items.is_empty() {
                     html! {}

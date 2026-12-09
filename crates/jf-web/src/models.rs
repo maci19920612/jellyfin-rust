@@ -404,6 +404,60 @@ pub fn provider_ids_payload(
     out
 }
 
+/// A match from a provider's search (Identify).
+#[derive(Debug, Clone, Deserialize, serde::Serialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RemoteSearchResult {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub production_year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premiere_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub provider_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub search_provider_name: String,
+}
+
+/// An image a provider offers (image picker).
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RemoteImageInfo {
+    #[serde(default)]
+    pub provider_name: String,
+    pub url: String,
+    #[serde(rename = "Type", default)]
+    pub image_type: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RemoteImagesResult {
+    #[serde(default)]
+    pub images: Vec<RemoteImageInfo>,
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ImageProviderInfo {
+    pub name: String,
+    #[serde(default)]
+    pub supported_images: Vec<String>,
+}
+
 /// A link to the item on another site.
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]

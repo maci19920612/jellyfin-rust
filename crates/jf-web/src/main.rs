@@ -3,6 +3,8 @@ mod app;
 mod cast;
 mod dashboard;
 mod icons;
+mod identify;
+mod image_picker;
 mod library_providers;
 mod models;
 mod person;

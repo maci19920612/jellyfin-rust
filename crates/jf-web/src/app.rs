@@ -545,6 +545,7 @@ pub fn app() -> Html {
                                 name={name}
                                 on_navigate={on_navigate.clone()}
                                 on_play={on_play.clone()}
+                                on_toast={show_toast.clone()}
                             />
                         }
                     }
@@ -1662,6 +1663,9 @@ enum DetailModal {
     EditImages,
     MediaInfo,
     ConfirmDelete,
+    Identify,
+    /// The remote image picker, for the type chosen in Edit Images.
+    ImagePicker,
 }
 
 #[derive(Properties, PartialEq)]
@@ -2132,6 +2136,9 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     let auth_edit = props.auth.clone();
                                                     let more_open_img = more_open.clone();
                                                     let modal_img = modal.clone();
+                                                    let more_open_identify = more_open.clone();
+                                                    let modal_identify = modal.clone();
+                                                    let can_identify = matches!(cur.item_type.as_str(), "Series" | "Movie");
                                                     let more_open_ref = more_open.clone();
                                                     let modal_ref = modal.clone();
                                                     html! {
@@ -2165,6 +2172,15 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     });
                                                                 })}
                                                             >{icons::edit(18)}<span>{"Edit metadata"}</span></button>
+                                                            if can_identify {
+                                                                <button
+                                                                    class="jf-menu-item"
+                                                                    onclick={Callback::from(move |_| {
+                                                                        more_open_identify.set(false);
+                                                                        modal_identify.set(DetailModal::Identify);
+                                                                    })}
+                                                                >{icons::search(18)}<span>{"Identify"}</span></button>
+                                                            }
                                                             <button
                                                                 class="jf-menu-item"
                                                                 onclick={Callback::from(move |_| {
@@ -2518,6 +2534,12 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 </select>
                                             </div>
                                             <div class="jf-field">
+                                                <button type="button" class="jf-btn-secondary" onclick={{
+                                                    let modal = modal.clone();
+                                                    Callback::from(move |_| modal.set(DetailModal::ImagePicker))
+                                                }}>{icons::search(16)}{" Search providers for images"}</button>
+                                            </div>
+                                            <div class="jf-field">
                                                 <label>{"Set Image from URL"}</label>
                                                 <input
                                                     class="jf-input"
@@ -2611,6 +2633,47 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             </div>
                                         </div>
                                     </div>
+                                }
+                            }
+                            DetailModal::Identify => {
+                                let close = modal.clone();
+                                let applied = (modal.clone(), reload_tick.clone(), img_bust.clone());
+                                html! {
+                                    <crate::identify::IdentifyDialog
+                                        auth={props.auth.clone()}
+                                        item_id={cur.id.clone()}
+                                        item_type={cur.item_type.clone()}
+                                        name={cur.name.clone()}
+                                        year={cur.production_year}
+                                        provider_ids={cur.provider_ids.clone()}
+                                        on_close={Callback::from(move |_| close.set(DetailModal::None))}
+                                        on_applied={Callback::from(move |_| {
+                                            let (modal, reload_tick, img_bust) = &applied;
+                                            img_bust.set(**img_bust + 1);
+                                            reload_tick.set(**reload_tick + 1);
+                                            modal.set(DetailModal::None);
+                                        })}
+                                        on_toast={props.on_toast.clone()}
+                                    />
+                                }
+                            }
+                            DetailModal::ImagePicker => {
+                                let close = modal.clone();
+                                let done = (modal.clone(), reload_tick.clone(), img_bust.clone());
+                                html! {
+                                    <crate::image_picker::RemoteImagePicker
+                                        auth={props.auth.clone()}
+                                        item_id={cur.id.clone()}
+                                        image_type={(*img_type_select).clone()}
+                                        on_close={Callback::from(move |_| close.set(DetailModal::EditImages))}
+                                        on_downloaded={Callback::from(move |_| {
+                                            let (modal, reload_tick, img_bust) = &done;
+                                            img_bust.set(**img_bust + 1);
+                                            reload_tick.set(**reload_tick + 1);
+                                            modal.set(DetailModal::None);
+                                        })}
+                                        on_toast={props.on_toast.clone()}
+                                    />
                                 }
                             }
                             DetailModal::MediaInfo => {
