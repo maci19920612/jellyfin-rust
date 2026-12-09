@@ -36,6 +36,10 @@ impl Runtime {
     }
 }
 
+fn not_found_is_empty<T: Default>(e: TvdbError) -> Result<T, TvdbError> {
+    if e == TvdbError::NotFound { Ok(T::default()) } else { Err(e) }
+}
+
 #[derive(Default)]
 pub struct TvdbPlugin {
     runtime: RwLock<Option<Arc<Runtime>>>,
@@ -90,8 +94,27 @@ impl Plugin for TvdbPlugin {
         }
     }
 
-    async fn get_metadata(&self, _params: GetParams, _ctx: Context) -> Result<GetResult, RpcError> {
-        let _rt = self.runtime()?;
-        Ok(GetResult { item: None })
+    async fn search(&self, params: SearchParams, _ctx: Context) -> Result<Vec<RemoteSearchResult>, RpcError> {
+        let rt = self.runtime()?;
+        let found = match params.kind {
+            ItemKind::Series => crate::series::search(&rt, &params).await,
+            _ => Ok(Vec::new()),
+        };
+        found.or_else(not_found_is_empty).map_err(|e| e.to_rpc())
+    }
+
+    async fn get_metadata(&self, params: GetParams, _ctx: Context) -> Result<GetResult, RpcError> {
+        let rt = self.runtime()?;
+        let item = match params.kind {
+            ItemKind::Series => crate::series::metadata(&rt, &params.lookup).await,
+            ItemKind::Season => crate::season::metadata(&rt, &params.lookup).await,
+            _ => Ok(None),
+        };
+        let item = match item {
+            Ok(item) => item,
+            Err(TvdbError::NotFound) => None,
+            Err(e) => return Err(e.to_rpc()),
+        };
+        Ok(GetResult { item })
     }
 }

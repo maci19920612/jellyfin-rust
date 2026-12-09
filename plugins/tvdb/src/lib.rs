@@ -3,7 +3,11 @@
 
 pub mod cache;
 pub mod client;
+pub mod lang;
 pub mod model;
 pub mod plugin;
+pub mod season;
+pub mod series;
 pub mod settings;
 pub mod tvdb;
+pub mod util;

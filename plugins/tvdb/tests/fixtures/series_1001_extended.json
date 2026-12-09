@@ -1,0 +1,49 @@
+{
+  "id": 1001, "name": "Synthetic Show", "slug": "synthetic-show",
+  "image": "https://artworks.example.invalid/series/1001/poster.jpg",
+  "firstAired": "2001-09-14", "lastAired": "2004-05-20", "year": "2001",
+  "originalCountry": "usa", "originalLanguage": "eng",
+  "status": { "id": 2, "name": "Ended" },
+  "overview": "A show invented for tests.",
+  "averageRuntime": 22,
+  "airsDays": { "sunday": false, "monday": true, "tuesday": false, "wednesday": false, "thursday": true, "friday": false, "saturday": false },
+  "airsTime": "20:00",
+  "score": 12345,
+  "genres": [ { "id": 1, "name": "Comedy" }, { "id": 2, "name": "Drama" } ],
+  "originalNetwork": { "id": 50, "name": "Example Network", "country": "usa" },
+  "latestNetwork": { "id": 51, "name": "Example Streaming", "country": "usa" },
+  "companies": null,
+  "contentRatings": [ { "name": "12", "country": "hun" }, { "name": "TV-PG", "country": "usa" } ],
+  "remoteIds": [
+    { "id": "tt0000001", "type": 2, "sourceName": "IMDB" },
+    { "id": "5001-synthetic-show", "type": 12, "sourceName": "TheMovieDB.com" },
+    { "id": "EP000001", "type": 4, "sourceName": "Zap2It" }
+  ],
+  "characters": [
+    { "id": 901, "name": "Captain Test", "peopleId": 3001, "personName": "Ada Example", "type": 3, "peopleType": "Actor", "sort": 1,
+      "personImgURL": "https://artworks.example.invalid/person/3001.jpg" },
+    { "id": 902, "name": "The Neighbour", "peopleId": 3002, "personName": " Bob Placeholder ", "type": 3, "peopleType": "Actor", "sort": 0 },
+    { "id": 903, "name": null, "peopleId": 3003, "personName": "Cleo Director", "type": 1, "peopleType": "Director", "sort": 0 }
+  ],
+  "translations": {
+    "nameTranslations": [
+      { "language": "eng", "name": "Synthetic Show", "isPrimary": true },
+      { "language": "hun", "name": "Szintetikus sorozat" }
+    ],
+    "overviewTranslations": [
+      { "language": "eng", "overview": "A show invented for tests." },
+      { "language": "deu", "overview": "Eine für Tests erfundene Serie." }
+    ]
+  },
+  "tags": [ { "name": "Sitcom", "tagName": "Format" } ],
+  "seasons": [
+    { "id": 11000, "number": 0, "type": { "id": 1, "type": "official", "name": "Aired Order" } },
+    { "id": 11001, "number": 1, "name": "Season 1", "type": { "id": 1, "type": "official", "name": "Aired Order" } },
+    { "id": 11002, "number": 2, "name": "Season 2", "type": { "id": 1, "type": "official", "name": "Aired Order" } },
+    { "id": 12001, "number": 1, "type": { "id": 2, "type": "dvd", "name": "DVD Order" } },
+    { "id": 12002, "number": 2, "type": { "id": 2, "type": "dvd", "name": "DVD Order" } },
+    { "id": 13001, "number": 1, "type": { "id": 3, "type": "absolute", "name": "Absolute Order" } }
+  ],
+  "artworks": [],
+  "aliases": [ { "language": "eng", "name": "Synth Show" } ]
+}

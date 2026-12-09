@@ -2,6 +2,8 @@
 //! records every request and can be told to fail.
 #![allow(dead_code)]
 
+pub mod plugin;
+
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

@@ -1,0 +1,7 @@
+{
+  "id": 11001, "number": 1, "name": "Season 1", "seriesId": 1001, "type": { "id": 1, "type": "official" },
+  "translations": {
+    "nameTranslations": [ { "language": "eng", "name": "The Beginning", "isAlias": false }, { "language": "hun", "name": "A kezdet" } ],
+    "overviewTranslations": [ { "language": "eng", "overview": "The first season." } ]
+  }
+}

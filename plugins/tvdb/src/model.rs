@@ -194,6 +194,7 @@ pub struct Character {
     pub name: Option<String>,
     pub people_id: Option<i64>,
     pub person_name: Option<String>,
+    #[serde(rename = "personImgURL", alias = "personImgUrl")]
     pub person_img_url: Option<String>,
     pub image: Option<String>,
     #[serde(rename = "type")]
@@ -241,6 +242,7 @@ pub struct Translation {
     pub language: String,
     pub tagline: Option<String>,
     pub is_primary: Option<bool>,
+    pub is_alias: Option<bool>,
     #[serde(deserialize_with = "nullable")]
     pub aliases: Vec<String>,
 }
@@ -363,9 +365,20 @@ pub struct SeriesExtended {
     #[serde(deserialize_with = "nullable")]
     pub aliases: Vec<Alias>,
     #[serde(deserialize_with = "nullable")]
+    pub lists: Vec<ListRef>,
+    #[serde(deserialize_with = "nullable")]
     pub name_translations: Vec<String>,
     #[serde(deserialize_with = "nullable")]
     pub overview_translations: Vec<String>,
+}
+
+/// A list (collection) a record belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ListRef {
+    pub id: i64,
+    pub name: Option<String>,
+    pub is_official: bool,
 }
 
 /// `/series/{id}/episodes/{season-type}`.
