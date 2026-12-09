@@ -404,4 +404,11 @@ pub struct PluginRow {
     pub status: String,
     pub entry_path: Option<String>,
     pub config_json: String,
+    /// The `plugin.json` it was discovered with.
+    pub manifest_json: String,
+    /// `bundled` or `user`.
+    pub source: String,
+    pub dir_path: Option<String>,
+    /// Why the plugin is not running, for the dashboard.
+    pub last_error: Option<String>,
 }

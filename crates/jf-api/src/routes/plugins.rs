@@ -98,6 +98,10 @@ pub async fn discover_plugins(db: &Db, plugins_dir: &FsPath) -> anyhow::Result<u
             status: "Active".to_string(),
             entry_path,
             config_json: "{}".to_string(),
+            manifest_json: raw.clone(),
+            source: "user".to_string(),
+            dir_path: Some(entry.path().to_string_lossy().to_string()),
+            last_error: None,
         })
         .await?;
         count += 1;
