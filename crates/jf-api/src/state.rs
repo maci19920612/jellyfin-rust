@@ -85,7 +85,14 @@ impl AppState {
             self.transcode.base_dir().to_path_buf(),
             self.transcode.default_hwaccel(),
             limits,
-        );
+        )
+        .with_hwaccel_device(self.transcode.hwaccel_device().map(str::to_owned));
+        self
+    }
+
+    /// Makes hardware transcodes use `device`, see [`TranscodeManager::with_hwaccel_device`].
+    pub fn with_hwaccel_device(mut self, device: Option<String>) -> Self {
+        self.transcode = self.transcode.with_hwaccel_device(device);
         self
     }
 

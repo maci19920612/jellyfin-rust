@@ -4,6 +4,7 @@ use std::time::Duration;
 use clap::{Parser, ValueEnum};
 use jf_media::{HwAccel, TranscodeLimits};
 use serde::{Deserialize, Serialize};
+use tracing::error;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -34,9 +35,15 @@ pub struct CliArgs {
     #[arg(long, env = "JF_WEB_DIR")]
     pub web_dir: Option<PathBuf>,
 
-    /// Hardware transcoding backend: none, videotoolbox, vaapi, nvenc
+    /// Hardware transcoding backend: none, videotoolbox, vaapi, qsv, nvenc
     #[arg(long, env = "JF_HWACCEL")]
     pub hwaccel: Option<String>,
+
+    /// GPU for hardware transcoding: a DRM render node for vaapi and qsv (such as
+    /// /dev/dri/renderD129 or /dev/dri/by-path/pci-0000:00:02.0-render), a CUDA device index
+    /// for nvenc. Default: the backend's first device
+    #[arg(long, env = "JF_HWACCEL_DEVICE")]
+    pub hwaccel_device: Option<String>,
 
     /// Optional TMDB API key for online metadata fetching
     #[arg(long, env = "JF_TMDB_API_KEY")]
@@ -91,6 +98,8 @@ pub struct ServerConfig {
     pub media_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub hwaccel: String,
+    /// The GPU hardware transcodes use; `None` for the backend's first device.
+    pub hwaccel_device: Option<String>,
     pub tmdb_api_key: Option<String>,
     pub enable_dlna: bool,
     /// Comma-separated IPs/CIDRs of trusted reverse proxies.
@@ -120,6 +129,7 @@ impl Default for ServerConfig {
             media_dir: default_media_dir,
             web_dir: None,
             hwaccel: "none".to_string(),
+            hwaccel_device: None,
             tmdb_api_key: None,
             enable_dlna: false,
             trusted_proxies: String::new(),
@@ -158,6 +168,14 @@ impl ServerConfig {
         if let Some(hw) = &args.hwaccel {
             cfg.hwaccel = hw.clone();
         }
+        if let Some(device) = &args.hwaccel_device {
+            cfg.hwaccel_device = Some(device.clone());
+        }
+        // An empty JF_HWACCEL_DEVICE, as docker-compose passes when it is unset, means none.
+        cfg.hwaccel_device = cfg
+            .hwaccel_device
+            .map(|device| device.trim().to_string())
+            .filter(|device| !device.is_empty());
         if let Some(tmdb) = &args.tmdb_api_key {
             cfg.tmdb_api_key = Some(tmdb.clone());
         }
@@ -215,8 +233,12 @@ impl ServerConfig {
             .map_err(|e| anyhow::anyhow!("invalid trusted_proxies: {e}"))
     }
 
+    /// The configured hardware backend. A name it does not know is logged and means none.
     pub fn parsed_hwaccel(&self) -> HwAccel {
-        HwAccel::parse(&self.hwaccel)
+        self.hwaccel.parse().unwrap_or_else(|e| {
+            error!("{e}: every transcode will encode with libx264 on the CPU");
+            HwAccel::None
+        })
     }
 
     pub fn transcode_limits(&self) -> TranscodeLimits {
@@ -238,6 +260,40 @@ fn load_toml(path: &Path) -> anyhow::Result<ServerConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load(args: &[&str]) -> ServerConfig {
+        let args = CliArgs::try_parse_from([&["jf-server"][..], args].concat()).unwrap();
+        ServerConfig::load(&args).unwrap()
+    }
+
+    #[test]
+    fn hwaccel_device_comes_from_the_command_line_or_the_config_file() {
+        assert_eq!(ServerConfig::default().hwaccel_device, None);
+        let cfg = load(&[
+            "--hwaccel",
+            "vaapi",
+            "--hwaccel-device",
+            "/dev/dri/by-path/pci-0000:00:02.0-render",
+        ]);
+        assert_eq!(cfg.parsed_hwaccel(), HwAccel::Vaapi);
+        assert_eq!(
+            cfg.hwaccel_device.as_deref(),
+            Some("/dev/dri/by-path/pci-0000:00:02.0-render")
+        );
+        // Empty, as docker-compose passes an unset variable, means the default device.
+        assert_eq!(load(&["--hwaccel-device", " "]).hwaccel_device, None);
+
+        let cfg: ServerConfig =
+            toml::from_str("hwaccel = \"qsv\"\nhwaccel_device = \"/dev/dri/renderD129\"").unwrap();
+        assert_eq!(cfg.parsed_hwaccel(), HwAccel::Qsv);
+        assert_eq!(cfg.hwaccel_device.as_deref(), Some("/dev/dri/renderD129"));
+    }
+
+    #[test]
+    fn an_unknown_hwaccel_means_none() {
+        assert_eq!(load(&["--hwaccel", "vappi"]).parsed_hwaccel(), HwAccel::None);
+        assert_eq!(load(&["--hwaccel", "NVENC"]).parsed_hwaccel(), HwAccel::Nvenc);
+    }
 
     #[test]
     fn media_isolation_defaults_to_process_and_parses_both_modes() {

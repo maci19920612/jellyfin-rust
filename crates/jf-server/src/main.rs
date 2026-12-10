@@ -97,13 +97,22 @@ async fn serve() -> anyhow::Result<()> {
         Some(token)
     };
 
-    let hwaccel = cfg.parsed_hwaccel();
+    let configured_hwaccel = cfg.parsed_hwaccel();
+    if let Some(device) = &cfg.hwaccel_device
+        && !configured_hwaccel.takes_device()
+    {
+        warn!(device, hwaccel = %configured_hwaccel, "hwaccel_device is ignored: this backend takes no device");
+    }
+    // Opens the GPU and encodes a few frames, so that a backend that does not work is reported
+    // here, once, and transcodes use libx264 right away.
+    let hwaccel = jf_media::check_hwaccel(configured_hwaccel, cfg.hwaccel_device.clone()).await;
     let state = AppState::with_options(
         db,
         cfg.data_dir.clone(),
         hwaccel,
         cfg.tmdb_api_key.clone(),
     )
+    .with_hwaccel_device(cfg.hwaccel_device.clone())
     .with_media_dir(cfg.media_dir.clone())
     .with_dlna_enabled(cfg.enable_dlna)
     .with_trusted_proxies(cfg.parsed_trusted_proxies()?)
@@ -138,7 +147,7 @@ async fn serve() -> anyhow::Result<()> {
     info!(
         %addr,
         server_id = %server_id,
-        hwaccel = ?hwaccel,
+        hwaccel = %hwaccel,
         data_dir = %cfg.data_dir.display(),
         media_dir = %cfg.media_dir.display(),
         "Jellyfin Rust server listening"

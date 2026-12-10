@@ -5,8 +5,9 @@
 //! their own, a CPU time limit. Linux adds `no_new_privs`, an address-space limit of
 //! [`MAX_ADDRESS_SPACE`] (not for NVENC jobs, whose CUDA runtime reserves far more) and a
 //! Landlock ruleset: the job's input and the system libraries read-only, its output directory
-//! read-write, no TCP bind or connect, no signals to processes outside the sandbox and no
-//! connections to abstract unix sockets outside it, nothing else. Landlock is best effort: on a
+//! read-write, the GPU device nodes (and, for jobs on a GPU, what its drivers read to identify
+//! it), no TCP bind or connect, no signals to processes outside the sandbox and no connections
+//! to abstract unix sockets outside it, nothing else. Landlock is best effort: on a
 //! kernel without it, where a seccomp filter blocks its syscalls, or where its rules do not work
 //! on the filesystem of the job's files (Docker Desktop's bind mounts), the worker runs without
 //! it.
@@ -27,8 +28,11 @@ pub struct SandboxPolicy {
     /// CPU time the job may use, in seconds; `None` for no limit.
     pub cpu_secs: Option<u64>,
     /// Device nodes the job opens read-write and sends ioctls to, besides `/dev/dri`: the
-    /// `/dev/nvidia*` nodes of an NVENC job.
+    /// `/dev/nvidia*` nodes of an NVENC job, or a render node chosen outside `/dev/dri`.
     pub device_paths: Vec<PathBuf>,
+    /// The job runs on a GPU (VAAPI, QSV or NVENC): on Linux it may also read what GPU drivers
+    /// read to identify the GPU, see `linux::gpu_read_paths`.
+    pub gpu: bool,
     /// Do not limit the address space (Linux). CUDA reserves far more virtual memory than
     /// [`MAX_ADDRESS_SPACE`].
     pub unlimited_address_space: bool,
@@ -283,6 +287,22 @@ mod linux {
         paths
     }
 
+    /// What GPU drivers read besides their device nodes, which a job on a GPU may read: libdrm
+    /// and Mesa identify the GPU by its PCI ids in sysfs (`/sys/dev/char` links into
+    /// `/sys/devices/pci*`) and udev's entries for DRM devices (major 226), the CUDA driver
+    /// reads its parameters under `/proc/driver/nvidia`. Read-only, like the snap `opengl`
+    /// interface grants them. Untested without such hardware.
+    pub(super) fn gpu_read_paths() -> Vec<PathBuf> {
+        let mut paths = vec![
+            PathBuf::from("/sys/dev/char"),
+            PathBuf::from("/sys/bus/pci/devices"),
+            PathBuf::from("/proc/driver/nvidia"),
+        ];
+        paths.extend(entries_starting_with("/sys/devices", "pci"));
+        paths.extend(entries_starting_with("/run/udev/data", "c226:"));
+        paths
+    }
+
     /// What became of the Landlock ruleset.
     #[derive(Debug, PartialEq, Eq)]
     pub(super) enum Landlock {
@@ -333,6 +353,10 @@ mod linux {
                 .no_new_privs(false)
                 .add_rules(path_beneath_rules(system_read_paths(), read_access()))?
                 .add_rules(path_beneath_rules(&policy.read_paths, read_access()))?
+                .add_rules(path_beneath_rules(
+                    if policy.gpu { gpu_read_paths() } else { Vec::new() },
+                    read_access(),
+                ))?
                 .add_rules(path_beneath_rules(&policy.write_paths, write_access()))?
                 .add_rules(path_beneath_rules([Path::new("/dev/dri")], device_access()))?
                 .add_rules(path_beneath_rules(&policy.device_paths, device_access()))
@@ -577,6 +601,52 @@ mod tests {
         });
         if !enforced {
             eprintln!("skipped: Landlock is not available or not usable here (kernel, seccomp filter or the filesystem of the temp dir)");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The first `/sys/dev/char` entry whose device sits on the PCI bus, as a GPU does.
+    fn pci_char_device() -> Option<PathBuf> {
+        std::fs::read_dir("/sys/dev/char")
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                std::fs::canonicalize(p)
+                    .is_ok_and(|real| real.to_string_lossy().starts_with("/sys/devices/pci"))
+            })
+    }
+
+    #[test]
+    fn landlock_lets_gpu_jobs_read_how_drivers_identify_the_gpu() {
+        let root =
+            std::env::temp_dir().join(format!("jf-sandbox-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("clip.mkv"), b"media").unwrap();
+        let policy = |gpu| SandboxPolicy {
+            read_paths: vec![root.join("clip.mkv")],
+            write_paths: vec![root.join("out")],
+            gpu,
+            ..SandboxPolicy::default()
+        };
+
+        let gpu = in_restricted_thread(policy(true), |_, _| {
+            if Path::new("/sys/dev/char").is_dir() {
+                assert!(std::fs::read_dir("/sys/dev/char").is_ok(), "list /sys/dev/char");
+            }
+            if let Some(device) = pci_char_device() {
+                assert!(std::fs::read(device.join("uevent")).is_ok(), "{device:?}");
+            }
+            assert!(denied(std::fs::read_dir("/sys/class")), "other sysfs");
+            assert!(denied(std::fs::read_dir("/proc/self/fd")), "procfs");
+        });
+        let other = in_restricted_thread(policy(false), |_, _| {
+            if Path::new("/sys/dev/char").is_dir() {
+                assert!(denied(std::fs::read_dir("/sys/dev/char")), "/sys/dev/char");
+            }
+        });
+        if !gpu || !other {
+            eprintln!("skipped: Landlock is not available or not usable here");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

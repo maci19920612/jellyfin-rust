@@ -15,6 +15,7 @@ services:
       JF_MEDIA_DIR: "/media"
       JF_WEB_DIR: "/usr/share/jellyfin-web"
       JF_HWACCEL: "${JF_HWACCEL:-none}"
+      JF_HWACCEL_DEVICE: "${JF_HWACCEL_DEVICE:-}"
       JF_TMDB_API_KEY: "${JF_TMDB_API_KEY:-}"
       RUST_LOG: "${RUST_LOG:-info,tower_http=info,sqlx=warn}"
     volumes:
@@ -22,6 +23,10 @@ services:
       - "${JF_APP_DATA_DIR:-./app_data}:/config"
       # Read-only media volume exposed to the library directory chooser
       - "${JF_MEDIA_DIR:-~/Downloads}:/media:ro"
-    # Uncomment for Linux Intel/AMD VAAPI hardware transcoding (set JF_HWACCEL=vaapi):
+    # Uncomment for Linux Intel/AMD hardware transcoding (set JF_HWACCEL=vaapi, or qsv for
+    # Intel Quick Sync). The container's user must be in the group that owns the render nodes:
+    # set JF_RENDER_GID to that group's id on the host (`getent group render | cut -d: -f3`).
     # devices:
     #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "${JF_RENDER_GID:?set JF_RENDER_GID to the id of the host group that owns /dev/dri}"

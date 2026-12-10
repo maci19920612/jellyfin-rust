@@ -15,6 +15,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
 
+use crate::hwaccel::{self, HwAccel, HwDevices, HwFrames};
 use crate::limits::{ReleaseOnDrop, SharedSlot, TranscodeLimits, TranscodeSlot, TranscodeSlots};
 use crate::probe::ensure_ffmpeg_init;
 use crate::worker::{HlsJob, WorkerProcess, WorkerRequest};
@@ -42,39 +43,6 @@ pub enum TranscodeError {
     Busy,
     #[error("transcode job failed, start a new play session")]
     JobFailed,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HwAccel {
-    #[default]
-    None,
-    VideoToolbox,
-    Vaapi,
-    Nvenc,
-    Qsv,
-}
-
-impl HwAccel {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "videotoolbox" | "vt" => Self::VideoToolbox,
-            "vaapi" => Self::Vaapi,
-            "nvenc" | "cuda" => Self::Nvenc,
-            "qsv" => Self::Qsv,
-            _ => Self::None,
-        }
-    }
-
-    pub fn video_encoder(self) -> &'static str {
-        match self {
-            Self::None => "libx264",
-            Self::VideoToolbox => "h264_videotoolbox",
-            Self::Vaapi => "h264_vaapi",
-            Self::Nvenc => "h264_nvenc",
-            Self::Qsv => "h264_qsv",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +235,8 @@ pub fn hls_segment_index(filename: &str) -> Option<u64> {
 pub struct TranscodeManager {
     base_dir: PathBuf,
     default_hwaccel: HwAccel,
+    /// The GPU hardware transcodes use, see `--hwaccel-device`; `None` for the default one.
+    hwaccel_device: Option<String>,
     limits: TranscodeLimits,
     slots: TranscodeSlots,
     sessions: Arc<Mutex<HashMap<String, ActiveTranscode>>>,
@@ -286,6 +256,7 @@ impl TranscodeManager {
         Self {
             base_dir,
             default_hwaccel,
+            hwaccel_device: None,
             slots: TranscodeSlots::new(&limits),
             limits,
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -335,6 +306,17 @@ impl TranscodeManager {
 
     pub fn default_hwaccel(&self) -> HwAccel {
         self.default_hwaccel
+    }
+
+    /// Makes hardware transcodes use `device`: a DRM render node for VAAPI and QSV, a CUDA
+    /// device index for NVENC. `None` takes the backend's default device.
+    pub fn with_hwaccel_device(mut self, device: Option<String>) -> Self {
+        self.hwaccel_device = device;
+        self
+    }
+
+    pub fn hwaccel_device(&self) -> Option<&str> {
+        self.hwaccel_device.as_deref()
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -488,6 +470,7 @@ impl TranscodeManager {
                     input: in_path,
                     out_dir,
                     params: hls_params,
+                    hwaccel_device: self.hwaccel_device.clone(),
                     max_ahead_segments: self.limits.max_ahead_segments,
                 };
                 let job = HlsJob {
@@ -512,11 +495,17 @@ impl TranscodeManager {
                 });
             } else {
                 let pacer = HlsPacer::new(&client_segment, self.limits.max_ahead_segments);
+                let device = self.hwaccel_device.clone();
                 tokio::task::spawn_blocking(move || {
                     let _slot = job_slot;
-                    if let Err(e) =
-                        run_hls_transcode_sync(&in_path, &out_dir, &hls_params, &cancel, pacer)
-                    {
+                    if let Err(e) = run_hls_transcode_sync(
+                        &in_path,
+                        &out_dir,
+                        &hls_params,
+                        device.as_deref(),
+                        &cancel,
+                        pacer,
+                    ) {
                         failed_flag.store(true, Ordering::SeqCst);
                         error!(session = %sid, error = %e, "native libav HLS transcode failed");
                     }
@@ -572,6 +561,7 @@ impl TranscodeManager {
                 input: in_path,
                 copy_video,
                 hwaccel,
+                hwaccel_device: self.hwaccel_device.clone(),
                 start_secs,
                 max_height,
                 video_bitrate,
@@ -580,6 +570,7 @@ impl TranscodeManager {
             return Ok(crate::worker::spawn_fmp4(&exe, request, slot).await?);
         }
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        let device = self.hwaccel_device.clone();
 
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -587,6 +578,7 @@ impl TranscodeManager {
                 &in_path,
                 copy_video,
                 hwaccel,
+                device.as_deref(),
                 start_secs,
                 max_height,
                 video_bitrate,
@@ -1331,13 +1323,30 @@ impl AudioTranscoder {
 struct VideoTranscoder {
     decoder: ffmpeg::decoder::Video,
     encoder: ffmpeg::encoder::Video,
-    scaler: Option<ffmpeg::software::scaling::Context>,
+    /// The scaler and the frames it was made for. Made again when they change, as when the
+    /// decoder falls back from hardware to software decoding mid-stream.
+    scaler: Option<(ScalerInput, ffmpeg::software::scaling::Context)>,
     decoded: ffmpeg::frame::Video,
+    /// The last hardware-decoded frame, copied to system memory.
+    downloaded: ffmpeg::frame::Video,
+    /// The scaled frame: NV12 for a hardware encoder, YUV420P for libx264.
     scaled: ffmpeg::frame::Video,
+    /// The pool scaled frames are uploaded into, when the encoder is a hardware one.
+    upload: Option<HwFrames>,
     out_pkt: ffmpeg::Packet,
     dst_w: u32,
     dst_h: u32,
     next_pts: i64,
+    /// Whether a frame that could not be prepared for the encoder has been logged.
+    frame_error_logged: bool,
+}
+
+/// The pixel format and size of the frames a scaler takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScalerInput {
+    format: ffmpeg::format::Pixel,
+    width: u32,
+    height: u32,
 }
 
 /// Computes square-pixel (SAR 1:1) output dimensions that preserve the source's true
@@ -1367,44 +1376,62 @@ pub fn compute_scaled_dimensions(
     (dst_w, dst_h)
 }
 
-impl VideoTranscoder {
-    fn open_h264_encoder(
-        codec_name: &str,
-        dst_w: u32,
-        dst_h: u32,
-        fps: ffmpeg::Rational,
-        bitrate: usize,
-        global_header: bool,
-    ) -> Result<ffmpeg::encoder::Video, TranscodeError> {
-        let codec = ffmpeg::encoder::find_by_name(codec_name)
-            .or_else(|| ffmpeg::encoder::find(ffmpeg::codec::Id::H264))
-            .ok_or_else(|| TranscodeError::Ffmpeg(format!("encoder {codec_name} not found")))?;
+/// Opens the H.264 encoder `codec_name` for `dst_w` x `dst_h` frames at `fps`, with the
+/// encoder options `extra` on top of its usual ones. With `hw_frames` it takes the frames of
+/// that pool, as a hardware encoder needs; without, YUV420P frames in system memory.
+#[allow(clippy::too_many_arguments)]
+fn open_h264_encoder(
+    codec_name: &str,
+    dst_w: u32,
+    dst_h: u32,
+    fps: ffmpeg::Rational,
+    bitrate: usize,
+    global_header: bool,
+    hw_frames: Option<&HwFrames>,
+    extra: &[(&str, &str)],
+) -> Result<ffmpeg::encoder::Video, TranscodeError> {
+    let named = ffmpeg::encoder::find_by_name(codec_name);
+    let codec = if hw_frames.is_some() {
+        // Another H.264 encoder would not take hardware frames.
+        named
+    } else {
+        named.or_else(|| ffmpeg::encoder::find(ffmpeg::codec::Id::H264))
+    }
+    .ok_or_else(|| TranscodeError::Ffmpeg(format!("encoder {codec_name} not found")))?;
 
-        let enc_ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
-        let mut enc_v = enc_ctx
-            .encoder()
-            .video()
-            .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
-        enc_v.set_width(dst_w);
-        enc_v.set_height(dst_h);
-        enc_v.set_aspect_ratio(ffmpeg::Rational::new(1, 1));
-        enc_v.set_format(ffmpeg::format::Pixel::YUV420P);
-        enc_v.set_bit_rate(bitrate);
-        enc_v.set_time_base(fps.invert());
-        enc_v.set_frame_rate(Some(fps));
-        let gop = (fps.numerator() / fps.denominator().max(1)).clamp(24, 60) as u32 * 2;
-        enc_v.set_gop(gop);
-        if global_header {
-            unsafe {
-                (*enc_v.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
-            }
+    let enc_ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
+    let mut enc_v = enc_ctx
+        .encoder()
+        .video()
+        .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+    enc_v.set_width(dst_w);
+    enc_v.set_height(dst_h);
+    enc_v.set_aspect_ratio(ffmpeg::Rational::new(1, 1));
+    match hw_frames {
+        // SAFETY: the context is not opened yet; it owns the new reference to the pool.
+        Some(frames) => unsafe {
+            (*enc_v.as_mut_ptr()).pix_fmt = frames.format();
+            (*enc_v.as_mut_ptr()).hw_frames_ctx = ffi::av_buffer_ref(frames.as_ptr());
+        },
+        None => enc_v.set_format(ffmpeg::format::Pixel::YUV420P),
+    }
+    enc_v.set_bit_rate(bitrate);
+    enc_v.set_time_base(fps.invert());
+    enc_v.set_frame_rate(Some(fps));
+    let gop = (fps.numerator() / fps.denominator().max(1)).clamp(24, 60) as u32 * 2;
+    enc_v.set_gop(gop);
+    if global_header {
+        unsafe {
+            (*enc_v.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
         }
+    }
 
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4);
-        let mut opts = ffmpeg::Dictionary::new();
-        if codec.name() == "libx264" {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let mut opts = ffmpeg::Dictionary::new();
+    match codec.name() {
+        "libx264" => {
             let preset = if dst_h > 1080 { "superfast" } else { "veryfast" };
             opts.set("preset", preset);
             opts.set("tune", "zerolatency");
@@ -1414,25 +1441,121 @@ impl VideoTranscoder {
                 let params = format!("repeat-headers=1:aud=1:scenecut=0:keyint={gop}:min-keyint={gop}");
                 opts.set("x264-params", &params);
             }
-        } else if codec.name() == "h264_videotoolbox" {
+        }
+        "h264_videotoolbox" => {
             opts.set("allow_sw", "1");
             opts.set("realtime", "1");
         }
-
-        enc_v
-            .open_as_with(codec, opts)
-            .map_err(|e| TranscodeError::Ffmpeg(format!("open {} encoder: {e}", codec.name())))
+        // These repeat SPS/PPS on every IDR keyframe by themselves without global headers;
+        // AUD NALUs they write only when asked.
+        "h264_vaapi" | "h264_qsv" | "h264_nvenc" if !global_header => {
+            opts.set("aud", "1");
+        }
+        _ => {}
+    }
+    for (key, value) in extra {
+        opts.set(key, value);
     }
 
+    enc_v
+        .open_as_with(codec, opts)
+        .map_err(|e| TranscodeError::Ffmpeg(format!("open {} encoder: {e}", codec.name())))
+}
+
+/// Opens the hardware encoder of `devices`, taking its frames from a new pool of `dst_w` x
+/// `dst_h` frames on the encoder's device, and returns it with that pool.
+fn open_hw_encoder(
+    devices: &HwDevices,
+    dst_w: u32,
+    dst_h: u32,
+    fps: ffmpeg::Rational,
+    bitrate: usize,
+    global_header: bool,
+) -> Result<(ffmpeg::encoder::Video, HwFrames), TranscodeError> {
+    let format = devices.mode.frames_format().ok_or_else(|| {
+        TranscodeError::Ffmpeg(format!("{} has no hardware frames", devices.mode))
+    })?;
+    let frames = HwFrames::new(&devices.encode, format, dst_w, dst_h).map_err(TranscodeError::Ffmpeg)?;
+    let name = devices.mode.video_encoder();
+    let open = |extra: &[(&str, &str)]| {
+        open_h264_encoder(name, dst_w, dst_h, fps, bitrate, global_header, Some(&frames), extra)
+    };
+    let encoder = match open(&[]) {
+        // Recent Intel GPUs, and older ones without the non-free media driver, encode H.264 on
+        // the low-power entry point only.
+        Err(err) if devices.mode == HwAccel::Vaapi => open(&[("low_power", "1")])
+            .map_err(|lp| TranscodeError::Ffmpeg(format!("{err}; with low_power=1: {lp}")))?,
+        result => result?,
+    };
+    Ok((encoder, frames))
+}
+
+/// Checks that hardware encoding with `mode` works here: opens its devices and encoder as a
+/// transcode would and encodes a few black frames. Returns the encoder and device used, for the
+/// log.
+pub(crate) fn probe_hw_encoding_sync(mode: HwAccel, device: Option<&str>) -> Result<String, String> {
+    ensure_ffmpeg_init();
+    let devices = HwDevices::open(mode, device)?;
+    let (width, height) = (640, 360);
+    let fps = ffmpeg::Rational::new(24, 1);
+    let (mut encoder, mut pool) =
+        open_hw_encoder(&devices, width, height, fps, 1_000_000, false).map_err(|e| e.to_string())?;
+    let mut black = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::NV12, width, height);
+    black.data_mut(0).fill(16);
+    black.data_mut(1).fill(128);
+    let mut packet = ffmpeg::Packet::empty();
+    let mut packets = 0;
+    for pts in 0..8 {
+        pool.upload(&black)?;
+        pool.frame_mut().set_pts(Some(pts));
+        encoder
+            .send_frame(pool.frame())
+            .map_err(|e| format!("the encoder took no frame: {e}"))?;
+        while encoder.receive_packet(&mut packet).is_ok() {
+            packets += 1;
+        }
+    }
+    encoder
+        .send_eof()
+        .map_err(|e| format!("the encoder could not be flushed: {e}"))?;
+    while encoder.receive_packet(&mut packet).is_ok() {
+        packets += 1;
+    }
+    if packets == 0 {
+        return Err(format!("{} encoded nothing", mode.video_encoder()));
+    }
+    let codec = encoder
+        .codec()
+        .map_or_else(|| mode.video_encoder().to_string(), |c| c.name().to_string());
+    Ok(match device.filter(|_| mode.takes_device()) {
+        Some(device) => format!("{codec} on {device}"),
+        None => format!("{codec} on the default device"),
+    })
+}
+
+impl VideoTranscoder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         in_params: ffmpeg::codec::Parameters,
         in_fps: ffmpeg::Rational,
         stream_sar: ffmpeg::Rational,
         hwaccel: HwAccel,
+        hwaccel_device: Option<&str>,
         max_height: Option<u32>,
         bitrate: usize,
         global_header: bool,
     ) -> Result<Self, TranscodeError> {
+        let devices = match hwaccel {
+            HwAccel::None => None,
+            mode => match HwDevices::open(mode, hwaccel_device) {
+                Ok(devices) => Some(devices),
+                Err(e) => {
+                    warn!(hwaccel = %mode, error = %e, "hardware device unavailable, transcoding with libx264 on the CPU");
+                    None
+                }
+            },
+        };
+
         let mut dec_ctx = ffmpeg::codec::context::Context::from_parameters(in_params)
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
         let dec_threads = std::thread::available_parallelism()
@@ -1441,6 +1564,10 @@ impl VideoTranscoder {
         unsafe {
             (*dec_ctx.as_mut_ptr()).thread_count = dec_threads;
         }
+        // SAFETY: the decoder context is valid and not opened yet.
+        let hw_decoding = devices.as_ref().is_some_and(|d| unsafe {
+            hwaccel::enable_hw_decoding(dec_ctx.as_mut_ptr(), &d.decode)
+        });
         let decoder = dec_ctx
             .decoder()
             .video()
@@ -1460,28 +1587,97 @@ impl VideoTranscoder {
             ffmpeg::Rational::new(24, 1)
         };
 
-        let primary = hwaccel.video_encoder();
-        let encoder =
-            match Self::open_h264_encoder(primary, dst_w, dst_h, fps, bitrate, global_header) {
-                Ok(enc) => enc,
-                Err(err) if primary != "libx264" => {
-                    warn!(encoder = primary, error = %err, "hardware encoder unavailable, falling back to libx264");
-                    Self::open_h264_encoder("libx264", dst_w, dst_h, fps, bitrate, global_header)?
+        let software = || {
+            open_h264_encoder("libx264", dst_w, dst_h, fps, bitrate, global_header, None, &[])
+        };
+        let (encoder, upload) = match &devices {
+            Some(devices) => {
+                match open_hw_encoder(devices, dst_w, dst_h, fps, bitrate, global_header) {
+                    Ok((encoder, frames)) => (encoder, Some(frames)),
+                    Err(err) => {
+                        warn!(encoder = hwaccel.video_encoder(), error = %err, "hardware encoder unavailable, falling back to libx264");
+                        (software()?, None)
+                    }
                 }
-                Err(err) => return Err(err),
-            };
+            }
+            None => (software()?, None),
+        };
+        info!(
+            decoding = if hw_decoding { "hardware" } else { "software" },
+            encoder = encoder.codec().map(|c| c.name().to_string()).unwrap_or_default(),
+            width = dst_w,
+            height = dst_h,
+            "video transcode"
+        );
 
+        let scaled_format = if upload.is_some() {
+            ffmpeg::format::Pixel::NV12
+        } else {
+            ffmpeg::format::Pixel::YUV420P
+        };
         Ok(Self {
             decoder,
             encoder,
             scaler: None,
             decoded: ffmpeg::frame::Video::empty(),
-            scaled: ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, dst_w, dst_h),
+            downloaded: ffmpeg::frame::Video::empty(),
+            scaled: ffmpeg::frame::Video::new(scaled_format, dst_w, dst_h),
+            upload,
             out_pkt: ffmpeg::Packet::empty(),
             dst_w,
             dst_h,
             next_pts: 0,
+            frame_error_logged: false,
         })
+    }
+
+    /// Turns the decoded frame into the encoder's next input: copies it to system memory if it
+    /// was decoded on the GPU, scales it and, for a hardware encoder, uploads it into the
+    /// encoder's pool.
+    fn prepare_frame(&mut self) -> Result<(), TranscodeError> {
+        let source = if hwaccel::is_hw_frame(&self.decoded) {
+            hwaccel::download(&self.decoded, &mut self.downloaded).map_err(TranscodeError::Ffmpeg)?;
+            &self.downloaded
+        } else {
+            &self.decoded
+        };
+        let input = ScalerInput {
+            format: source.format(),
+            width: source.width(),
+            height: source.height(),
+        };
+        if self.scaler.as_ref().is_none_or(|(made_for, _)| *made_for != input) {
+            let scaler = ffmpeg::software::scaling::Context::get(
+                input.format,
+                input.width,
+                input.height,
+                self.scaled.format(),
+                self.dst_w,
+                self.dst_h,
+                ffmpeg::software::scaling::Flags::BILINEAR,
+            )
+            .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+            self.scaler = Some((input, scaler));
+        }
+        let Some((_, scaler)) = self.scaler.as_mut() else {
+            unreachable!("the scaler was made above");
+        };
+        unsafe {
+            ffi::av_frame_make_writable(self.scaled.as_mut_ptr());
+        }
+        scaler
+            .run(source, &mut self.scaled)
+            .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
+        let pts = self.next_pts;
+        self.next_pts += 1;
+        match &mut self.upload {
+            Some(pool) => {
+                pool.upload(&self.scaled).map_err(TranscodeError::Ffmpeg)?;
+                pool.frame_mut().set_pts(Some(pts));
+            }
+            None => self.scaled.set_pts(Some(pts)),
+        }
+        Ok(())
     }
 
     fn process_packet(
@@ -1498,32 +1694,18 @@ impl VideoTranscoder {
         }
 
         while self.decoder.receive_frame(&mut self.decoded).is_ok() {
-            let scaler = match self.scaler.as_mut() {
-                Some(s) => s,
-                None => {
-                    let s = ffmpeg::software::scaling::Context::get(
-                        self.decoded.format(),
-                        self.decoded.width(),
-                        self.decoded.height(),
-                        ffmpeg::format::Pixel::YUV420P,
-                        self.dst_w,
-                        self.dst_h,
-                        ffmpeg::software::scaling::Flags::BILINEAR,
-                    )
-                    .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
-                    self.scaler.insert(s)
+            if let Err(e) = self.prepare_frame() {
+                if !self.frame_error_logged {
+                    self.frame_error_logged = true;
+                    warn!(error = %e, "a decoded video frame could not be prepared for the encoder");
                 }
-            };
-            unsafe {
-                ffi::av_frame_make_writable(self.scaled.as_mut_ptr());
+                return Err(e);
             }
-            scaler
-                .run(&self.decoded, &mut self.scaled)
-                .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
-            self.scaled.set_pts(Some(self.next_pts));
-            self.next_pts += 1;
-
-            if self.encoder.send_frame(&self.scaled).is_ok() {
+            let frame = match &self.upload {
+                Some(pool) => pool.frame(),
+                None => &self.scaled,
+            };
+            if self.encoder.send_frame(frame).is_ok() {
                 while self.encoder.receive_packet(&mut self.out_pkt).is_ok() {
                     let res = on_encoded(&mut self.out_pkt);
                     unsafe {
@@ -1658,6 +1840,7 @@ pub(crate) fn run_fmp4_stream_sync(
     input_path: &Path,
     copy_video: bool,
     hwaccel: HwAccel,
+    hwaccel_device: Option<&str>,
     start_secs: Option<f64>,
     max_height: Option<u32>,
     video_bitrate: Option<u32>,
@@ -1698,6 +1881,7 @@ pub(crate) fn run_fmp4_stream_sync(
             in_vid_fps,
             in_vid_sar,
             hwaccel,
+            hwaccel_device,
             max_height,
             target_bitrate,
             true,
@@ -2138,6 +2322,7 @@ pub(crate) fn run_hls_transcode_sync(
     input_path: &Path,
     output_dir: &Path,
     params: &HlsParams,
+    hwaccel_device: Option<&str>,
     cancel: &AtomicBool,
     mut pacer: HlsPacer,
 ) -> Result<(), TranscodeError> {
@@ -2177,6 +2362,7 @@ pub(crate) fn run_hls_transcode_sync(
             in_vid_fps,
             in_vid_sar,
             params.hwaccel,
+            hwaccel_device,
             params.max_height,
             params.video_bitrate as usize,
             false,
@@ -2425,13 +2611,6 @@ pub(crate) fn run_hls_transcode_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hwaccel_encoder_mapping() {
-        assert_eq!(HwAccel::parse("videotoolbox").video_encoder(), "h264_videotoolbox");
-        assert_eq!(HwAccel::parse("nvenc").video_encoder(), "h264_nvenc");
-        assert_eq!(HwAccel::parse("none").video_encoder(), "libx264");
-    }
 
     #[test]
     fn builds_valid_master_playlist() {
@@ -3172,6 +3351,106 @@ mod tests {
         assert!(newer.exists() && has_session(&mgr, "newer").await);
 
         mgr.cleanup_all().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The video stream of `path`: its parameters, frame rate, aspect ratio and index.
+    fn video_stream_of(
+        ictx: &ffmpeg::format::context::Input,
+    ) -> (ffmpeg::codec::Parameters, ffmpeg::Rational, ffmpeg::Rational, usize) {
+        let stream = ictx.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let sar = unsafe { (*stream.as_ptr()).sample_aspect_ratio.into() };
+        (stream.parameters(), stream.avg_frame_rate(), sar, stream.index())
+    }
+
+    /// Feeds every video packet of `ictx` to `vtx` and returns the encoded bytes.
+    fn transcode_all(ictx: &mut ffmpeg::format::context::Input, index: usize, vtx: &mut VideoTranscoder) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut collect = |pkt: &mut ffmpeg::Packet| {
+            out.extend_from_slice(pkt.data().unwrap_or_default());
+            Ok(())
+        };
+        for (stream, packet) in ictx.packets() {
+            if stream.index() == index {
+                vtx.process_packet(Some(&packet), &mut collect).unwrap();
+            }
+        }
+        vtx.process_packet(None, &mut collect).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_missing_hardware_backend_falls_back_to_libx264() {
+        ensure_ffmpeg_init();
+        let dir = limits_test_dir("hw-fallback");
+        let clip = dir.join("clip.mkv");
+        make_clip(&clip, 1, 25);
+        let mut ictx = crate::input::open_input(&clip).unwrap();
+        let (params, fps, sar, index) = video_stream_of(&ictx);
+        let missing = if cfg!(target_os = "macos") {
+            HwAccel::Vaapi
+        } else {
+            HwAccel::VideoToolbox
+        };
+
+        let mut vtx =
+            VideoTranscoder::new(params, fps, sar, missing, None, Some(180), 500_000, false).unwrap();
+        assert!(vtx.upload.is_none());
+        assert_eq!(vtx.encoder.codec().unwrap().name(), "libx264");
+        assert_eq!(vtx.scaled.format(), ffmpeg::format::Pixel::YUV420P);
+        assert!(!transcode_all(&mut ictx, index, &mut vtx).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole hardware pipeline with VideoToolbox, which every Mac has: 10-bit HEVC decoded
+    /// on the GPU, copied back, scaled to NV12, uploaded into the encoder's pool and encoded to
+    /// H.264 on the GPU.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_transcodes_10_bit_hevc_on_the_gpu() {
+        ensure_ffmpeg_init();
+        let dir = limits_test_dir("vt-hevc");
+        let clip = dir.join("hevc10.mp4");
+        let status = std::process::Command::new(ffmpeg())
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=duration=2:size=1280x720:rate=24")
+            .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"])
+            .args(["-x265-params", "log-level=error"])
+            .arg(&clip)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success());
+        let mut ictx = crate::input::open_input(&clip).unwrap();
+        let (params, fps, sar, index) = video_stream_of(&ictx);
+
+        let mut vtx = VideoTranscoder::new(
+            params,
+            fps,
+            sar,
+            HwAccel::VideoToolbox,
+            None,
+            Some(360),
+            1_000_000,
+            false,
+        )
+        .unwrap();
+        assert!(unsafe { !(*vtx.decoder.as_ptr()).hw_device_ctx.is_null() });
+        assert_eq!(vtx.encoder.codec().unwrap().name(), "h264_videotoolbox");
+        assert_eq!(
+            vtx.upload.as_ref().map(HwFrames::format),
+            Some(ffi::AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX)
+        );
+        let encoded = transcode_all(&mut ictx, index, &mut vtx);
+
+        // Frames came from the GPU: the last one, copied back, is 10-bit at the source's size.
+        assert_eq!(vtx.downloaded.format(), ffmpeg::format::Pixel::P010LE);
+        assert_eq!((vtx.downloaded.width(), vtx.downloaded.height()), (1280, 720));
+        let out = dir.join("out.h264");
+        std::fs::write(&out, &encoded).unwrap();
+        let probed = crate::probe::probe_file_sync(&out).expect("probe the encoded stream");
+        let video = &probed.streams[0];
+        assert_eq!(video.codec.as_deref(), Some("h264"));
+        assert_eq!((video.width, video.height), (Some(640), Some(360)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

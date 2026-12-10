@@ -1,3 +1,4 @@
+pub mod hwaccel;
 pub mod input;
 pub mod keyframes;
 pub mod limits;
@@ -8,6 +9,7 @@ pub mod subtitles;
 pub mod transcode;
 pub mod worker;
 
+pub use hwaccel::{check_hwaccel, HwAccel, UnknownHwAccel};
 pub use keyframes::{extract_keyframes, KeyframeData};
 pub use limits::TranscodeLimits;
 pub use probe::{ensure_ffmpeg_init, probe_file, ProbeResult};
@@ -24,6 +26,6 @@ pub use subtitles::{
 };
 pub use transcode::{
     build_master_playlist, build_master_playlist_with_codecs, compute_image_resize_dimensions,
-    extract_thumbnail_jpeg, resize_image_jpeg, HlsParams, HwAccel, TranscodeError,
+    extract_thumbnail_jpeg, resize_image_jpeg, HlsParams, TranscodeError,
     TranscodeManager,
 };

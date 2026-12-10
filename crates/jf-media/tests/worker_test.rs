@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use jf_media::probe::probe_file_sync;
 use jf_media::worker::{set_worker_executable, WorkerRequest, WORKER_ARG};
 use jf_media::{
-    extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg, probe_file,
-    resize_image_jpeg, resolve_actual_start_secs, HlsParams, HwAccel, TranscodeError,
-    TranscodeLimits, TranscodeManager,
+    check_hwaccel, extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg,
+    probe_file, resize_image_jpeg, resolve_actual_start_secs, HlsParams, HwAccel,
+    TranscodeError, TranscodeLimits, TranscodeManager,
 };
 use tokio::sync::RwLock;
 
@@ -206,6 +206,38 @@ async fn worker_runs_every_result_job() {
     assert!((0.9..1.1).contains(&start), "start {start}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A hardware backend this machine lacks: VAAPI on macOS, VideoToolbox elsewhere.
+fn missing_hwaccel() -> HwAccel {
+    if cfg!(target_os = "macos") {
+        HwAccel::Vaapi
+    } else {
+        HwAccel::VideoToolbox
+    }
+}
+
+#[tokio::test]
+async fn worker_turns_off_a_hwaccel_that_does_not_work() {
+    let _workers = WORKERS.read().await;
+    use_worker();
+    assert_eq!(check_hwaccel(missing_hwaccel(), None).await, HwAccel::None);
+    assert_eq!(
+        check_hwaccel(HwAccel::Vaapi, Some("/dev/dri/no-such-render-node".into())).await,
+        HwAccel::None
+    );
+}
+
+/// The startup check runs in a sandboxed worker, like the transcodes it stands for.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn worker_hwaccel_check_passes_with_videotoolbox() {
+    let _workers = WORKERS.read().await;
+    use_worker();
+    assert_eq!(
+        check_hwaccel(HwAccel::VideoToolbox, None).await,
+        HwAccel::VideoToolbox
+    );
 }
 
 #[tokio::test]
@@ -487,6 +519,7 @@ async fn sandbox_sets_core_and_nofile_limits() {
         input: media,
         out_dir: dir.join("session"),
         params: HlsParams::default(),
+        hwaccel_device: None,
         max_ahead_segments: 10,
     });
     assert_eq!(hls["core"], 0, "{hls}");
