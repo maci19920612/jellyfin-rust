@@ -18,6 +18,13 @@ pub enum ApiError {
     BadGateway(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A `403` whose message says why (unlike `Forbidden`, which says only "forbidden").
+    #[error("{0}")]
+    Refused(String),
+    /// A `500` whose message is shown, for failures the admin can fix, such as a read-only
+    /// media folder.
+    #[error("{0}")]
+    Storage(String),
     /// A `503` with `Retry-After: 10`, for capacity limits such as busy transcode slots.
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
@@ -49,6 +56,11 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             ApiError::BadGateway(_) => (StatusCode::BAD_GATEWAY, self.to_string()),
             ApiError::Conflict(_) => (StatusCode::CONFLICT, self.to_string()),
+            ApiError::Refused(msg) => (StatusCode::FORBIDDEN, msg.clone()),
+            ApiError::Storage(msg) => {
+                tracing::error!(error = %msg, "storage error");
+                (StatusCode::INTERNAL_SERVER_ERROR, msg.clone())
+            }
             ApiError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             ApiError::Auth(jf_auth::AuthError::InvalidCredentials) => {
                 (StatusCode::UNAUTHORIZED, "Invalid username or password".to_string())

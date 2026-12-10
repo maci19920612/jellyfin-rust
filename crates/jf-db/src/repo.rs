@@ -628,6 +628,26 @@ impl Db {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Every item below `id` through `parent_id` (seasons and episodes of a series, albums and
+    /// tracks of an artist), not including `id` itself.
+    pub async fn item_descendants(&self, id: &str) -> Result<Vec<ItemRow>, sqlx::Error> {
+        let mut out = Vec::new();
+        let mut queue = vec![normalize_id(id)];
+        while let Some(parent) = queue.pop() {
+            let children = sqlx::query_as::<_, ItemRow>("SELECT * FROM items WHERE parent_id = ?")
+                .bind(&parent)
+                .fetch_all(&self.pool)
+                .await?;
+            for child in children {
+                if child.id != parent && !out.iter().any(|o: &ItemRow| o.id == child.id) {
+                    queue.push(child.id.clone());
+                    out.push(child);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn find_container_item(
         &self,
         library_id: &str,
@@ -1118,5 +1138,74 @@ fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
     }
     if let Some(ref access) = q.access {
         push_access_filter(qb, access);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::connect_in_memory;
+    use crate::models::ItemRow;
+
+    fn item(id: &str, library_id: &str, item_type: &str, parent: Option<&str>) -> ItemRow {
+        ItemRow {
+            id: id.into(),
+            parent_id: parent.map(Into::into),
+            library_id: library_id.into(),
+            item_type: item_type.into(),
+            name: id.into(),
+            sort_name: id.into(),
+            original_title: None,
+            overview: None,
+            path: None,
+            container: None,
+            production_year: None,
+            premiere_date: None,
+            index_number: None,
+            parent_index_number: None,
+            series_id: None,
+            series_name: None,
+            season_id: None,
+            album_id: None,
+            album_name: None,
+            artist_names_json: "[]".into(),
+            genres_json: "[]".into(),
+            studios_json: "[]".into(),
+            people_json: "[]".into(),
+            chapters_json: "[]".into(),
+            community_rating: None,
+            official_rating: None,
+            runtime_ticks: None,
+            media_streams_json: "[]".into(),
+            size_bytes: None,
+            date_created: "2026-01-01T00:00:00Z".into(),
+            date_modified: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn item_descendants_walks_parent_links() {
+        let db = connect_in_memory().await.unwrap();
+        let lib = db.create_library("Shows", "tvshows", &[]).await.unwrap();
+        for row in [
+            item("s1", &lib.id, "Series", None),
+            item("s1a", &lib.id, "Season", Some("s1")),
+            item("s1b", &lib.id, "Season", Some("s1")),
+            item("e1", &lib.id, "Episode", Some("s1a")),
+            item("e2", &lib.id, "Episode", Some("s1b")),
+            item("s2", &lib.id, "Series", None),
+            item("s2a", &lib.id, "Season", Some("s2")),
+        ] {
+            db.upsert_item(&row).await.unwrap();
+        }
+        let mut ids: Vec<String> = db
+            .item_descendants("s1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["e1", "e2", "s1a", "s1b"]);
+        assert!(db.item_descendants("e1").await.unwrap().is_empty());
     }
 }

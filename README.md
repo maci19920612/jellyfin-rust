@@ -10,7 +10,7 @@ A full Rust port of the [Jellyfin Media Server](https://github.com/jellyfin/jell
 
 - **Native FFmpeg integration** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libavfilter`, `libavdevice` via `ffmpeg-next`) — zero `ffmpeg` / `ffprobe` CLI subprocess calls in production code.
 - **Pure-Rust WebAssembly frontend** (`crates/jf-web` built with `yew` + `trunk`) implementing the Jellyfin layout, Home shelves, dynamic title-bar libraries, Directory Chooser, Series/Season/Episode views, Settings, Admin Dashboard, and full-screen OSD video player.
-- **Separate `appData` (read-write) and `media` (read-only) volumes** — the server never writes inside the media directory; SQLite, resized image caches, thumbnails, metadata, plugins, and transcodes live exclusively in `appData`.
+- **Separate `appData` and `media` volumes** — the server never creates or changes files inside the media directory; SQLite, resized image caches, thumbnails, metadata, plugins, and transcodes live exclusively in `appData`. The one exception is deleting an item, which deletes its files (see [Deleting media](#deleting-media)); with a read-only `media` volume everything else works and deletes fail with an error.
 - **Jellyfin REST & WebSocket API compatibility**: Startup wizard, Argon2id auth & SHA-256 session tokens, API keys, Libraries & `.ignore` scanner, Movies/Shows/Seasons/Episodes/Music, NFO/Lyrics/TMDB/TVMaze/MusicBrainz metadata, native fMP4 & HLS transcoding, cached `libswscale` downscaled images with ETags, on-demand embedded & external WebVTT subtitles, SyncPlay, Live TV (M3U + XMLTV + DVR timers), opt-in DLNA/UPnP, Plugins, Scheduled Tasks, Playlists, Collections, and Activity Log.
 
 ---
@@ -63,7 +63,7 @@ docker compose up -d
 ```
 
 - `/config` is mounted read-write (`${JF_APP_DATA_DIR:-./app_data}`).
-- `/media` is mounted strictly read-only (`${JF_MEDIA_DIR:-~/Downloads}:/media:ro`).
+- `/media` is mounted writable (`${JF_MEDIA_DIR:-~/Downloads}:/media`) so that deleting an item can delete its files. The server writes nothing else there; add `:ro` to keep it read-only if you never delete from jellyfin-rust (deletes then fail with an error). For deletes to work, the container's user (`uid=1000`) needs write access to the media files and their folders.
 - The container runs as non-root user `jellyfin` (`uid=1000`, `gid=1000`) with a built-in `/health` healthcheck.
 - For Linux Intel/AMD hardware transcoding, set `JF_HWACCEL=vaapi` (or `qsv` for Intel Quick Sync), uncomment the `/dev/dri:/dev/dri` device mapping and the `group_add` entry in `docker-compose.yml`, and set `JF_RENDER_GID` to the id of the host group that owns `/dev/dri/renderD*` (`getent group render | cut -d: -f3`). On a machine with more than one GPU, pick one with `JF_HWACCEL_DEVICE`. See *Hardware transcoding* below.
 
@@ -139,7 +139,7 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--host <addr>` | `JF_HOST` | `host` | `0.0.0.0` (`127.0.0.1` in `start.sh`) | Bind IP address |
 | `--port <port>` | `JF_PORT` | `port` | `8096` | HTTP listen port |
 | `--data-dir <path>` | `JF_DATA_DIR` | `data_dir` | `./app_data` (`/config` in Docker) | Writable `appData` directory for SQLite DB, image resize cache, thumbnails, metadata, plugins, and transcodes |
-| `--media-dir <path>` | `JF_MEDIA_DIR` | `media_dir` | `~/Downloads` (fallback `./media`, `/media` in Docker) | Read-only root directory exposed to the library Directory Chooser; all library paths are strictly confined inside this directory |
+| `--media-dir <path>` | `JF_MEDIA_DIR` | `media_dir` | `~/Downloads` (fallback `./media`, `/media` in Docker) | Root directory exposed to the library Directory Chooser; all library paths are strictly confined inside this directory. The server only reads it, except that deleting an item deletes its files |
 | `--web-dir <path>` | `JF_WEB_DIR` | `web_dir` | Auto-detected `crates/jf-web/dist` | Directory containing the compiled Trunk WASM frontend |
 | `--hwaccel <mode>` | `JF_HWACCEL` | `hwaccel` | `none` (`videotoolbox` in `start.sh`) | Hardware transcoding backend: `none` (`libx264`), `videotoolbox` (macOS), `vaapi` (Linux Intel/AMD), `nvenc` (NVIDIA), `qsv` (Intel Quick Sync). Checked at startup, see *Hardware transcoding* below. An unknown value is logged at ERROR and means `none` |
 | `--hwaccel-device <device>` | `JF_HWACCEL_DEVICE` | `hwaccel_device` | *(the backend's first device)* | GPU for hardware transcoding: a DRM render node for `vaapi` and `qsv` (`/dev/dri/renderD129`, or a stable name such as `/dev/dri/by-path/pci-0000:00:02.0-render`), a CUDA device index for `nvenc` (`1`). Ignored, with a WARN, for `videotoolbox` and `none` |
@@ -202,6 +202,21 @@ app_data/
 ├── transcodes/          # HLS segment directories (idle sessions stopped, size capped)
 └── plugins/             # Local plugin directories (plugin.json)
 ```
+
+### Deleting media
+
+`DELETE /Items/{id}` (the web UI's **Delete**, Jellyfin clients' "Delete media", and cleanup tools such as Maintainerr) deletes the item's files from disk, then the item and everything under it from the database. Only administrators can delete, and the web UI asks first.
+
+| Item | Files deleted | Folders removed |
+| --- | --- | --- |
+| Movie | the video and its sidecar files | the movie's folder |
+| Episode, track | the file and its sidecar files | none |
+| Season | every episode and its sidecar files | the season's folders (not the series folder) |
+| Series | every episode and its sidecar files | the season folders and the series folder |
+| Album | every track and its sidecar files | the album's folders |
+| Artist | every track and its sidecar files | the album folders and the folders above them |
+
+Sidecar files are the files next to a media file named `<name>.<anything>` or `<name>-<anything>`, such as `Movie.nfo`, `Movie.en.srt` or `Movie-poster.jpg`. A folder is removed, with everything left in it (artwork, NFO files, extras), only when it is inside the media folder, is not a library folder or a folder above one, and holds no other video or audio file except extras and samples; otherwise it stays. A symlinked file loses only the link. If a file lies outside the media folder the request is refused (403) and nothing is deleted; if the disk refuses, for example on a read-only mount, the request fails (500) with the reason, and the items whose files are still there stay in the library.
 
 ---
 

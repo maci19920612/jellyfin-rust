@@ -16,7 +16,8 @@ Usage: $(basename "$0") [options]
 Options:
   --app-data, --data-dir <path>   Writable appData volume (DB, cache, transcodes, metadata)
                                   [default: \$JF_APP_DATA_DIR or \$ROOT_DIR/app_data]
-  --media, --media-dir <path>     Read-only media volume exposed to the library folder chooser
+  --media, --media-dir <path>     Media volume exposed to the library folder chooser (only
+                                  read, except that deleting an item deletes its files)
                                   [default: \$JF_MEDIA_DIR or \$HOME/Downloads]
   --host <addr>                   Bind host address [default: \$JF_HOST or 0.0.0.0]
   --port <port>                   HTTP listen port [default: \$JF_PORT or 8096]
@@ -71,7 +72,7 @@ if [ ! -d "$MEDIA_DIR" ]; then
 fi
 MEDIA_DIR="$(cd "$MEDIA_DIR" && pwd)"
 
-# Guard against placing writable appData inside the read-only media volume
+# Guard against placing writable appData inside the media volume
 if [ "$APP_DATA_DIR" = "$MEDIA_DIR" ] || [[ "$APP_DATA_DIR" == "$MEDIA_DIR"/* ]]; then
   echo "Error: appData volume ($APP_DATA_DIR) must be separate from media volume ($MEDIA_DIR)." >&2
   exit 1

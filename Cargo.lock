@@ -1131,6 +1131,7 @@ dependencies = [
  "jf-media",
  "jf-metadata",
  "jf-model",
+ "jf-naming",
  "mime_guess",
  "reqwest",
  "serde",
@@ -1145,6 +1146,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "uuid",
+ "walkdir",
 ]
 
 [[package]]

@@ -346,6 +346,8 @@ pub struct BaseItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_time_ticks: Option<i64>,
     pub is_folder: bool,
+    /// Whether this user may delete the item (and its files) with `DELETE /Items/{id}`.
+    pub can_delete: bool,
     #[serde(rename = "Type")]
     pub item_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -433,6 +435,12 @@ impl BaseItemDto {
             official_rating: row.official_rating.clone(),
             run_time_ticks: row.runtime_ticks,
             is_folder,
+            // Callers pass the admin flag as `include_paths`; only admins may delete.
+            can_delete: include_paths
+                && matches!(
+                    row.item_type.as_str(),
+                    "Movie" | "Episode" | "Audio" | "Series" | "Season" | "MusicAlbum" | "MusicArtist"
+                ),
             item_type: row.item_type.clone(),
             collection_type: None,
             media_type,
@@ -474,6 +482,7 @@ impl BaseItemDto {
             official_rating: None,
             run_time_ticks: None,
             is_folder: true,
+            can_delete: false,
             item_type: "CollectionFolder".to_string(),
             collection_type: Some(lib.collection_type.clone()),
             media_type: None,

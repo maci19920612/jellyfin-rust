@@ -21,8 +21,9 @@ services:
     volumes:
       # Writable appData volume (SQLite DB, resized image cache, transcodes, plugins, metadata)
       - "${JF_APP_DATA_DIR:-./app_data}:/config"
-      # Read-only media volume exposed to the library directory chooser
-      - "${JF_MEDIA_DIR:-~/Downloads}:/media:ro"
+      # Media volume exposed to the library directory chooser. The server only reads it,
+      # except that deleting an item deletes its files; add :ro if you never delete items.
+      - "${JF_MEDIA_DIR:-~/Downloads}:/media"
     # Uncomment for Linux Intel/AMD hardware transcoding (set JF_HWACCEL=vaapi, or qsv for
     # Intel Quick Sync). The container's user must be in the group that owns the render nodes:
     # set JF_RENDER_GID to that group's id on the host (`getent group render | cut -d: -f3`).

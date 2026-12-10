@@ -136,7 +136,7 @@ impl AppState {
     }
 
     /// Validates that `raw_path` resolves inside `self.media_dir` (preventing
-    /// path traversal and symlink escapes outside the configured read-only media volume).
+    /// path traversal and symlink escapes outside the configured media volume).
     pub fn validate_path_in_media_dir(&self, raw_path: &str) -> Result<PathBuf, crate::error::ApiError> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty() {

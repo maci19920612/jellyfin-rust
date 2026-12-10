@@ -1649,6 +1649,7 @@ enum DetailModal {
     EditMetadata,
     EditImages,
     MediaInfo,
+    ConfirmDelete,
 }
 
 #[derive(Properties, PartialEq)]
@@ -2097,9 +2098,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             }
                                             {
                                                 if is_admin {
-                                                    let auth = props.auth.clone();
-                                                    let id = cur.id.clone();
-                                                    let on_toast = props.on_toast.clone();
+                                                    let modal_del = modal.clone();
                                                     let more_open_del = more_open.clone();
                                                     let more_open_edit = more_open.clone();
                                                     let modal_edit = modal.clone();
@@ -2145,18 +2144,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                 style="color:#f87171;"
                                                                 onclick={Callback::from(move |_| {
                                                                     more_open_del.set(false);
-                                                                    let auth = auth.clone();
-                                                                    let id = id.clone();
-                                                                    let on_toast = on_toast.clone();
-                                                                    spawn_local(async move {
-                                                                        match api::delete_empty(&format!("/Items/{id}"), Some(&auth.token)).await {
-                                                                            Ok(_) => {
-                                                                                on_toast.emit("Item deleted".to_string());
-                                                                                router::navigate_back();
-                                                                            }
-                                                                            Err(e) => on_toast.emit(format!("Delete failed: {e}")),
-                                                                        }
-                                                                    });
+                                                                    modal_del.set(DetailModal::ConfirmDelete);
                                                                 })}
                                                             >{icons::delete_icon(18)}<span>{"Delete"}</span></button>
                                                         </>
@@ -2460,6 +2448,47 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                         }
                                                     });
                                                 })}>{"Apply Image"}</button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                            DetailModal::ConfirmDelete => {
+                                let auth = props.auth.clone();
+                                let id = cur.id.clone();
+                                let on_toast = props.on_toast.clone();
+                                let modal_close = modal.clone();
+                                let modal_cancel = modal.clone();
+                                let modal_done = modal.clone();
+                                html! {
+                                    <div class="jf-modal-backdrop">
+                                        <div class="jf-modal">
+                                            <div class="jf-modal-head">
+                                                <span>{"Delete"}</span>
+                                                <button onclick={Callback::from(move |_| modal_close.set(DetailModal::None))}>{"✕"}</button>
+                                            </div>
+                                            <p>{delete_confirmation_text(&cur.name)}</p>
+                                            <div class="jf-modal-actions">
+                                                <button class="jf-btn-secondary" onclick={Callback::from(move |_| modal_cancel.set(DetailModal::None))}>{"Cancel"}</button>
+                                                <button class="jf-btn-danger" onclick={Callback::from(move |_| {
+                                                    let auth = auth.clone();
+                                                    let id = id.clone();
+                                                    let on_toast = on_toast.clone();
+                                                    let modal_done = modal_done.clone();
+                                                    spawn_local(async move {
+                                                        match api::delete_empty(&format!("/Items/{id}"), Some(&auth.token)).await {
+                                                            Ok(_) => {
+                                                                modal_done.set(DetailModal::None);
+                                                                on_toast.emit("Item deleted".to_string());
+                                                                router::navigate_back();
+                                                            }
+                                                            Err(e) => {
+                                                                modal_done.set(DetailModal::None);
+                                                                on_toast.emit(format!("Delete failed: {e}"));
+                                                            }
+                                                        }
+                                                    });
+                                                })}>{"Delete"}</button>
                                             </div>
                                         </div>
                                     </div>
@@ -3290,5 +3319,23 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                 }
             </div>
         </main>
+    }
+}
+
+/// The question the web UI asks before deleting an item and its files.
+fn delete_confirmation_text(name: &str) -> String {
+    format!("Delete \"{name}\"? This removes its files from disk and cannot be undone.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_confirmation_names_the_item() {
+        assert_eq!(
+            delete_confirmation_text("Alpha"),
+            "Delete \"Alpha\"? This removes its files from disk and cannot be undone."
+        );
     }
 }

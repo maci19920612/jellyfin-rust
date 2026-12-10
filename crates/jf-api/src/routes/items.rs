@@ -371,9 +371,13 @@ async fn delete_item(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    if !state.db.delete_item(&item_id).await? {
-        return Err(ApiError::NotFound(format!("Item {item_id} not found")));
-    }
+    // Admin only: admins see every item.
+    let item = state
+        .db
+        .get_item_by_id(&item_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
+    crate::media_delete::delete_item_media(&state, &item).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

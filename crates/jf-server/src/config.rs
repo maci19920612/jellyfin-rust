@@ -27,7 +27,7 @@ pub struct CliArgs {
     #[arg(long, env = "JF_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
 
-    /// Read-only root directory for user media volumes
+    /// Root directory for user media volumes (only read, except that deleting an item deletes its files)
     #[arg(long, env = "JF_MEDIA_DIR")]
     pub media_dir: Option<PathBuf>,
 
