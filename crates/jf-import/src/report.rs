@@ -7,6 +7,12 @@ use std::path::PathBuf;
 #[derive(Debug, Default)]
 pub struct ImportReport {
     pub dry_run: bool,
+    pub users_created: usize,
+    pub users_merged: usize,
+    pub libraries_created: usize,
+    pub libraries_reused: usize,
+    /// Upstream library paths (after mapping) outside the media folder or missing.
+    pub library_paths_skipped: Vec<String>,
     /// Upstream path → what referred to it (`"metadata"`, `"watch state"`, `"playlist"`,
     /// `"collection"`).
     pub unmatched: BTreeMap<String, BTreeSet<&'static str>>,
