@@ -1,0 +1,54 @@
+//! Read-only access to upstream's `jellyfin.db`.
+
+use std::path::Path;
+
+use anyhow::{bail, Context};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+
+pub struct Upstream {
+    pub(crate) pool: SqlitePool,
+    pub(crate) has_linked_children_table: bool,
+}
+
+/// Tables every supported upstream version has.
+const REQUIRED_TABLES: [&str; 3] = ["Users", "UserData", "BaseItems"];
+
+impl Upstream {
+    /// Opens upstream's database read-only and checks it has the tables of Jellyfin 10.11.
+    pub async fn open(db_path: &Path) -> anyhow::Result<Self> {
+        if !db_path.is_file() {
+            bail!(
+                "{} not found: --from must be upstream's data folder (the one with data/ and root/)",
+                db_path.display()
+            );
+        }
+        let options = SqliteConnectOptions::new().filename(db_path).read_only(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .with_context(|| {
+                format!(
+                    "could not open {} read-only; stop upstream Jellyfin or copy its data folder first",
+                    db_path.display()
+                )
+            })?;
+        let tables: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(&pool)
+                .await
+                .with_context(|| format!("could not read {}", db_path.display()))?;
+        let has = |t: &str| tables.iter().any(|(n,)| n == t);
+        if let Some(missing) = REQUIRED_TABLES.iter().find(|t| !has(t)) {
+            bail!(
+                "{} has no {missing} table: the importer needs Jellyfin 10.11 or newer \
+                 (upgrade upstream first, then import)",
+                db_path.display()
+            );
+        }
+        Ok(Self {
+            has_linked_children_table: has("LinkedChildren"),
+            pool,
+        })
+    }
+}
