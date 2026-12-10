@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. Every push to main runs to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Keep file and line numbers in backtraces, but leave out the rest of the debug info so
+  # the cached target directory stays small.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  server:
+    name: Server build and tests
+    runs-on: ubuntu-latest
+    # The image the Dockerfile builds the server in, with the same FFmpeg 7 libraries.
+    container: rust:1-trixie
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install FFmpeg and the build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libswresample-dev libavfilter-dev libavdevice-dev \
+            ffmpeg
+
+      # .cargo/config.toml points FFMPEG_DIR and SDKROOT at macOS paths. The Docker build
+      # skips it through .dockerignore; here the libraries come from pkg-config instead.
+      - name: Drop the macOS-only cargo config
+        run: rm .cargo/config.toml
+
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git/db
+            target
+          key: server-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: server-${{ steps.rust.outputs.version }}-
+
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  web:
+    name: Web build and tests
+    runs-on: ubuntu-latest
+    container: rust:1-trixie
+    timeout-minutes: 30
+    env:
+      # The version the Dockerfile pins.
+      TRUNK_VERSION: 0.21.14
+    defaults:
+      run:
+        working-directory: crates/jf-web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the WebAssembly target and trunk
+        run: |
+          rustup target add wasm32-unknown-unknown
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C /usr/local/bin trunk
+          trunk --version
+
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git/db
+            crates/jf-web/target
+          key: web-${{ steps.rust.outputs.version }}-${{ hashFiles('crates/jf-web/Cargo.lock') }}
+          restore-keys: web-${{ steps.rust.outputs.version }}-
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: trunk build --release
