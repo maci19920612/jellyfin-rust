@@ -2762,7 +2762,8 @@ input, select { font: inherit; color: var(--text); }
 
 @media (max-width: 820px) {
   .jf-detail-body {
-    grid-template-columns: 1fr;
+    /* minmax(0, ...) so no child's min-content width can widen the page */
+    grid-template-columns: minmax(0, 1fr);
     margin-top: -80px;
   }
   .jf-detail-poster {
@@ -2880,6 +2881,11 @@ input, select { font: inherit; color: var(--text); }
     justify-content: center;
     flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .jf-stream-table {
+    /* The desktop 260px minimum is wider than a phone's content column */
+    grid-template-columns: 95px minmax(0, 1fr);
   }
 
   .jf-detail-secondary {
