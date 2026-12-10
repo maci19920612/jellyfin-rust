@@ -217,6 +217,9 @@ async fn copies_upstream_artwork_and_references_media_artwork() {
     let beta = item_at(&db, &fx.beta_file()).await;
     let backdrop = db.get_item_image(&beta.id, "Backdrop").await.unwrap().unwrap();
     assert_eq!(backdrop.path, s(&fx.beta_art()));
+    // Images outside the media folder and upstream's folders are never referenced: the
+    // image endpoint serves stored paths as they are.
+    assert!(db.get_item_image(&beta.id, "Logo").await.unwrap().is_none());
 }
 
 #[tokio::test]

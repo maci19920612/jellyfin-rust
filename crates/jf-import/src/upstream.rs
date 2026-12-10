@@ -16,6 +16,8 @@ pub(crate) struct Source {
     pub up: Upstream,
     pub mapper: crate::paths::PathMapper,
     pub upstream_dirs: Vec<std::path::PathBuf>,
+    /// jellyfin-rust's media folder, canonical.
+    pub media_root: std::path::PathBuf,
 }
 
 /// Tables every supported upstream version has.

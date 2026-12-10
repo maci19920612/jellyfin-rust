@@ -167,6 +167,7 @@ pub async fn build(variant: LinkedChildrenIn) -> Fixture {
     }
     write(&fx.beta_art(), b"beta-backdrop");
     write(&fx.alpha_poster(), b"alpha-poster");
+    write(&fx.elsewhere.join("logo.png"), b"not-media");
 
     // Library definitions.
     let lib = fx.from.join("root/default");
@@ -209,6 +210,7 @@ INSERT INTO Preferences (UserId, Kind, Value) VALUES
     );
     sqlx::raw_sql(&users).execute(&mut conn).await.unwrap();
 
+    let outside_logo = fx.elsewhere.join("logo.png").to_string_lossy().to_string();
     let items = format!(
         r#"
 INSERT INTO BaseItems (Id, Type, Path, Name) VALUES
@@ -239,7 +241,8 @@ INSERT INTO BaseItemImageInfos (Id, Path, ImageType, ItemId) VALUES
     ('E0000000-0000-0000-0000-000000000501', '%MetadataPath%/library/a0/alpha/missing.jpg', 0, '{ALPHA}'),
     ('E0000000-0000-0000-0000-000000000502', '%MetadataPath%/library/a0/alpha/poster.jpg', 0, '{ALPHA}'),
     ('E0000000-0000-0000-0000-000000000503', '/media/movies/Beta (2002)/art/beta-bd.jpg', 2, '{BETA}'),
-    ('E0000000-0000-0000-0000-000000000504', '%MetadataPath%/library/a0/alpha/disc.png', 1, '{ALPHA}');
+    ('E0000000-0000-0000-0000-000000000504', '%MetadataPath%/library/a0/alpha/disc.png', 1, '{ALPHA}'),
+    ('E0000000-0000-0000-0000-000000000505', '{outside_logo}', 4, '{BETA}');
 INSERT INTO Peoples (Id, Name, PersonType) VALUES
     ('F0000000-0000-0000-0000-000000000401', 'Actor One', 'Actor'),
     ('F0000000-0000-0000-0000-000000000402', 'Director One', 'Director');

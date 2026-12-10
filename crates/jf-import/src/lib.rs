@@ -47,6 +47,7 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
             .iter()
             .filter_map(|d| std::fs::canonicalize(d).ok())
             .collect(),
+        media_root: std::fs::canonicalize(&opts.media_dir).unwrap_or_else(|_| opts.media_dir.clone()),
         up,
     };
     let mut report = ImportReport {

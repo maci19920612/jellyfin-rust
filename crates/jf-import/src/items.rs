@@ -284,28 +284,45 @@ async fn read_images(
     Ok(by_item)
 }
 
-/// Sets each supported image type from the first upstream image whose file exists. Files in
-/// upstream's own folders are copied into `<data_dir>/posters`, others are used where they are.
+/// Where an upstream image may come from.
+enum ImageSource {
+    /// Inside upstream's data or metadata folder: copied, as the old install may go away.
+    Upstream,
+    /// Inside jellyfin-rust's media folder: used where it is.
+    Media,
+}
+
+/// Sets each supported image type from the first upstream image whose file exists inside
+/// upstream's folders (copied into `<data_dir>/posters`) or the media folder (used where it
+/// is). Images anywhere else are ignored, because stored image paths are served as they are.
 async fn apply_artwork(
     db: &Db,
     images: &[(String, i64)],
     local_id: &str,
-    upstream_dirs: &[std::path::PathBuf],
+    src: &Source,
     data_dir: &Path,
 ) -> anyhow::Result<usize> {
+    let allowed = |p: &str| -> Option<ImageSource> {
+        let canon = std::fs::canonicalize(p).ok().filter(|c| c.is_file())?;
+        if src.upstream_dirs.iter().any(|d| canon.starts_with(d)) {
+            Some(ImageSource::Upstream)
+        } else if canon.starts_with(&src.media_root) {
+            Some(ImageSource::Media)
+        } else {
+            None
+        }
+    };
     let mut imported = 0;
     for (number, type_name) in IMAGE_TYPES {
-        let Some((path, _)) = images
+        let Some((path, origin)) = images
             .iter()
-            .find(|(p, t)| *t == number && Path::new(p).is_file())
+            .filter(|(_, t)| *t == number)
+            .find_map(|(p, _)| allowed(p).map(|o| (p, o)))
         else {
             continue;
         };
         let source = Path::new(path);
-        let in_upstream = std::fs::canonicalize(source)
-            .map(|c| upstream_dirs.iter().any(|d| c.starts_with(d)))
-            .unwrap_or(false);
-        let stored = if in_upstream {
+        let stored = if matches!(origin, ImageSource::Upstream) {
             let ext = source
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -370,7 +387,7 @@ pub(crate) async fn import_metadata(
         apply_locks(db, item, item_fields, local_id).await?;
         let item_images = images.get(&item.id).map(Vec::as_slice).unwrap_or_default();
         report.artwork_imported +=
-            apply_artwork(db, item_images, local_id, &src.upstream_dirs, data_dir).await?;
+            apply_artwork(db, item_images, local_id, src, data_dir).await?;
     }
     Ok(())
 }
