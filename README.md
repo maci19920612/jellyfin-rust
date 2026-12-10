@@ -231,3 +231,5 @@ cargo test --manifest-path crates/jf-web/Cargo.toml
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --manifest-path crates/jf-web/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 ```
+
+Every pull request to `main` runs the server build and tests and the web build and tests in GitHub Actions (`.github/workflows/ci.yml`). Both checks must pass before the pull request can be merged.
