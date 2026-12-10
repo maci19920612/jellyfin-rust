@@ -170,8 +170,8 @@ fn split_list(raw: &Option<String>) -> Vec<String> {
 /// Upstream values that are set replace jellyfin-rust's; unset ones change nothing.
 async fn apply_metadata(
     db: &Db,
-    up: &Upstream,
     item: &UpstreamItem,
+    people: &[serde_json::Value],
     local_id: &str,
 ) -> anyhow::Result<()> {
     let Some(mut row) = db.get_item_by_id(local_id).await? else {
@@ -207,9 +207,8 @@ async fn apply_metadata(
     if !studios.is_empty() {
         row.studios_json = serde_json::to_string(&studios)?;
     }
-    let people = read_people(up, &item.id).await?;
     if !people.is_empty() {
-        row.people_json = serde_json::to_string(&people)?;
+        row.people_json = serde_json::to_string(people)?;
     }
     row.date_modified = Utc::now().to_rfc3339();
     db.upsert_item(&row).await?;
@@ -219,8 +218,8 @@ async fn apply_metadata(
     Ok(())
 }
 
-/// The item's cast and crew in upstream's order, as jellyfin-rust stores people.
-async fn read_people(up: &Upstream, item_id: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+/// Each item's cast and crew in upstream's order, as jellyfin-rust stores people.
+async fn read_people(up: &Upstream) -> anyhow::Result<HashMap<String, Vec<serde_json::Value>>> {
     let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT m.ItemId, p.Name, p.PersonType, m.Role
          FROM PeopleBaseItemMap m JOIN Peoples p ON p.Id = m.PeopleId
@@ -228,36 +227,30 @@ async fn read_people(up: &Upstream, item_id: &str) -> anyhow::Result<Vec<serde_j
     )
     .fetch_all(&up.pool)
     .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|(iid, ..)| normalize_guid(iid) == item_id)
-        .map(|(_, name, kind, role)| {
-            let mut person = json!({
-                "Name": name,
-                "Type": kind.filter(|k| !k.is_empty()).unwrap_or_else(|| "Actor".to_string()),
-            });
-            if let Some(role) = role.filter(|r| !r.trim().is_empty()) {
-                person["Role"] = json!(role);
-            }
-            person
-        })
-        .collect())
+    let mut by_item: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    for (iid, name, kind, role) in rows {
+        let mut person = json!({
+            "Name": name,
+            "Type": kind.filter(|k| !k.is_empty()).unwrap_or_else(|| "Actor".to_string()),
+        });
+        if let Some(role) = role.filter(|r| !r.trim().is_empty()) {
+            person["Role"] = json!(role);
+        }
+        by_item.entry(normalize_guid(&iid)).or_default().push(person);
+    }
+    Ok(by_item)
 }
 
 /// Upstream's item lock and field locks. A lock set in jellyfin-rust is kept.
 async fn apply_locks(
     db: &Db,
     item: &UpstreamItem,
-    fields: &[(String, i64)],
+    fields: &[i64],
     local_id: &str,
 ) -> anyhow::Result<()> {
     let mut locks = db.get_item_locks(local_id).await?;
     locks.is_locked |= item.is_locked;
-    let mut numbers: Vec<i64> = fields
-        .iter()
-        .filter(|(iid, _)| *iid == item.id)
-        .map(|(_, n)| *n)
-        .collect();
+    let mut numbers = fields.to_vec();
     numbers.sort_unstable();
     for n in numbers {
         if let Some((_, name)) = METADATA_FIELDS.iter().find(|(v, _)| *v == n)
@@ -272,33 +265,39 @@ async fn apply_locks(
     Ok(())
 }
 
-/// Upstream images, in order: (item ID, mapped path, image type number).
-async fn read_images(up: &Upstream, mapper: &PathMapper) -> anyhow::Result<Vec<(String, String, i64)>> {
+/// Upstream images per item, in order: (mapped path, image type number).
+async fn read_images(
+    up: &Upstream,
+    mapper: &PathMapper,
+) -> anyhow::Result<HashMap<String, Vec<(String, i64)>>> {
     let rows: Vec<(String, String, i64)> =
         sqlx::query_as("SELECT ItemId, Path, ImageType FROM BaseItemImageInfos ORDER BY rowid")
             .fetch_all(&up.pool)
             .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(iid, path, t)| (normalize_guid(&iid), mapper.map(&path), t))
-        .collect())
+    let mut by_item: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+    for (iid, path, t) in rows {
+        by_item
+            .entry(normalize_guid(&iid))
+            .or_default()
+            .push((mapper.map(&path), t));
+    }
+    Ok(by_item)
 }
 
 /// Sets each supported image type from the first upstream image whose file exists. Files in
 /// upstream's own folders are copied into `<data_dir>/posters`, others are used where they are.
 async fn apply_artwork(
     db: &Db,
-    images: &[(String, String, i64)],
-    item: &UpstreamItem,
+    images: &[(String, i64)],
     local_id: &str,
     upstream_dirs: &[std::path::PathBuf],
     data_dir: &Path,
 ) -> anyhow::Result<usize> {
     let mut imported = 0;
     for (number, type_name) in IMAGE_TYPES {
-        let Some((_, path, _)) = images
+        let Some((path, _)) = images
             .iter()
-            .find(|(iid, p, t)| *iid == item.id && *t == number && Path::new(p).is_file())
+            .find(|(p, t)| *t == number && Path::new(p).is_file())
         else {
             continue;
         };
@@ -350,23 +349,28 @@ pub(crate) async fn import_metadata(
     report: &mut ImportReport,
 ) -> anyhow::Result<()> {
     let up = &src.up;
-    let fields: Vec<(String, i64)> =
+    let mut fields: HashMap<String, Vec<i64>> = HashMap::new();
+    for (iid, n) in
         sqlx::query_as::<_, (String, i64)>("SELECT ItemId, Id FROM BaseItemMetadataFields")
             .fetch_all(&up.pool)
             .await?
-            .into_iter()
-            .map(|(iid, n)| (normalize_guid(&iid), n))
-            .collect();
+    {
+        fields.entry(normalize_guid(&iid)).or_default().push(n);
+    }
     let images = read_images(up, &src.mapper).await?;
+    let people = read_people(up).await?;
     for item in items {
         let Some(local_id) = index.local_id(&item.id) else {
             report.unmatched.entry(item.path.clone()).or_default().insert("metadata");
             continue;
         };
-        apply_metadata(db, up, item, local_id).await?;
-        apply_locks(db, item, &fields, local_id).await?;
+        let none = Vec::new();
+        apply_metadata(db, item, people.get(&item.id).unwrap_or(&none), local_id).await?;
+        let item_fields = fields.get(&item.id).map(Vec::as_slice).unwrap_or_default();
+        apply_locks(db, item, item_fields, local_id).await?;
+        let item_images = images.get(&item.id).map(Vec::as_slice).unwrap_or_default();
         report.artwork_imported +=
-            apply_artwork(db, &images, item, local_id, &src.upstream_dirs, data_dir).await?;
+            apply_artwork(db, item_images, local_id, &src.upstream_dirs, data_dir).await?;
     }
     Ok(())
 }
