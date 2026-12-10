@@ -10,6 +10,14 @@ pub struct Upstream {
     pub(crate) has_linked_children_table: bool,
 }
 
+/// Everything read from upstream's side: its database, how its paths map, and its own
+/// folders (data and metadata, canonical), whose files are copied rather than referenced.
+pub(crate) struct Source {
+    pub up: Upstream,
+    pub mapper: crate::paths::PathMapper,
+    pub upstream_dirs: Vec<std::path::PathBuf>,
+}
+
 /// Tables every supported upstream version has.
 const REQUIRED_TABLES: [&str; 3] = ["Users", "UserData", "BaseItems"];
 

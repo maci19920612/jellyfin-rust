@@ -125,3 +125,112 @@ async fn reuses_library_with_same_name_and_adds_paths() {
     assert_eq!(movies.collection_type, "mixed");
     assert_eq!(movies.paths(), vec![s(&other), s(&fx.media.join("movies"))]);
 }
+
+async fn item_at(db: &jf_db::Db, path: &std::path::Path) -> jf_db::ItemRow {
+    db.get_item_by_path(&s(path))
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no item at {}", path.display()))
+}
+
+#[tokio::test]
+async fn imports_metadata_and_date_added() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.items_matched, 5);
+
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    assert_eq!(alpha.name, "Alpha Edited");
+    assert_eq!(alpha.sort_name, jf_model::make_sort_name("Alpha Sort"));
+    assert_eq!(alpha.original_title.as_deref(), Some("Alpha Original"));
+    assert_eq!(alpha.overview.as_deref(), Some("Alpha overview from upstream"));
+    assert_eq!(alpha.production_year, Some(2001));
+    assert_eq!(alpha.premiere_date.as_deref(), Some("2001-05-06T00:00:00+00:00"));
+    assert_eq!(alpha.community_rating, Some(7.5));
+    assert_eq!(alpha.official_rating.as_deref(), Some("PG-13"));
+    assert_eq!(alpha.genres(), vec!["Drama", "Sci-Fi"]);
+    assert_eq!(alpha.studios(), vec!["Studio One"]);
+    assert_eq!(alpha.date_created, "2020-01-02T03:04:05.123456700+00:00");
+
+    let beta = item_at(&db, &fx.beta_file()).await;
+    assert_eq!(beta.overview.as_deref(), Some("Beta overview from upstream"));
+    let gamma = item_at(&db, &fx.gamma_dir()).await;
+    assert_eq!(gamma.item_type, "Series");
+    assert_eq!(gamma.overview.as_deref(), Some("Gamma series overview"));
+    assert_eq!(item_at(&db, &fx.e01_file()).await.name, "Pilot");
+    let e02 = item_at(&db, &fx.e02_file()).await;
+    assert!(!e02.name.is_empty(), "a null upstream name keeps the scanned one");
+
+    let ghost = s(&fx.media.join("movies/Ghost/Ghost.mkv"));
+    assert!(report.unmatched[&ghost].contains("metadata"));
+}
+
+#[tokio::test]
+async fn imports_cast_in_order() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    run_import(&db, &fx.options()).await.unwrap();
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    let people: serde_json::Value = serde_json::from_str(&alpha.people_json).unwrap();
+    assert_eq!(
+        people,
+        serde_json::json!([
+            { "Name": "Actor One", "Role": "Hero", "Type": "Actor" },
+            { "Name": "Director One", "Type": "Director" }
+        ])
+    );
+}
+
+#[tokio::test]
+async fn imports_item_and_field_locks() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    run_import(&db, &fx.options()).await.unwrap();
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    let locks = db.get_item_locks(&alpha.id).await.unwrap();
+    assert!(locks.is_locked);
+    assert!(locks.locked_fields.is_empty());
+    let beta = item_at(&db, &fx.beta_file()).await;
+    let locks = db.get_item_locks(&beta.id).await.unwrap();
+    assert!(!locks.is_locked);
+    assert_eq!(locks.locked_fields, vec!["Tags", "Name", "Overview"]);
+}
+
+#[tokio::test]
+async fn copies_upstream_artwork_and_references_media_artwork() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let cache = fx.data.join("cache/images");
+    std::fs::create_dir_all(&cache).unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.artwork_imported, 2);
+
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    let images = db.get_item_images(&alpha.id).await.unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].image_type, "Primary");
+    let copied = fx.data.join(format!("posters/{}_primary.jpg", alpha.id));
+    assert_eq!(images[0].path, s(&copied));
+    assert_eq!(std::fs::read(&copied).unwrap(), b"alpha-poster");
+
+    let beta = item_at(&db, &fx.beta_file()).await;
+    let backdrop = db.get_item_image(&beta.id, "Backdrop").await.unwrap().unwrap();
+    assert_eq!(backdrop.path, s(&fx.beta_art()));
+}
+
+#[tokio::test]
+async fn no_metadata_flag_skips_metadata_and_artwork() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let mut opts = fx.options();
+    opts.no_metadata = true;
+    let report = run_import(&db, &opts).await.unwrap();
+    assert_eq!(report.artwork_imported, 0);
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    assert_eq!(alpha.name, "Alpha");
+    assert_eq!(alpha.overview, None);
+    assert_eq!(db.get_item_locks(&alpha.id).await.unwrap(), jf_db::ItemLocks::default());
+    assert!(db.get_item_images(&alpha.id).await.unwrap().is_empty());
+    assert!(report.unmatched.is_empty() || !report.unmatched.values().any(|r| r.contains("metadata")));
+}

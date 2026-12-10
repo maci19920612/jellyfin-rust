@@ -55,8 +55,11 @@ impl Users {
     }
 }
 
+/// `Users` columns: Id, Username, MaxParentalRatingScore, LastLoginDate, LastActivityDate.
+type UserColumns = (String, String, Option<i64>, Option<String>, Option<String>);
+
 async fn read_users(up: &Upstream) -> anyhow::Result<Vec<UpstreamUser>> {
-    let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<UserColumns> = sqlx::query_as(
         "SELECT Id, Username, MaxParentalRatingScore, LastLoginDate, LastActivityDate
          FROM Users ORDER BY Username",
     )

@@ -674,6 +674,16 @@ impl Db {
         Ok(out)
     }
 
+    /// Sets the date the item was added (which `upsert_item` never changes).
+    pub async fn set_item_date_created(&self, id: &str, date: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE items SET date_created = ? WHERE id = ?")
+            .bind(date)
+            .bind(normalize_id(id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// The item's locks; no locks for an unknown item.
     pub async fn get_item_locks(&self, id: &str) -> Result<ItemLocks, sqlx::Error> {
         let row: Option<(bool, String)> =

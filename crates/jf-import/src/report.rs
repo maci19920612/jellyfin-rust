@@ -13,6 +13,9 @@ pub struct ImportReport {
     pub libraries_reused: usize,
     /// Upstream library paths (after mapping) outside the media folder or missing.
     pub library_paths_skipped: Vec<String>,
+    /// Importable upstream items whose path matched a jellyfin-rust item.
+    pub items_matched: usize,
+    pub artwork_imported: usize,
     /// Upstream path → what referred to it (`"metadata"`, `"watch state"`, `"playlist"`,
     /// `"collection"`).
     pub unmatched: BTreeMap<String, BTreeSet<&'static str>>,

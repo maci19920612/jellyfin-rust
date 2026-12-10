@@ -1,5 +1,6 @@
 //! One-shot import from an upstream Jellyfin 10.11 (or newer) data folder.
 
+mod items;
 mod libraries;
 pub mod paths;
 pub mod report;
@@ -38,13 +39,34 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
         .metadata_dir
         .clone()
         .unwrap_or_else(|| opts.from.join("metadata"));
-    let mapper = PathMapper::new(&opts.from.join("data"), &metadata_dir, opts.path_maps.clone());
+    let src = upstream::Source {
+        mapper: PathMapper::new(&opts.from.join("data"), &metadata_dir, opts.path_maps.clone()),
+        upstream_dirs: [&opts.from, &metadata_dir]
+            .iter()
+            .filter_map(|d| std::fs::canonicalize(d).ok())
+            .collect(),
+        up,
+    };
     let mut report = ImportReport {
         dry_run: opts.dry_run,
         ..Default::default()
     };
 
-    let _users = users::import_users(db, &up, opts.dry_run, &mut report).await?;
-    let _libraries = libraries::import_libraries(db, opts, &mapper, &mut report).await?;
+    let _users = users::import_users(db, &src.up, opts.dry_run, &mut report).await?;
+    let libraries = libraries::import_libraries(db, opts, &src.mapper, &mut report).await?;
+
+    for id in &libraries.changed {
+        if let Some(lib) = db.get_library_by_id(id).await? {
+            tracing::info!(library = %lib.name, "scanning");
+            jf_library::scan_library(db, &lib).await?;
+        }
+    }
+    let items = items::read_items(&src.up, &src.mapper).await?;
+    let index = items::build_index(db, &items).await?;
+    report.items_matched = items.iter().filter(|i| index.local_id(&i.id).is_some()).count();
+
+    if !opts.no_metadata {
+        items::import_metadata(db, &src, &items, &index, &opts.data_dir, &mut report).await?;
+    }
     Ok(report)
 }
