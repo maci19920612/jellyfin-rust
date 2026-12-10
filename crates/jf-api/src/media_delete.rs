@@ -2,8 +2,164 @@
 
 use std::path::{Path, PathBuf};
 
+use jf_db::ItemRow;
 use jf_naming::{is_audio_file, is_extra_or_sample_path, is_video_file};
 use walkdir::WalkDir;
+
+use crate::error::ApiError;
+use crate::routes::metadata::clear_cached_visuals;
+use crate::state::AppState;
+
+/// Items that group others and have no file of their own.
+const CONTAINERS: [&str; 4] = ["Series", "Season", "MusicAlbum", "MusicArtist"];
+
+fn is_container(row: &ItemRow) -> bool {
+    CONTAINERS.contains(&row.item_type.as_str())
+}
+
+/// Deletes `item`'s files from disk, then the rows of the item and everything under it.
+///
+/// Every file is checked to be inside the media folder before anything is deleted. Each
+/// movie, episode or track loses its file first, then its row, then its sidecars, so the
+/// database never lists an item whose file is gone. Afterwards the folders the item owned
+/// are removed when [`folder_removable`] allows it.
+pub async fn delete_item_media(state: &AppState, item: &ItemRow) -> Result<(), ApiError> {
+    let media_root =
+        std::fs::canonicalize(&state.media_dir).unwrap_or_else(|_| state.media_dir.clone());
+    let library_roots: Vec<PathBuf> = state
+        .db
+        .list_libraries()
+        .await?
+        .iter()
+        .flat_map(|l| l.paths())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+
+    let descendants = if is_container(item) {
+        state.db.item_descendants(&item.id).await?
+    } else {
+        Vec::new()
+    };
+    let leaves: Vec<&ItemRow> = std::iter::once(item)
+        .chain(descendants.iter())
+        .filter(|r| !is_container(r) && r.path.is_some())
+        .collect();
+    let own_folder = (item.item_type == "Series")
+        .then(|| item.path.as_deref().map(PathBuf::from))
+        .flatten();
+
+    for path in leaves
+        .iter()
+        .filter_map(|l| l.path.as_deref())
+        .map(Path::new)
+        .chain(own_folder.as_deref())
+    {
+        if entry_location(path).is_some_and(|loc| !loc.starts_with(&media_root)) {
+            return Err(ApiError::Refused(format!(
+                "{} is outside the media folder; nothing was deleted",
+                path.display()
+            )));
+        }
+    }
+
+    let folders = candidate_folders(state, item, &leaves).await?;
+
+    for leaf in &leaves {
+        let Some(file) = leaf.path.as_deref().map(Path::new) else {
+            continue;
+        };
+        let sidecars = sidecar_files(file);
+        remove_file(file, item)?;
+        state.db.delete_item(&leaf.id).await?;
+        clear_cached_visuals(state, &leaf.id, None).await;
+        for sidecar in sidecars {
+            remove_file(&sidecar, item)?;
+        }
+    }
+
+    for folder in folders {
+        if folder_removable(&folder, &media_root, &library_roots) {
+            std::fs::remove_dir_all(&folder).or_else(not_found_ok).map_err(|e| storage(&folder, item, &e))?;
+        }
+    }
+
+    for row in descendants.iter().chain(std::iter::once(item)) {
+        if state.db.delete_item(&row.id).await? {
+            clear_cached_visuals(state, &row.id, None).await;
+        }
+    }
+    tracing::info!(item = %item.name, kind = %item.item_type, files = leaves.len(), "deleted item and its files");
+    Ok(())
+}
+
+/// The folders `item` owns, deepest first: a movie's folder, a season's episode folders
+/// (not the series folder), a series' episode folders and its own folder, an album's track
+/// folders, an artist's track folders and the folders above them.
+async fn candidate_folders(
+    state: &AppState,
+    item: &ItemRow,
+    leaves: &[&ItemRow],
+) -> Result<Vec<PathBuf>, ApiError> {
+    let parents: Vec<PathBuf> = leaves
+        .iter()
+        .filter_map(|l| l.path.as_deref())
+        .filter_map(|p| Path::new(p).parent().map(Path::to_path_buf))
+        .collect();
+    let mut folders: Vec<PathBuf> = match item.item_type.as_str() {
+        "Movie" => parents,
+        "Season" => {
+            let series_id = item.series_id.as_deref().or(item.parent_id.as_deref());
+            let series_dir = match series_id {
+                Some(id) => state.db.get_item_by_id(id).await?.and_then(|s| s.path),
+                None => None,
+            };
+            let series_dir = series_dir.map(|d| canonical_or(Path::new(&d)));
+            parents
+                .into_iter()
+                .filter(|p| Some(canonical_or(p)) != series_dir)
+                .collect()
+        }
+        "Series" => parents.into_iter().chain(item.path.as_deref().map(PathBuf::from)).collect(),
+        "MusicAlbum" => parents,
+        "MusicArtist" => {
+            let above: Vec<PathBuf> = parents.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+            parents.into_iter().chain(above).collect()
+        }
+        _ => Vec::new(),
+    };
+    folders.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
+    folders.dedup();
+    Ok(folders)
+}
+
+fn canonical_or(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Where the directory entry `path` really is: its canonical folder plus its own name, so a
+/// symlink stays the link rather than its target. `None` when its folder does not exist.
+fn entry_location(path: &Path) -> Option<PathBuf> {
+    let folder = std::fs::canonicalize(path.parent()?).ok()?;
+    Some(folder.join(path.file_name()?))
+}
+
+fn not_found_ok(e: std::io::Error) -> std::io::Result<()> {
+    if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
+}
+
+fn remove_file(path: &Path, item: &ItemRow) -> Result<(), ApiError> {
+    std::fs::remove_file(path)
+        .or_else(not_found_ok)
+        .map_err(|e| storage(path, item, &e))
+}
+
+fn storage(path: &Path, item: &ItemRow, e: &std::io::Error) -> ApiError {
+    ApiError::Storage(format!(
+        "Could not delete {} of \"{}\": {e}. The media folder must be writable for deleting items.",
+        path.display(),
+        item.name
+    ))
+}
 
 /// Files next to `media_file` that belong to it: named `<stem>.<anything>` or
 /// `<stem>-<anything>` (subtitles, NFO, artwork), and not video or audio files themselves.

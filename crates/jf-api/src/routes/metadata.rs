@@ -301,7 +301,7 @@ async fn set_item_image_url(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn clear_cached_visuals(state: &AppState, norm_id: &str, image_type: Option<&str>) {
+pub(crate) async fn clear_cached_visuals(state: &AppState, norm_id: &str, image_type: Option<&str>) {
     let _ = state.db.delete_item_images(norm_id, image_type).await;
     let _ = tokio::fs::remove_file(state.data_dir.join("posters").join(format!("{norm_id}.jpg"))).await;
     let _ = tokio::fs::remove_file(state.data_dir.join("backdrops").join(format!("{norm_id}.jpg"))).await;
