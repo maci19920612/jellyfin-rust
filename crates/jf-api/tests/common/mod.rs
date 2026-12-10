@@ -192,18 +192,22 @@ impl Drop for TestHarness {
     }
 }
 
+/// The ffmpeg command line tool: Homebrew's on macOS, otherwise the one on PATH.
+pub fn ffmpeg_bin() -> &'static str {
+    if std::path::Path::new("/opt/homebrew/bin/ffmpeg").exists() {
+        "/opt/homebrew/bin/ffmpeg"
+    } else {
+        "ffmpeg"
+    }
+}
+
 pub fn generate_mkv_fixture(out_path: &std::path::Path) -> bool {
     let srt_path = out_path.with_extension("tmp.srt");
     let _ = std::fs::write(
         &srt_path,
         "1\n00:00:00,100 --> 00:00:02,000\nHello from embedded subtitle!\n",
     );
-    let ffmpeg_bin = if std::path::Path::new("/opt/homebrew/bin/ffmpeg").exists() {
-        "/opt/homebrew/bin/ffmpeg"
-    } else {
-        "ffmpeg"
-    };
-    let status = Command::new(ffmpeg_bin)
+    let status = Command::new(ffmpeg_bin())
         .args([
             "-y",
             "-hide_banner",
