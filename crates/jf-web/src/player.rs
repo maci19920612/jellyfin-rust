@@ -474,6 +474,44 @@ fn should_clear_buffering_on_timeupdate(
     ready_state >= 3 && (current_time > 0.05 || !paused)
 }
 
+/// What the centre of the player shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CenterOverlay {
+    /// The error card.
+    Error,
+    /// The "Tap to Play" button: the browser refused to start playback by itself.
+    TapToPlay,
+    /// The loading spinner.
+    Spinner,
+    Nothing,
+}
+
+/// Whether a rejected `play()` means the browser refused to start playback without a user
+/// gesture (`NotAllowedError`), rather than, say, a new source interrupting it (`AbortError`).
+fn is_play_refusal(error: &wasm_bindgen::JsValue) -> bool {
+    js_sys::Reflect::get(error, &wasm_bindgen::JsValue::from_str("name"))
+        .ok()
+        .and_then(|name| name.as_string())
+        .is_some_and(|name| name == "NotAllowedError")
+}
+
+fn center_overlay(
+    has_error: bool,
+    autoplay_blocked: bool,
+    is_paused: bool,
+    is_buffering: bool,
+) -> CenterOverlay {
+    if has_error {
+        CenterOverlay::Error
+    } else if autoplay_blocked && is_paused {
+        CenterOverlay::TapToPlay
+    } else if is_buffering {
+        CenterOverlay::Spinner
+    } else {
+        CenterOverlay::Nothing
+    }
+}
+
 /// Whether a stream that failed with `MediaError` `code` may restart by itself. Only transcoded
 /// streams do: the server stops idle HLS sessions, after which their segments answer 404. Such
 /// a failed load or a dropped connection can surface as a network (2) or a decode (3) error.
@@ -822,6 +860,33 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
+    // Start each new stream with play() as well as `autoplay`: when the browser refuses to start
+    // before it has loaded any data (iOS can), no media event fires, and only play()'s rejection
+    // tells us to offer Tap to Play.
+    {
+        let video_ref = video_ref.clone();
+        let is_paused = is_paused.clone();
+        let autoplay_blocked = autoplay_blocked.clone();
+        let osd_visible = osd_visible.clone();
+        use_effect_with((stream_url.clone(), *seek_generation), move |_| {
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>()
+                && v.paused()
+                && let Ok(promise) = v.play()
+            {
+                spawn_local(async move {
+                    if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await
+                        && is_play_refusal(&err)
+                    {
+                        is_paused.set(true);
+                        autoplay_blocked.set(true);
+                        osd_visible.set(true);
+                    }
+                });
+            }
+            || ()
+        });
+    }
+
     let active_subtitle = (*subtitle_idx).and_then(|idx| {
         subtitle_streams
             .iter()
@@ -966,9 +1031,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         let is_paused = is_paused.clone();
                         let autoplay_blocked = autoplay_blocked.clone();
                         spawn_local(async move {
-                            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
+                            if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await {
                                 is_paused.set(true);
-                                autoplay_blocked.set(true);
+                                autoplay_blocked.set(is_play_refusal(&err));
                             }
                         });
                     }
@@ -1629,11 +1694,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             let autoplay_blocked = autoplay_blocked.clone();
                             let osd_visible = osd_visible.clone();
                             spawn_local(async move {
-                                if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
-                                    // Safari / iOS blocked unmuted autoplay; surface center Play button
+                                if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await {
                                     is_paused.set(true);
-                                    autoplay_blocked.set(true);
-                                    osd_visible.set(true);
+                                    if is_play_refusal(&err) {
+                                        // Safari / iOS blocked unmuted autoplay; surface center Play button
+                                        autoplay_blocked.set(true);
+                                        osd_visible.set(true);
+                                    }
                                 }
                             });
                         }
@@ -1908,53 +1975,60 @@ pub fn video_player(props: &PlayerProps) -> Html {
             }
 
             {
-                if let Some(err_msg) = (*playback_error).clone() {
-                    let seek_generation = seek_generation.clone();
-                    let playback_error = playback_error.clone();
-                    let is_buffering = is_buffering.clone();
-                    html! {
-                        <div class="jf-player-error-wrap" role="alert">
-                            <div class="jf-player-error-card">
-                                <div class="jf-player-error-title">{"Playback failed"}</div>
-                                <div class="jf-player-error-msg">{err_msg}</div>
+                match center_overlay(
+                    playback_error.is_some(),
+                    *autoplay_blocked,
+                    *is_paused,
+                    *is_buffering,
+                ) {
+                    CenterOverlay::Error => {
+                        let err_msg = (*playback_error).clone().unwrap_or_default();
+                        let seek_generation = seek_generation.clone();
+                        let playback_error = playback_error.clone();
+                        let is_buffering = is_buffering.clone();
+                        html! {
+                            <div class="jf-player-error-wrap" role="alert">
+                                <div class="jf-player-error-card">
+                                    <div class="jf-player-error-title">{"Playback failed"}</div>
+                                    <div class="jf-player-error-msg">{err_msg}</div>
+                                    <button
+                                        type="button"
+                                        class="jf-player-error-retry"
+                                        onclick={Callback::from(move |e: MouseEvent| {
+                                            e.stop_propagation();
+                                            playback_error.set(None);
+                                            is_buffering.set(true);
+                                            seek_generation.set(*seek_generation + 1);
+                                        })}
+                                    >{"Retry"}</button>
+                                </div>
+                            </div>
+                        }
+                    }
+                    CenterOverlay::TapToPlay => {
+                        let toggle_play = toggle_play.clone();
+                        html! {
+                            <div class="jf-player-center-play-wrap">
                                 <button
                                     type="button"
-                                    class="jf-player-error-retry"
+                                    class="jf-player-center-play-btn"
+                                    aria-label="Tap to Play"
                                     onclick={Callback::from(move |e: MouseEvent| {
                                         e.stop_propagation();
-                                        playback_error.set(None);
-                                        is_buffering.set(true);
-                                        seek_generation.set(*seek_generation + 1);
+                                        toggle_play.emit(());
                                     })}
-                                >{"Retry"}</button>
+                                >
+                                    {icons::play_arrow(44)}
+                                </button>
                             </div>
-                        </div>
+                        }
                     }
-                } else if *autoplay_blocked && *is_paused && !*is_buffering {
-                    let toggle_play = toggle_play.clone();
-                    html! {
-                        <div class="jf-player-center-play-wrap">
-                            <button
-                                type="button"
-                                class="jf-player-center-play-btn"
-                                aria-label="Tap to Play"
-                                onclick={Callback::from(move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    toggle_play.emit(());
-                                })}
-                            >
-                                {icons::play_arrow(44)}
-                            </button>
-                        </div>
-                    }
-                } else if *is_buffering {
-                    html! {
+                    CenterOverlay::Spinner => html! {
                         <div class="jf-player-spinner-wrap" role="status" aria-label="Loading stream">
                             <div class="jf-player-spinner" />
                         </div>
-                    }
-                } else {
-                    html! {}
+                    },
+                    CenterOverlay::Nothing => html! {},
                 }
             }
 
@@ -2738,6 +2812,24 @@ mod tests {
             hls_url,
             "/Videos/vid1/master.m3u8?api_key=tok123&playSessionId=hls-vid1-123-0-1-4m&startTimeTicks=120000000&audioStreamIndex=1&maxHeight=720&videoBitrate=4000000"
         );
+    }
+
+    #[test]
+    fn a_refused_start_shows_tap_to_play_even_before_any_data_loads() {
+        // iOS can refuse play() before it loads anything: the element stays paused with no
+        // data, so the player is still "loading". Only a tap can start it.
+        assert_eq!(center_overlay(false, true, true, true), CenterOverlay::TapToPlay);
+        assert_eq!(center_overlay(false, true, true, false), CenterOverlay::TapToPlay);
+    }
+
+    #[test]
+    fn the_centre_shows_errors_first_then_the_spinner_while_loading() {
+        assert_eq!(center_overlay(true, true, true, true), CenterOverlay::Error);
+        assert_eq!(center_overlay(false, false, false, true), CenterOverlay::Spinner);
+        // Paused by the user, still buffering: no Tap to Play.
+        assert_eq!(center_overlay(false, false, true, true), CenterOverlay::Spinner);
+        assert_eq!(center_overlay(false, false, false, false), CenterOverlay::Nothing);
+        assert_eq!(center_overlay(false, false, true, false), CenterOverlay::Nothing);
     }
 
     #[test]
