@@ -7,7 +7,7 @@ use jf_api::{build_router, AppState};
 use serde_json::json;
 use tower::ServiceExt;
 
-use common::{generate_mkv_fixture, mk_item_row, write_test_bmp, TestHarness};
+use common::{ffmpeg_bin, generate_mkv_fixture, mk_item_row, write_test_bmp, TestHarness};
 
 #[tokio::test]
 async fn startup_wizard_branding_and_system_endpoints() {
@@ -1536,7 +1536,7 @@ async fn safari_and_ios_hls_api_key_chain_and_byte_ranges_e2e() {
     let media_dir = h.tmp_dir.join("media");
     std::fs::create_dir_all(&media_dir).unwrap();
     let mkv_path = media_dir.join("Safari Test (2024).mkv");
-    let st = std::process::Command::new("/opt/homebrew/bin/ffmpeg")
+    let st = std::process::Command::new(ffmpeg_bin())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=3:size=640x360:rate=24",

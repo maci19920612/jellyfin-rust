@@ -11,13 +11,13 @@ use jf_media::TranscodeLimits;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use common::{mk_item_row, TestHarness};
+use common::{ffmpeg_bin, mk_item_row, TestHarness};
 
 /// Writes a 4 s H.264 + AAC clip with a keyframe on every frame. Remuxed to fMP4 that is one
 /// fragment per frame, more than the stream channel buffers, so a stream nobody reads keeps
 /// its transcode slot.
 fn make_blocking_clip(path: &std::path::Path) {
-    let status = std::process::Command::new("/opt/homebrew/bin/ffmpeg")
+    let status = std::process::Command::new(ffmpeg_bin())
         .args([
             "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=25",
