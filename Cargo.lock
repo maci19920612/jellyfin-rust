@@ -1278,6 +1278,7 @@ dependencies = [
  "jf-api",
  "jf-auth",
  "jf-db",
+ "jf-import",
  "jf-media",
  "serde",
  "tokio",
