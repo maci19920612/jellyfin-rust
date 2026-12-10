@@ -2527,17 +2527,17 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 }
                             }
                         }
-                        <button class="jf-osd-btn" title="Rewind 10s (J)" onclick={Callback::from({
+                        <button class="jf-osd-btn" title="Rewind 10s (J)" aria-label="Rewind" onclick={Callback::from({
                             let on_skip_back = on_skip_back.clone();
                             move |_| on_skip_back.emit(())
                         })}>{icons::fast_rewind(22)}</button>
-                        <button class="jf-osd-btn jf-osd-play-btn" title="Play / Pause (Space)" onclick={Callback::from({
+                        <button class="jf-osd-btn jf-osd-play-btn" title="Play / Pause (Space)" aria-label="Play or Pause" onclick={Callback::from({
                             let toggle_play = toggle_play.clone();
                             move |_| toggle_play.emit(())
                         })}>
                             { if *is_paused { icons::play_arrow(26) } else { icons::pause(26) } }
                         </button>
-                        <button class="jf-osd-btn" title="Fast Forward 30s (L)" onclick={Callback::from({
+                        <button class="jf-osd-btn" title="Fast Forward 30s (L)" aria-label="Fast Forward" onclick={Callback::from({
                             let on_skip_fwd = on_skip_fwd.clone();
                             move |_| on_skip_fwd.emit(())
                         })}>{icons::fast_forward(22)}</button>
@@ -2580,6 +2580,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         <button
                             class={classes!("jf-osd-btn", (*is_fav).then_some("fav"))}
                             title="Favorite"
+                            aria-label="Favorite"
                             onclick={on_toggle_fav}
                         >{icons::favorite(20)}</button>
                         {
@@ -2588,6 +2589,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     <button
                                         class={classes!("jf-osd-btn", (subtitle_idx.is_some() || *open_menu == OpenMenu::Subtitles).then_some("active"))}
                                         title="Subtitles"
+                                        aria-label="Subtitles"
                                         onclick={Callback::from({
                                             let open_menu = open_menu.clone();
                                             move |_| open_menu.set(if *open_menu == OpenMenu::Subtitles { OpenMenu::None } else { OpenMenu::Subtitles })
@@ -2604,6 +2606,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     <button
                                         class={classes!("jf-osd-btn", (*open_menu == OpenMenu::Audio).then_some("active"))}
                                         title="Audio Track"
+                                        aria-label="Audio Track"
                                         onclick={Callback::from({
                                             let open_menu = open_menu.clone();
                                             move |_| open_menu.set(if *open_menu == OpenMenu::Audio { OpenMenu::None } else { OpenMenu::Audio })
@@ -2614,7 +2617,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 html! {}
                             }
                         }
-                        <button class="jf-osd-btn" title="Mute (M)" onclick={Callback::from({
+                        <button class="jf-osd-btn" title="Mute (M)" aria-label="Mute" onclick={Callback::from({
                             let on_toggle_mute = on_toggle_mute.clone();
                             move |_| on_toggle_mute.emit(())
                         })}>
@@ -2636,17 +2639,19 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         <button
                             class={classes!("jf-osd-btn", cast_device.is_some().then_some("active"))}
                             title={(*cast_device).as_ref().map(|d| format!("Casting to {d} (click to stop)")).unwrap_or_else(|| "Cast to Chromecast".to_string())}
+                            aria-label="Cast"
                             onclick={on_cast_click}
                         >{if cast_device.is_some() { icons::cast_connected(20) } else { icons::cast(20) }}</button>
                         <button
                             class={classes!("jf-osd-btn", is_settings_open.then_some("active"))}
                             title="Settings"
+                            aria-label="Settings"
                             onclick={Callback::from({
                                 let open_menu = open_menu.clone();
                                 move |_| open_menu.set(if is_settings_open { OpenMenu::None } else { OpenMenu::SettingsMain })
                             })}
                         >{icons::settings(20)}</button>
-                        <button class="jf-osd-btn jf-osd-fullscreen-btn" title="Fullscreen (F)" onclick={Callback::from({
+                        <button class="jf-osd-btn jf-osd-fullscreen-btn" title="Fullscreen (F)" aria-label="Fullscreen" onclick={Callback::from({
                             let on_fullscreen = on_fullscreen.clone();
                             move |_| on_fullscreen.emit(())
                         })}>{icons::fullscreen(22)}</button>
