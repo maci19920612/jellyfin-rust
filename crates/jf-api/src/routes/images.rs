@@ -484,6 +484,32 @@ async fn save_remote_art(
     None
 }
 
+/// Which built-in online providers an item's library uses.
+struct BuiltinUse {
+    tmdb_images: bool,
+    tvmaze_images: bool,
+    tmdb_metadata: bool,
+    tvmaze_metadata: bool,
+}
+
+impl BuiltinUse {
+    async fn for_item(state: &AppState, item: &ItemRow) -> Self {
+        use crate::providers::{image_sources, metadata_sources, Builtin, Source, SourceId};
+        let none = BuiltinUse { tmdb_images: false, tvmaze_images: false, tmdb_metadata: false, tvmaze_metadata: false };
+        let Some(kind) = jf_plugin_sdk::ItemKind::parse(&item.item_type) else { return none };
+        let Ok(Some(library)) = state.db.get_library(&item.library_id).await else { return none };
+        let images = image_sources(state, &library, kind).await;
+        let metadata = metadata_sources(state, &library, kind).await;
+        let has = |list: &[Source], b: Builtin| list.iter().any(|s| s.id == SourceId::Builtin(b));
+        BuiltinUse {
+            tmdb_images: has(&images, Builtin::Tmdb),
+            tvmaze_images: has(&images, Builtin::TvMaze),
+            tmdb_metadata: has(&metadata, Builtin::Tmdb),
+            tvmaze_metadata: has(&metadata, Builtin::TvMaze),
+        }
+    }
+}
+
 async fn try_fetch_remote_artwork(
     state: &AppState,
     mut item: ItemRow,
@@ -506,39 +532,50 @@ async fn try_fetch_remote_artwork(
         return None;
     }
 
+    // Only the built-in providers the item's library uses for images are asked, and their
+    // details fill empty fields only where the library also uses them for metadata.
+    let uses = BuiltinUse::for_item(state, &item).await;
+    if !uses.tmdb_images && !uses.tvmaze_images {
+        return None;
+    }
+
     // 1. Primary provider: TheMovieDb (same default data source as upstream Jellyfin)
     let tmdb = TmdbProvider::with_optional_key(state.tmdb_api_key.as_deref());
-    let tmdb_meta = match item.item_type.as_str() {
-        "Movie" => {
-            tmdb.fetch_movie_with_hint(&item.name, item.production_year, item.path.as_deref())
-                .await
-        }
-        "Series" => {
-            tmdb.fetch_series_with_hint(&item.name, item.production_year, item.path.as_deref())
-                .await
-        }
-        "Season" => {
-            let series_name = item.series_name.clone().unwrap_or_else(|| item.name.clone());
-            // Internal: the series path is only a lookup hint for the metadata provider.
-            let series_path = if let Some(ref sid) = item.series_id {
-                state
-                    .db
-                    .get_item_by_id(sid)
+    let tmdb_meta = if !uses.tmdb_images {
+        None
+    } else {
+        match item.item_type.as_str() {
+            "Movie" => {
+                tmdb.fetch_movie_with_hint(&item.name, item.production_year, item.path.as_deref())
                     .await
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.path)
-            } else {
-                None
-            };
-            tmdb.fetch_series_with_hint(&series_name, None, series_path.as_deref())
-                .await
+            }
+            "Series" => {
+                tmdb.fetch_series_with_hint(&item.name, item.production_year, item.path.as_deref())
+                    .await
+            }
+            "Season" => {
+                let series_name = item.series_name.clone().unwrap_or_else(|| item.name.clone());
+                // Internal: the series path is only a lookup hint for the metadata provider.
+                let series_path = if let Some(ref sid) = item.series_id {
+                    state
+                        .db
+                        .get_item_by_id(sid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.path)
+                } else {
+                    None
+                };
+                tmdb.fetch_series_with_hint(&series_name, None, series_path.as_deref())
+                    .await
+            }
+            _ => None,
         }
-        _ => None,
     };
 
     if let Some(meta) = tmdb_meta {
-        if matches!(item.item_type.as_str(), "Movie" | "Series") {
+        if uses.tmdb_metadata && matches!(item.item_type.as_str(), "Movie" | "Series") {
             let mut changed = false;
             if item.overview.is_none() && meta.overview.is_some() {
                 item.overview = meta.overview.clone();
@@ -591,7 +628,7 @@ async fn try_fetch_remote_artwork(
     }
 
     // 2. Fallback for Series & Season Primary covers: TVMaze
-    if !is_backdrop && matches!(item.item_type.as_str(), "Series" | "Season") {
+    if uses.tvmaze_images && !is_backdrop && matches!(item.item_type.as_str(), "Series" | "Season") {
         let series_name = if item.item_type == "Series" {
             item.name.clone()
         } else {
@@ -599,7 +636,7 @@ async fn try_fetch_remote_artwork(
         };
         let provider = TvMazeProvider::new();
         if let Some(show) = provider.fetch_show(&series_name).await {
-            if item.item_type == "Series" {
+            if uses.tvmaze_metadata && item.item_type == "Series" {
                 let mut changed = false;
                 if item.overview.is_none() && show.overview.is_some() {
                     item.overview = show.overview.clone();
