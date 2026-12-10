@@ -4,8 +4,8 @@ use chrono::Utc;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::{
-    ItemAccess, ItemImageRow, ItemQuery, ItemRow, LibraryRow, SessionRow, UserItemDataRow,
-    UserRow,
+    ItemAccess, ItemImageRow, ItemLocks, ItemQuery, ItemRow, LibraryRow, SessionRow,
+    UserItemDataRow, UserRow,
 };
 use crate::{new_id, normalize_id};
 
@@ -648,6 +648,33 @@ impl Db {
         Ok(out)
     }
 
+    /// The item's locks; no locks for an unknown item.
+    pub async fn get_item_locks(&self, id: &str) -> Result<ItemLocks, sqlx::Error> {
+        let row: Option<(bool, String)> =
+            sqlx::query_as("SELECT is_locked, locked_fields_json FROM items WHERE id = ?")
+                .bind(normalize_id(id))
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row
+            .map(|(is_locked, fields)| ItemLocks {
+                is_locked,
+                locked_fields: serde_json::from_str(&fields).unwrap_or_default(),
+            })
+            .unwrap_or_default())
+    }
+
+    /// Replaces the item's locks. Returns false if the item does not exist.
+    pub async fn set_item_locks(&self, id: &str, locks: &ItemLocks) -> Result<bool, sqlx::Error> {
+        let fields = serde_json::to_string(&locks.locked_fields).unwrap_or_else(|_| "[]".into());
+        let res = sqlx::query("UPDATE items SET is_locked = ?, locked_fields_json = ? WHERE id = ?")
+            .bind(locks.is_locked)
+            .bind(fields)
+            .bind(normalize_id(id))
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn find_container_item(
         &self,
         library_id: &str,
@@ -1144,7 +1171,7 @@ fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
 #[cfg(test)]
 mod tests {
     use crate::connect_in_memory;
-    use crate::models::ItemRow;
+    use crate::models::{ItemLocks, ItemRow};
 
     fn item(id: &str, library_id: &str, item_type: &str, parent: Option<&str>) -> ItemRow {
         ItemRow {
@@ -1207,5 +1234,117 @@ mod tests {
         ids.sort();
         assert_eq!(ids, vec!["e1", "e2", "s1a", "s1b"]);
         assert!(db.item_descendants("e1").await.unwrap().is_empty());
+    }
+
+    pub(crate) fn sample_item(id: &str, library_id: &str) -> ItemRow {
+        ItemRow {
+            id: id.into(),
+            parent_id: None,
+            library_id: library_id.into(),
+            item_type: "Movie".into(),
+            name: "Original".into(),
+            sort_name: "original".into(),
+            original_title: Some("Original Title".into()),
+            overview: Some("Original overview".into()),
+            path: Some(format!("/media/{id}.mkv")),
+            container: Some("mkv".into()),
+            production_year: Some(2001),
+            premiere_date: Some("2001-01-01".into()),
+            index_number: None,
+            parent_index_number: None,
+            series_id: None,
+            series_name: None,
+            season_id: None,
+            album_id: None,
+            album_name: None,
+            artist_names_json: "[]".into(),
+            genres_json: r#"["Drama"]"#.into(),
+            studios_json: r#"["Studio"]"#.into(),
+            people_json: "[]".into(),
+            chapters_json: "[]".into(),
+            community_rating: Some(7.0),
+            official_rating: Some("PG".into()),
+            runtime_ticks: Some(100),
+            media_streams_json: "[]".into(),
+            size_bytes: Some(10),
+            date_created: "2020-01-01T00:00:00+00:00".into(),
+            date_modified: "2020-01-01T00:00:00+00:00".into(),
+        }
+    }
+
+    fn changed(original: &ItemRow) -> ItemRow {
+        let mut t = original.clone();
+        t.name = "Changed".into();
+        t.sort_name = "changed".into();
+        t.original_title = Some("Changed Title".into());
+        t.overview = Some("Changed overview".into());
+        t.production_year = Some(2002);
+        t.premiere_date = Some("2002-02-02".into());
+        t.genres_json = r#"["Comedy"]"#.into();
+        t.studios_json = r#"["Other"]"#.into();
+        t.people_json = r#"[{"Name":"Someone"}]"#.into();
+        t.community_rating = Some(9.0);
+        t.official_rating = Some("R".into());
+        t.runtime_ticks = Some(200);
+        t
+    }
+
+    #[tokio::test]
+    async fn item_locks_round_trip_and_survive_upsert() {
+        let db = connect_in_memory().await.unwrap();
+        let lib = db.create_library("Movies", "movies", &[]).await.unwrap();
+        let item = sample_item("a1", &lib.id);
+        db.upsert_item(&item).await.unwrap();
+        assert_eq!(db.get_item_locks("a1").await.unwrap(), ItemLocks::default());
+
+        let locks = ItemLocks {
+            is_locked: true,
+            locked_fields: vec!["Name".into(), "Overview".into()],
+        };
+        assert!(db.set_item_locks("a1", &locks).await.unwrap());
+        db.upsert_item(&item).await.unwrap();
+        assert_eq!(db.get_item_locks("a1").await.unwrap(), locks);
+        assert!(!db.set_item_locks("missing", &locks).await.unwrap());
+    }
+
+    #[test]
+    fn restore_locked_copies_field_locked_values() {
+        let original = sample_item("a1", "lib");
+        let mut target = changed(&original);
+        let locks = ItemLocks {
+            is_locked: false,
+            locked_fields: vec!["name".into(), "Cast".into(), "Runtime".into()],
+        };
+        assert!(locks.is_field_locked("Name"));
+        assert!(!locks.is_field_locked("Overview"));
+        locks.restore_locked(&mut target, &original);
+        assert_eq!(target.name, "Original");
+        assert_eq!(target.sort_name, "original");
+        assert_eq!(target.people_json, "[]");
+        assert_eq!(target.runtime_ticks, Some(100));
+        assert_eq!(target.overview.as_deref(), Some("Changed overview"));
+        assert_eq!(target.genres_json, r#"["Comedy"]"#);
+    }
+
+    #[test]
+    fn restore_locked_item_lock_keeps_runtime_unlocked() {
+        let original = sample_item("a1", "lib");
+        let mut target = changed(&original);
+        let locks = ItemLocks {
+            is_locked: true,
+            locked_fields: vec![],
+        };
+        assert!(locks.is_field_locked("Overview"));
+        locks.restore_locked(&mut target, &original);
+        assert_eq!(target.name, "Original");
+        assert_eq!(target.original_title.as_deref(), Some("Original Title"));
+        assert_eq!(target.overview.as_deref(), Some("Original overview"));
+        assert_eq!(target.production_year, Some(2001));
+        assert_eq!(target.premiere_date.as_deref(), Some("2001-01-01"));
+        assert_eq!(target.genres_json, r#"["Drama"]"#);
+        assert_eq!(target.studios_json, r#"["Studio"]"#);
+        assert_eq!(target.community_rating, Some(7.0));
+        assert_eq!(target.official_rating.as_deref(), Some("PG"));
+        assert_eq!(target.runtime_ticks, Some(200));
     }
 }
