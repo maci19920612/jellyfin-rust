@@ -36,6 +36,20 @@ a { color: inherit; text-decoration: none; }
 button { font: inherit; color: inherit; cursor: pointer; background: none; border: none; }
 input, select { font: inherit; color: var(--text); }
 
+/* Tap targets behave like native controls: a long-press on iOS neither selects their label
+   nor opens the callout. Text in inputs and in content such as overviews stays selectable. */
+button,
+.jf-poster-card,
+.jf-landscape-card,
+.jf-media-card,
+.jf-shelf-poster-card,
+.jf-admin-user-card,
+.jf-admin-lib-card {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 /* ---- Official Jellyfin Modern AppBar (dense 48px, #202020) ---- */
 .jf-header {
   position: fixed;
