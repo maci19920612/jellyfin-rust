@@ -95,6 +95,32 @@ impl Db {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
+    /// Inserts `user` with all its fields, unless its id or name is taken. Returns true if a
+    /// row was inserted.
+    pub async fn insert_user(&self, user: &UserRow) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO users (id, name, password_hash, is_admin, is_disabled,
+                is_hidden, enable_all_folders, enabled_folders, max_parental_rating, created_at,
+                last_login_date, last_activity_date)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(normalize_id(&user.id))
+        .bind(&user.name)
+        .bind(&user.password_hash)
+        .bind(user.is_admin)
+        .bind(user.is_disabled)
+        .bind(user.is_hidden)
+        .bind(user.enable_all_folders)
+        .bind(&user.enabled_folders)
+        .bind(user.max_parental_rating)
+        .bind(&user.created_at)
+        .bind(&user.last_login_date)
+        .bind(&user.last_activity_date)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     /// Inserts `user` only if no admin exists yet, in a single statement so
     /// concurrent callers cannot both succeed. Returns true if a row was inserted.
     pub async fn create_first_admin(&self, user: &UserRow) -> Result<bool, sqlx::Error> {
@@ -1305,6 +1331,35 @@ mod tests {
         db.upsert_item(&item).await.unwrap();
         assert_eq!(db.get_item_locks("a1").await.unwrap(), locks);
         assert!(!db.set_item_locks("missing", &locks).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn insert_user_keeps_id_and_ignores_taken_id() {
+        let db = connect_in_memory().await.unwrap();
+        let mut user = crate::models::UserRow {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "imported".into(),
+            password_hash: String::new(),
+            is_admin: true,
+            is_disabled: false,
+            is_hidden: true,
+            enable_all_folders: false,
+            enabled_folders: r#"["lib1"]"#.into(),
+            max_parental_rating: Some(13),
+            created_at: "2024-01-01T00:00:00+00:00".into(),
+            last_login_date: Some("2024-02-01T00:00:00+00:00".into()),
+            last_activity_date: None,
+        };
+        assert!(db.insert_user(&user).await.unwrap());
+        let stored = db.get_user_by_id(&user.id).await.unwrap().unwrap();
+        assert_eq!(stored.name, "imported");
+        assert!(stored.is_admin && stored.is_hidden && !stored.enable_all_folders);
+        assert_eq!(stored.enabled_folder_ids(), vec!["lib1"]);
+        assert_eq!(stored.max_parental_rating, Some(13));
+        assert_eq!(stored.last_login_date, user.last_login_date);
+
+        user.name = "other".into();
+        assert!(!db.insert_user(&user).await.unwrap());
     }
 
     #[test]
