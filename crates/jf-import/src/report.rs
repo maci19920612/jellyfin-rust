@@ -16,6 +16,9 @@ pub struct ImportReport {
     /// Importable upstream items whose path matched a jellyfin-rust item.
     pub items_matched: usize,
     pub artwork_imported: usize,
+    pub watch_imported: usize,
+    /// Upstream watch state not imported because jellyfin-rust's was as recent or newer.
+    pub watch_kept_local: usize,
     /// Upstream path → what referred to it (`"metadata"`, `"watch state"`, `"playlist"`,
     /// `"collection"`).
     pub unmatched: BTreeMap<String, BTreeSet<&'static str>>,

@@ -965,6 +965,21 @@ impl Db {
         Ok(row.unwrap_or_else(|| UserItemDataRow::empty(uid, iid)))
     }
 
+    /// The user's stored data for the item, or `None` when there is no row.
+    pub async fn find_user_item_data(
+        &self,
+        user_id: &str,
+        item_id: &str,
+    ) -> Result<Option<UserItemDataRow>, sqlx::Error> {
+        sqlx::query_as::<_, UserItemDataRow>(
+            "SELECT * FROM user_item_data WHERE user_id = ? AND item_id = ?",
+        )
+        .bind(normalize_id(user_id))
+        .bind(normalize_id(item_id))
+        .fetch_optional(&self.pool)
+        .await
+    }
+
     pub async fn get_user_data_for_items(
         &self,
         user_id: &str,

@@ -234,3 +234,74 @@ async fn no_metadata_flag_skips_metadata_and_artwork() {
     assert!(db.get_item_images(&alpha.id).await.unwrap().is_empty());
     assert!(report.unmatched.is_empty() || !report.unmatched.values().any(|r| r.contains("metadata")));
 }
+
+async fn watch(db: &jf_db::Db, user: &str, item: &jf_db::ItemRow) -> jf_db::UserItemDataRow {
+    let user = db.get_user_by_name(user).await.unwrap().unwrap();
+    db.get_user_item_data(&user.id, &item.id).await.unwrap()
+}
+
+#[tokio::test]
+async fn imports_watch_state() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.watch_imported, 4);
+
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    let d = watch(&db, "alice", &alpha).await;
+    assert!(d.played);
+    assert_eq!(d.play_count, 2);
+    assert_eq!(d.playback_position_ticks, 0);
+    assert_eq!(d.last_played_date.as_deref(), Some("2024-05-01T10:00:00+00:00"));
+
+    let e01 = item_at(&db, &fx.e01_file()).await;
+    let d = watch(&db, "alice", &e01).await;
+    assert!(!d.played);
+    assert_eq!(d.playback_position_ticks, 6_000_000_000);
+
+    let gamma = item_at(&db, &fx.gamma_dir()).await;
+    assert!(watch(&db, "alice", &gamma).await.is_favorite);
+    let beta = item_at(&db, &fx.beta_file()).await;
+    assert!(watch(&db, "bob", &beta).await.is_favorite);
+
+    let ghost = s(&fx.media.join("movies/Ghost/Ghost.mkv"));
+    assert!(report.unmatched[&ghost].contains("watch state"));
+}
+
+#[tokio::test]
+async fn skips_placeholder_rows() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    let alice = db.get_user_by_name("alice").await.unwrap().unwrap();
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT item_id FROM user_item_data WHERE user_id = ?")
+        .bind(&alice.id)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(report.unmatched.keys().all(|k| k.contains("Ghost")));
+}
+
+#[tokio::test]
+async fn keeps_newer_local_watch_state() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    run_import(&db, &fx.options()).await.unwrap();
+
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    let e01 = item_at(&db, &fx.e01_file()).await;
+    let mut a = watch(&db, "alice", &alpha).await;
+    a.playback_position_ticks = 123;
+    a.last_played_date = Some("2025-01-01T00:00:00+00:00".into());
+    db.upsert_user_item_data(&a).await.unwrap();
+    let mut e = watch(&db, "alice", &e01).await;
+    e.playback_position_ticks = 1;
+    e.last_played_date = Some("2020-01-01T00:00:00+00:00".into());
+    db.upsert_user_item_data(&e).await.unwrap();
+
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert!(report.watch_kept_local >= 1);
+    assert_eq!(watch(&db, "alice", &alpha).await.playback_position_ticks, 123);
+    assert_eq!(watch(&db, "alice", &e01).await.playback_position_ticks, 6_000_000_000);
+}

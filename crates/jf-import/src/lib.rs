@@ -6,6 +6,7 @@ pub mod paths;
 pub mod report;
 mod upstream;
 mod users;
+mod watch;
 
 use std::path::PathBuf;
 
@@ -52,7 +53,7 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
         ..Default::default()
     };
 
-    let _users = users::import_users(db, &src.up, opts.dry_run, &mut report).await?;
+    let users = users::import_users(db, &src.up, opts.dry_run, &mut report).await?;
     let libraries = libraries::import_libraries(db, opts, &src.mapper, &mut report).await?;
 
     for id in &libraries.changed {
@@ -68,5 +69,6 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
     if !opts.no_metadata {
         items::import_metadata(db, &src, &items, &index, &opts.data_dir, &mut report).await?;
     }
+    watch::import_watch_state(db, &src.up, &users, &index, &mut report).await?;
     Ok(report)
 }
