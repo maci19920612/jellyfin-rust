@@ -113,6 +113,13 @@ pub fn parse_season_dir(dir_name: &str) -> Option<i32> {
     re.captures(trimmed).and_then(|c| c[1].parse::<i32>().ok())
 }
 
+/// The title captured by the SxxExx or 1x02 expression, from whichever branch matched.
+fn episode_title<'a>(caps: &regex::Captures<'a>) -> &'a str {
+    caps.name("title")
+        .or_else(|| caps.name("title_after_ep"))
+        .map_or("", |m| m.as_str())
+}
+
 /// Port of `Emby.Naming.TV.EpisodePathParser.Parse`.
 pub fn parse_episode_path(path: &str) -> Option<EpisodeParseResult> {
     let p = Path::new(path);
@@ -126,11 +133,14 @@ pub fn parse_episode_path(path: &str) -> Option<EpisodeParseResult> {
         .and_then(|n| n.to_str())
         .and_then(parse_season_dir);
 
-    // 1. SxxExx / Sxx x Exx / SxxxxExxx (with optional multi-episode -Eyy)
+    // 1. SxxExx / Sxx x Exx / SxxxxExxx (with optional multi-episode Eyy / -Eyy / -yy).
+    // As upstream, an ending episode needs a marker (`E`, or a dash) and must end at a separator,
+    // so `S03E02.480p` and `S09E14-1080p` are not ranges. Without one, the title may follow the
+    // episode number directly (`S01E02Pilot`).
     static SXXEXX_RE: OnceLock<Regex> = OnceLock::new();
     let sxxexx = SXXEXX_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?P<series>.*?)[\s\._-]*S(?P<season>\d{1,4})[\s\._x-]*E(?P<ep>\d{1,4})(?:[\s\._-]*[xE]?(?P<end_ep>\d{1,4}))?(?:[\s\._-]*(?P<title>.*))?$",
+            r"(?i)^(?P<series>.*?)[\s\._-]*S(?P<season>\d{1,4})[\s\._x-]*E(?P<ep>\d{1,4})(?:(?:(?:(?:-|\s+-\s+)?x?E|-x?)(?P<end_ep>\d{1,4}))+(?:[\s\._\-\[\]\(\)]+(?P<title>.*))?|[\s\._-]*(?P<title_after_ep>.*))$",
         )
         .unwrap()
     });
@@ -141,7 +151,7 @@ pub fn parse_episode_path(path: &str) -> Option<EpisodeParseResult> {
         let end_ep = caps
             .name("end_ep")
             .and_then(|m| m.as_str().parse::<i32>().ok());
-        let title = clean_title(caps.name("title").map(|m| m.as_str()).unwrap_or(""));
+        let title = clean_title(episode_title(&caps));
         return Some(EpisodeParseResult {
             series_name: (!series.is_empty()).then_some(series),
             season_number: season.or(parent_season),
@@ -175,11 +185,12 @@ pub fn parse_episode_path(path: &str) -> Option<EpisodeParseResult> {
         });
     }
 
-    // 3. 1x03 / 02x03-04-15 / S01x02 / 2009x02
+    // 3. 1x03 / 02x03-04-15 / 02x03 - 02x04 / S01x02 / 2009x02. Ending episodes follow the
+    // same rules as above.
     static X_RE: OnceLock<Regex> = OnceLock::new();
     let x_re = X_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?P<series>.*?)[\s\._-]*S?(?P<season>\d{1,4})x(?P<ep>\d{1,4})(?:[\s\._-]*(?:x|E|\d+x)?(?P<end_ep>\d{1,4}))*(?:[\s\._-]*(?P<title>.*))?$",
+            r"(?i)^(?P<series>.*?)[\s\._-]*S?(?P<season>\d{1,4})x(?P<ep>\d{1,4})(?:(?:(?:(?:-|\s+-\s+)?(?:\d+x|x|E)|-)(?P<end_ep>\d{1,4}))+(?:[\s\._\-\[\]\(\)]+(?P<title>.*))?|[\s\._-]*(?P<title_after_ep>.*))$",
         )
         .unwrap()
     });
@@ -189,12 +200,15 @@ pub fn parse_episode_path(path: &str) -> Option<EpisodeParseResult> {
         let is_resolution = matches!((season, ep), (Some(s), Some(e)) if s >= 320 && e >= 240);
         if !is_resolution {
             let series = clean_title(caps.name("series").map(|m| m.as_str()).unwrap_or(""));
-            let title = clean_title(caps.name("title").map(|m| m.as_str()).unwrap_or(""));
+            let end_ep = caps
+                .name("end_ep")
+                .and_then(|m| m.as_str().parse::<i32>().ok());
+            let title = clean_title(episode_title(&caps));
             return Some(EpisodeParseResult {
                 series_name: (!series.is_empty()).then_some(series),
                 season_number: season.or(parent_season),
                 episode_number: ep,
-                ending_episode_number: None,
+                ending_episode_number: end_ep,
                 title: (!title.is_empty()).then_some(title),
                 air_date: None,
             });
@@ -371,6 +385,54 @@ mod tests {
         for (path, expected_ep) in cases {
             let parsed = parse_episode_path(path).unwrap_or_else(|| panic!("failed to parse: {path}"));
             assert_eq!(parsed.episode_number, Some(*expected_ep), "path={path}");
+        }
+    }
+
+    // Ending episode numbers from Jellyfin.Naming.Tests/TV/MultiEpisodeTests.cs, plus release
+    // names whose resolution must not be read as one.
+    #[test]
+    fn ending_episode_needs_an_explicit_marker() {
+        let cases: &[(&str, Option<i32>)] = &[
+            ("Season 1/Elementary - S01E23-E24-E26 - The Woman.mp4", Some(26)),
+            ("Season 1/S01E23E24 - The Woman.mp4", Some(24)),
+            ("Season 1/S01E23-24 - The Woman.mp4", Some(24)),
+            ("Season 1/S01E23 - E24 - The Woman.mp4", Some(24)),
+            ("Season 1/S01E23-xE24.mp4", Some(24)),
+            ("Season 2/02x03 - 02x04 - 02x15 - Ep Name.mp4", Some(15)),
+            ("Season 2/02x03-04-15 - Ep Name.mp4", Some(15)),
+            ("Season 1/4x01 - 20 hours[1080p].mkv", None),
+            ("Show.Name.S03E02.480p.x264-GROUP.mkv", None),
+            ("Show.Name.S01E05.1080p.WEB-DL.mkv", None),
+            ("Season 1/series-s09e14-1080p.mkv", None),
+            ("Season 1/series-s09e14-1080i.mkv", None),
+            ("Show.Name.S01E05.x264-GROUP.mkv", None),
+            ("Show.Name.1x02.480p.x264-GROUP.mkv", None),
+            ("Season 1/S01E02 - 20 Hours.mkv", None),
+        ];
+        for (path, expected) in cases {
+            let parsed = parse_episode_path(path).unwrap_or_else(|| panic!("failed to parse: {path}"));
+            assert_eq!(parsed.ending_episode_number, *expected, "path={path}");
+        }
+    }
+
+    #[test]
+    fn resolution_is_not_left_as_the_episode_title() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("Show.Name.S03E02.480p.x264-GROUP.mkv", None),
+            ("Show.Name.S01E05.1080p.WEB-DL.mkv", None),
+            ("Season 1/series-s09e14-1080p.mkv", None),
+            ("Show.Name.1x02.480p.x264-GROUP.mkv", None),
+            ("Season 1/S01E02 - 20 Hours.mkv", Some("20 Hours")),
+            ("Season 1/4x01 - 20 hours[1080p].mkv", Some("20 hours")),
+            ("Season 1/Elementary - S01E23-E24-E26 - The Woman.mp4", Some("The Woman")),
+            ("Season 2/02x03-04-15 - Ep Name.mp4", Some("Ep Name")),
+            ("Season 25/The Simpsons.S25E09.Steal this episode.mp4", Some("Steal this episode")),
+            ("Season 1/S01E02Pilot.mkv", Some("Pilot")),
+            ("Season 1/1x02Pilot.mkv", Some("Pilot")),
+        ];
+        for (path, expected) in cases {
+            let parsed = parse_episode_path(path).unwrap_or_else(|| panic!("failed to parse: {path}"));
+            assert_eq!(parsed.title.as_deref(), *expected, "path={path}");
         }
     }
 
