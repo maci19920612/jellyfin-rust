@@ -163,6 +163,10 @@ async fn search(
     Path(kind): Path<String>,
     Json(body): Json<SearchBody>,
 ) -> Result<Json<Vec<RemoteSearchResultDto>>, ApiError> {
+    // Searches use the server's provider keys and only lead to Apply, which is admin-only.
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
     let library = match &body.item_id {
         Some(id) if !id.trim().is_empty() => {
             let item = state.get_accessible_item(&auth.user, id).await;

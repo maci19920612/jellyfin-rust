@@ -111,3 +111,19 @@ async fn apply_is_admin_only() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     h.state.plugins.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn search_is_admin_only() {
+    let h = TestHarness::new("identify_search_admin").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    tv_library(&h, json!({}), &OFFLINE).await;
+    let series = item_of(&h, "Series").await;
+    let viewer = login_as_viewer(&h, &token).await;
+    let body = json!({ "SearchInfo": { "Name": "Show" }, "ItemId": series.id });
+    // Searching spends the admin's provider keys and leads only to Apply, which is admin-only.
+    let (st, _) = h.json_req(Method::POST, "/Items/RemoteSearch/Series", Some(&viewer), Some(body.clone())).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = h.json_req(Method::POST, "/Items/RemoteSearch/Series", Some(&token), Some(body)).await;
+    assert_eq!(st, StatusCode::OK);
+    h.state.plugins.shutdown_all().await;
+}
