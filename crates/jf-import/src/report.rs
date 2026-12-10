@@ -35,6 +35,8 @@ pub struct ImportReport {
     /// Dry run: upstream paths that do not exist after mapping.
     pub paths_missing_on_disk: usize,
     pub wizard_completed: bool,
+    /// Names of enabled administrators this import created, who have no password yet.
+    pub admins_without_password: Vec<String>,
     /// Upstream path → what referred to it (`"metadata"`, `"watch state"`, `"playlist"`,
     /// `"collection"`).
     pub unmatched: BTreeMap<String, BTreeSet<&'static str>>,
@@ -102,6 +104,15 @@ impl ImportReport {
         );
         if self.wizard_completed {
             let _ = writeln!(s, "Startup wizard marked complete (an administrator was imported)");
+        }
+        if !self.admins_without_password.is_empty() {
+            let _ = writeln!(
+                s,
+                "Warning: administrator(s) {} have no password and can sign in only from this \
+                 machine (for example http://127.0.0.1:8096) until one is set in their profile; \
+                 see \"Migrating from Jellyfin\" in the README for Docker",
+                self.admins_without_password.join(", ")
+            );
         }
         let _ = write!(s, "Unmatched upstream paths: {}", self.unmatched.len());
         if let Some(f) = &self.report_file {

@@ -152,7 +152,10 @@ pub(crate) async fn import_users(
                 anyhow::bail!("could not create user {:?}", u.name);
             }
         }
-        users.admin_created |= u.is_admin && !u.is_disabled;
+        if u.is_admin && !u.is_disabled {
+            users.admin_created = true;
+            report.admins_without_password.push(u.name.clone());
+        }
         users.by_upstream_id.insert(
             u.id.clone(),
             UserMapping {

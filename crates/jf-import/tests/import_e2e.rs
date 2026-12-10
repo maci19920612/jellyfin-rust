@@ -470,3 +470,26 @@ async fn dry_run_writes_nothing() {
     assert!(!db.is_startup_wizard_completed().await.unwrap());
     assert_eq!(std::fs::read_dir(&fx.data).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn summary_warns_about_administrators_without_password() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.admins_without_password, vec!["alice"]);
+    let summary = report.summary();
+    let line = summary
+        .lines()
+        .find(|l| l.contains("alice"))
+        .unwrap_or_else(|| panic!("no warning in:\n{summary}"));
+    assert!(line.contains("no password"), "{line}");
+    assert!(summary.contains("127.0.0.1"), "{summary}");
+
+    // An existing administrator with the same name keeps its password: no warning.
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    db.create_user("alice", "x", true).await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert!(report.admins_without_password.is_empty());
+    assert!(!report.summary().contains("no password"));
+}

@@ -160,6 +160,18 @@ docker compose run --rm -v /path/to/upstream/config:/upstream:ro jellyfin-rust \
 docker compose start jellyfin-rust
 ```
 
+An imported administrator has no password, and from the host a container never counts as "this machine", so set the password from inside the container. The first command prints the user's `Id` and an `AccessToken`; put them into the second:
+
+```bash
+docker exec jellyfin-rust curl -s http://127.0.0.1:8096/Users/AuthenticateByName \
+  -H 'Content-Type: application/json' \
+  -H 'X-Emby-Authorization: MediaBrowser Client="cli", Device="cli", DeviceId="cli", Version="1"' \
+  -d '{"Username":"<name>","Pw":""}'
+docker exec jellyfin-rust curl -s http://127.0.0.1:8096/Users/<Id>/Password \
+  -H 'Content-Type: application/json' -H 'X-Emby-Token: <AccessToken>' \
+  -d '{"CurrentPw":"","NewPw":"<new password>"}'
+```
+
 ---
 
 ## Server Configuration Reference
