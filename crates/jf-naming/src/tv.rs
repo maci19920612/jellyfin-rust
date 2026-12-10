@@ -437,6 +437,23 @@ mod tests {
     }
 
     #[test]
+    fn language_tags_are_not_left_as_the_episode_title() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("Show.Name.S03E07.PL.AMZN.WEB-DL.H264-GROUP.mkv", None),
+            ("Show.Name.S03E07.PL.AMZN.WEB-DL.H264.DDP5.1-GROUP.mkv", None),
+            ("Show.Name.S02E01.HUN.ENG.1080p.WEB.mkv", None),
+            ("Show.Name.S02E01.MULTi.1080p.mkv", None),
+            ("Show.Name.S01E01.576p.x264-GROUP.mkv", None),
+            ("Show.Name.S01E01.The.Pilot.PL.1080p.WEB-DL.mkv", Some("The Pilot")),
+            ("Season 1/S01E03 - Attila the Hun.mkv", Some("Attila the Hun")),
+        ];
+        for (path, expected) in cases {
+            let parsed = parse_episode_path(path).unwrap_or_else(|| panic!("failed to parse: {path}"));
+            assert_eq!(parsed.title.as_deref(), *expected, "path={path}");
+        }
+    }
+
+    #[test]
     fn parses_daily_and_seasons() {
         assert_eq!(parse_season_dir("Season 05"), Some(5));
         assert_eq!(parse_season_dir("Specials"), Some(0));

@@ -153,24 +153,37 @@ pub fn parse_format_3d(input: &str) -> Format3DResult {
     }
 }
 
+/// Language tags that release names put after the title, in the capitalised forms release
+/// groups write. `clean_title` drops only these exact forms, and only at the end of a title, so
+/// real words such as "Hun" in "Attila the Hun" stay.
+const RELEASE_LANGUAGE_TAGS: &[&str] = &[
+    "PL", "HUN", "ENG", "GER", "ITA", "FRE", "FRA", "SPA", "ESP", "RUS", "JPN", "KOR", "CZE",
+    "MULTI", "MULTi", "NORDIC", "NORDiC", "VOSTFR", "SUBBED", "DUBBED", "PLDUB", "PLSUB",
+];
+
+/// Turns the title part of a file name into a display title: separators become spaces, and
+/// everything from the first quality or resolution tag on is dropped, as are language tags left
+/// at the end. Returns an empty string when only release noise was there.
 pub fn clean_title(raw: &str) -> String {
     static QUALITY_RE: OnceLock<Regex> = OnceLock::new();
     let quality_re = QUALITY_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(2160p|1080p|720p|480p|4k|uhd|hdr|hdr10|dv|dovi|bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|amzn|nf|hulu|hdtv|pdtv|dvdrip|remux|x264|x265|h264|h265|h\.264|h\.265|hevc|av1|aac|ac3|eac3|ddp5|dts|atmos|proper|repack|3d|hsbs|fsbs|sbs3d|sbs|htab|ftab|tab|mvc)\b.*",
+            r"(?i)\b(\d{3,4}[pi]|\d{3,4}x\d{3,4}|4k|uhd|hdr|hdr10|dv|dovi|bluray|blu-ray|bdrip|brrip|webrip|web-dl|webdl|amzn|nf|hulu|hdtv|pdtv|dvdrip|remux|x264|x265|h264|h265|h\.264|h\.265|hevc|av1|aac|ac3|eac3|ddp5|dts|atmos|proper|repack|3d|hsbs|fsbs|sbs3d|sbs|htab|ftab|tab|mvc)\b.*",
         )
         .unwrap()
     });
 
+    let is_edge = |c: char| c.is_whitespace() || matches!(c, '-' | '(' | '[' | ']' | ')');
     let replaced = raw.replace(['.', '_'], " ");
     let stripped = quality_re.replace(&replaced, "");
-    stripped
-        .trim_matches(|c: char| {
-            c.is_whitespace() || c == '-' || c == '(' || c == '[' || c == ']' || c == ')'
-        })
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut words: Vec<&str> = stripped.split_whitespace().collect();
+    while let Some(last) = words.last().map(|w| w.trim_matches(is_edge)) {
+        if !last.is_empty() && !RELEASE_LANGUAGE_TAGS.contains(&last) {
+            break;
+        }
+        words.pop();
+    }
+    words.join(" ").trim_matches(is_edge).to_string()
 }
 
 /// Parse a movie filename (stem or full path) into title, optional year, 3D format, and provider IDs.
@@ -318,6 +331,32 @@ mod tests {
             assert_eq!(r.is_3d, exp_3d, "input={input}");
             assert_eq!(r.format_3d.as_deref(), exp_fmt, "input={input}");
         }
+    }
+
+    #[test]
+    fn clean_title_drops_release_language_tags_and_resolutions() {
+        let cases = [
+            ("PL.AMZN.WEB-DL.H264.DDP5.1-GROUP", ""),
+            ("PL", ""),
+            ("HUN.ENG.1080p.WEB", ""),
+            ("MULTi.1080p", ""),
+            ("NORDiC.1080p.WEB-DL", ""),
+            ("576p.x264-GROUP", ""),
+            ("1080i.HDTV", ""),
+            ("[1920x1080]", ""),
+            ("The.Pilot.PL.1080p.WEB-DL", "The Pilot"),
+            ("The Pilot [ENG]", "The Pilot"),
+            ("The.Pilot.PL.SUBBED", "The Pilot"),
+            // Only the capitalised release forms, and only at the end: real words stay.
+            ("Attila the Hun", "Attila the Hun"),
+            ("The French Connection", "The French Connection"),
+            ("The ENG Files", "The ENG Files"),
+            ("Room 237", "Room 237"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(clean_title(raw), expected, "raw={raw}");
+        }
+        assert_eq!(parse_movie_name("Movie.Name.PL.1080p.WEB-DL.mkv").title, "Movie Name");
     }
 
     #[test]
