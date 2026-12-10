@@ -250,9 +250,23 @@ pub async fn delete_empty(url: &str, token: Option<&str>) -> Result<(), String> 
     let resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.ok() {
         handle_http_status(resp.status(), token.is_some());
-        return Err(format!("HTTP {}", resp.status()));
+        let body = resp.text().await.unwrap_or_default();
+        return Err(http_error(resp.status(), &body));
     }
     Ok(())
+}
+
+/// `HTTP <status>`, followed by the server's `{"error": "..."}` message when it sent one.
+fn http_error(status: u16, body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(|e| e.as_str())
+    {
+        Some(msg) => format!("HTTP {status}: {msg}"),
+        None => format!("HTTP {status}"),
+    }
 }
 
 pub async fn fetch_public_info() -> Result<PublicSystemInfo, String> {
@@ -468,6 +482,17 @@ pub fn item_image_url(item: &BaseItemDto, kind: &str, token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn http_error_includes_server_message() {
+        assert_eq!(
+            http_error(500, r#"{"error":"Could not delete x: read-only"}"#),
+            "HTTP 500: Could not delete x: read-only"
+        );
+        assert_eq!(http_error(404, ""), "HTTP 404");
+        assert_eq!(http_error(502, "<html>bad gateway</html>"), "HTTP 502");
+    }
+
     use super::*;
 
     #[test]
