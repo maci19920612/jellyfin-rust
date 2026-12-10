@@ -551,6 +551,21 @@ fn resolve_displayed_time(current_time: f64, scrubbing_time: Option<f64>) -> f64
     scrubbing_time.unwrap_or(current_time).max(0.0)
 }
 
+fn try_video_webkit_enter_fullscreen(video_ref: &NodeRef) -> bool {
+    if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+        let v_js: wasm_bindgen::JsValue = v.into();
+        for name in ["webkitEnterFullscreen", "webkitEnterFullScreen"] {
+            if let Ok(fn_val) = js_sys::Reflect::get(&v_js, &wasm_bindgen::JsValue::from_str(name))
+                && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+                && func.call0(&v_js).is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[function_component(VideoPlayer)]
 pub fn video_player(props: &PlayerProps) -> Html {
     let video_ref = use_node_ref();
@@ -1270,21 +1285,100 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let video_ref = video_ref.clone();
         Callback::from(move |_| {
             let doc = gloo_utils::document();
-            if doc.fullscreen_element().is_some() {
-                doc.exit_fullscreen();
-            } else if let Some(el) = root_ref.cast::<web_sys::Element>()
-                && el.request_fullscreen().is_ok()
-            {
-                // Standard fullscreen entered
-            } else if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
-                // iOS Safari fallback: video.webkitEnterFullscreen()
+            let doc_js: wasm_bindgen::JsValue = doc.clone().into();
+            let is_fs = doc.fullscreen_element().is_some()
+                || js_sys::Reflect::get(
+                    &doc_js,
+                    &wasm_bindgen::JsValue::from_str("webkitFullscreenElement"),
+                )
+                .ok()
+                .map(|v| !v.is_null() && !v.is_undefined())
+                .unwrap_or(false);
+            if is_fs {
+                for exit_name in ["exitFullscreen", "webkitExitFullscreen"] {
+                    if let Ok(fn_val) =
+                        js_sys::Reflect::get(&doc_js, &wasm_bindgen::JsValue::from_str(exit_name))
+                        && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+                    {
+                        let _ = func.call0(&doc_js);
+                        return;
+                    }
+                }
+                return;
+            }
+
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 let v_js: wasm_bindgen::JsValue = v.into();
-                if let Ok(fn_val) = js_sys::Reflect::get(&v_js, &wasm_bindgen::JsValue::from_str("webkitEnterFullscreen"))
-                    && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
-                {
-                    let _ = func.call0(&v_js);
+                let displaying = js_sys::Reflect::get(
+                    &v_js,
+                    &wasm_bindgen::JsValue::from_str("webkitDisplayingFullscreen"),
+                )
+                .ok()
+                .and_then(|val| val.as_bool())
+                .unwrap_or(false);
+                if displaying {
+                    if let Ok(fn_val) = js_sys::Reflect::get(
+                        &v_js,
+                        &wasm_bindgen::JsValue::from_str("webkitExitFullscreen"),
+                    ) && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+                    {
+                        let _ = func.call0(&v_js);
+                    }
+                    return;
                 }
             }
+
+            let fs_enabled = js_sys::Reflect::get(
+                &doc_js,
+                &wasm_bindgen::JsValue::from_str("fullscreenEnabled"),
+            )
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+            let webkit_fs_enabled = js_sys::Reflect::get(
+                &doc_js,
+                &wasm_bindgen::JsValue::from_str("webkitFullscreenEnabled"),
+            )
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+            if fs_enabled
+                && let Some(el) = root_ref.cast::<web_sys::Element>()
+            {
+                let el_js: wasm_bindgen::JsValue = el.into();
+                if let Ok(fn_val) = js_sys::Reflect::get(
+                    &el_js,
+                    &wasm_bindgen::JsValue::from_str("requestFullscreen"),
+                ) && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+                    && let Ok(res) = func.call0(&el_js)
+                {
+                    if let Ok(promise) = res.dyn_into::<js_sys::Promise>() {
+                        let video_ref_fb = video_ref.clone();
+                        spawn_local(async move {
+                            if wasm_bindgen_futures::JsFuture::from(promise).await.is_err() {
+                                try_video_webkit_enter_fullscreen(&video_ref_fb);
+                            }
+                        });
+                    }
+                    return;
+                }
+            } else if webkit_fs_enabled
+                && let Some(el) = root_ref.cast::<web_sys::Element>()
+            {
+                let el_js: wasm_bindgen::JsValue = el.into();
+                if let Ok(fn_val) = js_sys::Reflect::get(
+                    &el_js,
+                    &wasm_bindgen::JsValue::from_str("webkitRequestFullscreen"),
+                ) && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+                    && func.call0(&el_js).is_ok()
+                {
+                    return;
+                }
+            }
+
+            // iPhone Safari / iOS WebKit: HTMLVideoElement.webkitEnterFullscreen()
+            try_video_webkit_enter_fullscreen(&video_ref);
         })
     };
 
