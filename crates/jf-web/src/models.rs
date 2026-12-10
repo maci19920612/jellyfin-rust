@@ -250,6 +250,9 @@ pub struct PersonDto {
 pub struct BaseItemDto {
     pub id: String,
     pub name: String,
+    /// Whether the item is locked against rescans and refreshes (single-item responses only).
+    #[serde(default)]
+    pub lock_data: Option<bool>,
     #[serde(rename = "Type", default)]
     pub item_type: String,
     #[serde(default)]

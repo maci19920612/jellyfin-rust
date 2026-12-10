@@ -1693,6 +1693,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let edit_year = use_state(String::new);
     let edit_rating = use_state(String::new);
     let edit_genres = use_state(String::new);
+    let edit_locked = use_state(|| false);
 
     // Edit images form state
     let img_url_input = use_state(String::new);
@@ -2107,6 +2108,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     let edit_year = edit_year.clone();
                                                     let edit_rating = edit_rating.clone();
                                                     let edit_genres = edit_genres.clone();
+                                                    let edit_locked = edit_locked.clone();
                                                     let more_open_img = more_open.clone();
                                                     let modal_img = modal.clone();
                                                     let more_open_ref = more_open.clone();
@@ -2122,6 +2124,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     edit_year.set(cur_for_edit.production_year.map(|y| y.to_string()).unwrap_or_default());
                                                                     edit_rating.set(cur_for_edit.community_rating.map(|r| format!("{r:.1}")).unwrap_or_default());
                                                                     edit_genres.set(cur_for_edit.genres.join(", "));
+                                                                    edit_locked.set(cur_for_edit.lock_data.unwrap_or(false));
                                                                     modal_edit.set(DetailModal::EditMetadata);
                                                                 })}
                                                             >{icons::edit(18)}<span>{"Edit metadata"}</span></button>
@@ -2278,6 +2281,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 let edit_year_v = (*edit_year).clone();
                                 let edit_rating_v = (*edit_rating).clone();
                                 let edit_genres_v = (*edit_genres).clone();
+                                let edit_locked_v = *edit_locked;
+                                let edit_locked_cb = edit_locked.clone();
                                 let edit_name_cb = edit_name.clone();
                                 let edit_overview_cb = edit_overview.clone();
                                 let edit_year_cb = edit_year.clone();
@@ -2327,6 +2332,13 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     edit_genres_cb.set(i.value());
                                                 })} />
                                             </div>
+                                            <label class="jf-field" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                                                <input type="checkbox" checked={edit_locked_v} onchange={Callback::from(move |e: Event| {
+                                                    let i: HtmlInputElement = e.target_unchecked_into();
+                                                    edit_locked_cb.set(i.checked());
+                                                })} />
+                                                <span>{"Lock this item (rescans and refreshes keep its metadata and artwork)"}</span>
+                                            </label>
                                             <div class="jf-modal-actions">
                                                 <button class="jf-btn-secondary" onclick={Callback::from({
                                                     let modal = modal.clone();
@@ -2335,18 +2347,14 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 <button class="jf-btn-primary" onclick={Callback::from(move |_| {
                                                     let auth = auth.clone();
                                                     let id = id.clone();
-                                                    let genres: Vec<String> = edit_genres_v
-                                                        .split(',')
-                                                        .map(|g| g.trim().to_string())
-                                                        .filter(|g| !g.is_empty())
-                                                        .collect();
-                                                    let body = json!({
-                                                        "Name": edit_name_v,
-                                                        "Overview": edit_overview_v,
-                                                        "ProductionYear": edit_year_v.parse::<i32>().ok(),
-                                                        "CommunityRating": edit_rating_v.parse::<f64>().ok(),
-                                                        "Genres": genres
-                                                    });
+                                                    let body = edit_metadata_body(
+                                                        &edit_name_v,
+                                                        &edit_overview_v,
+                                                        &edit_year_v,
+                                                        &edit_rating_v,
+                                                        &edit_genres_v,
+                                                        edit_locked_v,
+                                                    );
                                                     let modal_save = modal_save.clone();
                                                     let reload_tick_cb = reload_tick_cb.clone();
                                                     let on_toast = on_toast.clone();
@@ -3327,6 +3335,30 @@ fn delete_confirmation_text(name: &str) -> String {
     format!("Delete \"{name}\"? This removes its files from disk and cannot be undone.")
 }
 
+/// The body the metadata editor posts to `/Items/{id}`.
+fn edit_metadata_body(
+    name: &str,
+    overview: &str,
+    year: &str,
+    rating: &str,
+    genres: &str,
+    locked: bool,
+) -> serde_json::Value {
+    let genres: Vec<String> = genres
+        .split(',')
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+    json!({
+        "Name": name,
+        "Overview": overview,
+        "ProductionYear": year.parse::<i32>().ok(),
+        "CommunityRating": rating.parse::<f64>().ok(),
+        "Genres": genres,
+        "LockData": locked
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3337,5 +3369,26 @@ mod tests {
             delete_confirmation_text("Alpha"),
             "Delete \"Alpha\"? This removes its files from disk and cannot be undone."
         );
+    }
+
+    #[test]
+    fn edit_metadata_body_includes_lock_data() {
+        let body = edit_metadata_body("Alpha", "Plot", "2001", "7.5", "Drama, , Sci-Fi ", true);
+        assert_eq!(
+            body,
+            json!({
+                "Name": "Alpha",
+                "Overview": "Plot",
+                "ProductionYear": 2001,
+                "CommunityRating": 7.5,
+                "Genres": ["Drama", "Sci-Fi"],
+                "LockData": true
+            })
+        );
+        let body = edit_metadata_body("Beta", "", "", "", "", false);
+        assert_eq!(body["ProductionYear"], serde_json::Value::Null);
+        assert_eq!(body["CommunityRating"], serde_json::Value::Null);
+        assert_eq!(body["Genres"], json!([]));
+        assert_eq!(body["LockData"], json!(false));
     }
 }
