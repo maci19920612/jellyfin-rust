@@ -30,7 +30,17 @@ impl Upstream {
                 db_path.display()
             );
         }
-        let options = SqliteConnectOptions::new().filename(db_path).read_only(true);
+        // Without a -wal file (upstream stopped cleanly) the database is complete and, with
+        // upstream stopped, unchanging: open it immutable, which needs no lock or -shm file and
+        // so also works on a read-only mount. With a -wal file its pages must be read through
+        // SQLite's shared memory, which needs a writable folder or an existing -shm file.
+        let mut wal = db_path.as_os_str().to_owned();
+        wal.push("-wal");
+        let immutable = !Path::new(&wal).exists();
+        let options = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true)
+            .immutable(immutable);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -45,7 +55,13 @@ impl Upstream {
             sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table'")
                 .fetch_all(&pool)
                 .await
-                .with_context(|| format!("could not read {}", db_path.display()))?;
+                .with_context(|| {
+                    format!(
+                        "could not read {}; stop upstream Jellyfin so it closes its database, or \
+                         copy its data folder somewhere writable",
+                        db_path.display()
+                    )
+                })?;
         let has = |t: &str| tables.iter().any(|(n,)| n == t);
         if let Some(missing) = REQUIRED_TABLES.iter().find(|t| !has(t)) {
             bail!(

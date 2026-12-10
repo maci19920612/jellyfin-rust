@@ -493,3 +493,29 @@ async fn summary_warns_about_administrators_without_password() {
     assert!(report.admins_without_password.is_empty());
     assert!(!report.summary().contains("no password"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn opens_wal_database_in_read_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let data_dir = fx.from.join("data");
+    {
+        use sqlx::{ConnectOptions, Connection};
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(data_dir.join("jellyfin.db"))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode=WAL").execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+    assert!(!data_dir.join("jellyfin.db-wal").exists());
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let result = run_import(&db, &fx.options()).await;
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.users_created, 2);
+    assert!(!data_dir.join("jellyfin.db-shm").exists());
+}
