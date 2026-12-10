@@ -2491,7 +2491,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     <span class="jf-time-label right">{format!("-{}", format_hms(remaining))}</span>
                 </div>
                 <div class="jf-controls-row">
-                    <div class="jf-controls-group">
+                    <div class="jf-controls-group jf-controls-primary">
                         {
                             if let Some((pid, label)) = prev_episode.clone() {
                                 let title = format!("Previous: {label} (Shift+P)");
@@ -2531,7 +2531,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             let on_skip_back = on_skip_back.clone();
                             move |_| on_skip_back.emit(())
                         })}>{icons::fast_rewind(22)}</button>
-                        <button class="jf-osd-btn" title="Play / Pause (Space)" onclick={Callback::from({
+                        <button class="jf-osd-btn jf-osd-play-btn" title="Play / Pause (Space)" onclick={Callback::from({
                             let toggle_play = toggle_play.clone();
                             move |_| toggle_play.emit(())
                         })}>
@@ -2576,7 +2576,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             }
                         }
                     </div>
-                    <div class="jf-controls-group">
+                    <div class="jf-controls-group jf-controls-secondary">
                         <button
                             class={classes!("jf-osd-btn", (*is_fav).then_some("fav"))}
                             title="Favorite"
@@ -2646,7 +2646,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 move |_| open_menu.set(if is_settings_open { OpenMenu::None } else { OpenMenu::SettingsMain })
                             })}
                         >{icons::settings(20)}</button>
-                        <button class="jf-osd-btn" title="Fullscreen (F)" onclick={Callback::from({
+                        <button class="jf-osd-btn jf-osd-fullscreen-btn" title="Fullscreen (F)" onclick={Callback::from({
                             let on_fullscreen = on_fullscreen.clone();
                             move |_| on_fullscreen.emit(())
                         })}>{icons::fullscreen(22)}</button>
