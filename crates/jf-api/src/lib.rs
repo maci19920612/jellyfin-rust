@@ -2,6 +2,7 @@ pub mod client_ip;
 pub mod dto;
 pub mod error;
 pub mod extractors;
+pub mod media_delete;
 pub mod routes;
 pub mod state;
 pub mod syncplay;
