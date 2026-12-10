@@ -392,3 +392,81 @@ async fn writes_report_with_unmatched_paths() {
     assert!(line.contains("watch state") && line.contains("playlist"), "{line}");
     assert!(report.summary().contains("Users: 2 created"), "{}", report.summary());
 }
+
+async fn count(db: &jf_db::Db, table: &str) -> i64 {
+    let (n,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {table}"))
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    n
+}
+
+#[tokio::test]
+async fn second_run_duplicates_nothing() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    run_import(&db, &fx.options()).await.unwrap();
+    let before = (
+        count(&db, "users").await,
+        count(&db, "libraries").await,
+        count(&db, "items").await,
+        count(&db, "playlists").await,
+        count(&db, "collections").await,
+    );
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.users_created, 0);
+    assert_eq!(report.users_merged, 2);
+    assert_eq!(report.libraries_created, 0);
+    assert_eq!(report.playlists_updated, 1);
+    assert_eq!(report.collections_updated, 1);
+    let after = (
+        count(&db, "users").await,
+        count(&db, "libraries").await,
+        count(&db, "items").await,
+        count(&db, "playlists").await,
+        count(&db, "collections").await,
+    );
+    assert_eq!(before, after);
+    check_lists(&fx, &db).await;
+}
+
+#[tokio::test]
+async fn rescan_after_import_keeps_imported_metadata() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    run_import(&db, &fx.options()).await.unwrap();
+    for lib in db.list_libraries().await.unwrap() {
+        jf_library::scan_library(&db, &lib).await.unwrap();
+    }
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    assert_eq!(alpha.name, "Alpha Edited");
+    assert_eq!(alpha.overview.as_deref(), Some("Alpha overview from upstream"));
+    assert_eq!(alpha.genres(), vec!["Drama", "Sci-Fi"]);
+    assert_eq!(alpha.date_created, "2020-01-02T03:04:05.123456700+00:00");
+    let beta = item_at(&db, &fx.beta_file()).await;
+    assert_eq!(beta.overview.as_deref(), Some("Beta overview from upstream"));
+    assert_eq!(item_at(&db, &fx.e01_file()).await.name, "Pilot");
+    let alpha_images = db.get_item_images(&alpha.id).await.unwrap();
+    assert_eq!(alpha_images.len(), 1);
+}
+
+#[tokio::test]
+async fn dry_run_writes_nothing() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let mut opts = fx.options();
+    opts.dry_run = true;
+    let report = run_import(&db, &opts).await.unwrap();
+    assert!(report.dry_run);
+    assert_eq!(report.users_created, 2);
+    assert_eq!(report.libraries_created, 2);
+    assert_eq!(report.paths_found_on_disk, 5);
+    assert_eq!(report.paths_missing_on_disk, 1);
+    assert!(report.report_file.is_none());
+    assert!(report.summary().starts_with("Dry run"));
+    assert_eq!(count(&db, "users").await, 0);
+    assert_eq!(count(&db, "libraries").await, 0);
+    assert_eq!(count(&db, "items").await, 0);
+    assert!(!db.is_startup_wizard_completed().await.unwrap());
+    assert_eq!(std::fs::read_dir(&fx.data).unwrap().count(), 0);
+}

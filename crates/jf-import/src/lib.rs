@@ -57,6 +57,19 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
     let users = users::import_users(db, &src.up, opts.dry_run, &mut report).await?;
     let libraries = libraries::import_libraries(db, opts, &src.mapper, &mut report).await?;
 
+    if opts.dry_run {
+        // Nothing was created, so nothing can be scanned or matched: report which upstream
+        // paths exist here after mapping instead.
+        for item in items::read_items(&src.up, &src.mapper).await? {
+            if std::path::Path::new(&item.path).exists() {
+                report.paths_found_on_disk += 1;
+            } else {
+                report.paths_missing_on_disk += 1;
+            }
+        }
+        return Ok(report);
+    }
+
     for id in &libraries.changed {
         if let Some(lib) = db.get_library_by_id(id).await? {
             tracing::info!(library = %lib.name, "scanning");
