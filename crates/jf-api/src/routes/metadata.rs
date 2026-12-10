@@ -72,6 +72,10 @@ pub struct UpdateMetadataBody {
     official_rating: Option<String>,
     #[serde(alias = "genres")]
     genres: Option<Vec<String>>,
+    #[serde(alias = "lockData")]
+    lock_data: Option<bool>,
+    #[serde(alias = "lockedFields")]
+    locked_fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +174,16 @@ pub async fn update_item_metadata(
     }
     item.date_modified = Utc::now().to_rfc3339();
     state.db.upsert_item(&item).await?;
+    if body.lock_data.is_some() || body.locked_fields.is_some() {
+        let mut locks = state.db.get_item_locks(&item.id).await?;
+        if let Some(locked) = body.lock_data {
+            locks.is_locked = locked;
+        }
+        if let Some(fields) = body.locked_fields {
+            locks.locked_fields = fields;
+        }
+        state.db.set_item_locks(&item.id, &locks).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -361,6 +375,13 @@ pub async fn refresh_item_by_id(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
 
+    // A locked item keeps its metadata and artwork; locked fields keep their values.
+    let locks = state.db.get_item_locks(&item.id).await?;
+    if locks.is_locked {
+        return Ok(());
+    }
+    let original = item.clone();
+
     if replace_images {
         clear_cached_visuals(state, &item.id, None).await;
     }
@@ -527,6 +548,9 @@ pub async fn refresh_item_by_id(
                     })
                     .await?;
                 for sea in seasons {
+                    if state.db.get_item_locks(&sea.id).await?.is_locked {
+                        continue;
+                    }
                     clear_cached_visuals(state, &sea.id, None).await;
                     if let Some(url) = sea
                         .index_number
@@ -668,6 +692,7 @@ pub async fn refresh_item_by_id(
         }
     }
 
+    locks.restore_locked(&mut item, &original);
     item.date_modified = Utc::now().to_rfc3339();
     state.db.upsert_item(&item).await?;
     Ok(())

@@ -363,6 +363,12 @@ pub struct BaseItemDto {
     pub media_sources: Vec<MediaSourceInfoDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub media_streams: Vec<MediaStreamInfo>,
+    /// Whether the item is locked against rescans and refreshes (single-item responses only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_data: Option<bool>,
+    /// Upstream `MetadataField` names of locked fields (single-item responses only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_fields: Option<Vec<String>>,
 }
 
 impl BaseItemDto {
@@ -450,7 +456,16 @@ impl BaseItemDto {
             user_data: user_data.map(UserItemDataDto::from_row),
             media_sources,
             media_streams: parsed_streams,
+            lock_data: None,
+            locked_fields: None,
         }
+    }
+
+    /// Adds the item's locks, as single-item responses carry them.
+    pub fn with_locks(mut self, locks: &jf_db::ItemLocks) -> Self {
+        self.lock_data = Some(locks.is_locked);
+        self.locked_fields = Some(locks.locked_fields.clone());
+        self
     }
 
     pub fn from_library_view(lib: &LibraryRow, server_id: &str, include_paths: bool) -> Self {
@@ -492,6 +507,8 @@ impl BaseItemDto {
             user_data: None,
             media_sources: vec![],
             media_streams: vec![],
+            lock_data: None,
+            locked_fields: None,
         }
     }
 }
