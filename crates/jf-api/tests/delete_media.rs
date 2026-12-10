@@ -300,13 +300,8 @@ async fn read_only_folder_returns_500_and_keeps_rows() {
     assert!(e.exists("m1").await);
 }
 
-#[tokio::test]
-async fn non_admin_gets_403() {
-    let e = env("nonadmin").await;
-    let lib = e.library("Movies", "movies", "movies").await;
-    let file = e.media.join("movies/A/A.mkv");
-    touch(&file);
-    e.item("m1", &lib, "Movie", Some(&file), None).await;
+/// Creates the non-admin user `bob` and returns his access token.
+async fn bob_token(e: &Env) -> String {
     let (st, _) = e
         .h
         .json_req(
@@ -327,8 +322,18 @@ async fn non_admin_gets_403() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let bob = auth["AccessToken"].as_str().unwrap();
-    let (st, _) = e.h.json_req(Method::DELETE, "/Items/m1", Some(bob), None).await;
+    auth["AccessToken"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn non_admin_gets_403() {
+    let e = env("nonadmin").await;
+    let lib = e.library("Movies", "movies", "movies").await;
+    let file = e.media.join("movies/A/A.mkv");
+    touch(&file);
+    e.item("m1", &lib, "Movie", Some(&file), None).await;
+    let bob = bob_token(&e).await;
+    let (st, _) = e.h.json_req(Method::DELETE, "/Items/m1", Some(&bob), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert!(file.exists());
     assert!(e.exists("m1").await);
@@ -339,4 +344,29 @@ async fn unknown_item_gets_404() {
     let e = env("unknown").await;
     let (st, _) = e.delete("ffffffffffffffffffffffffffffffff").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn can_delete_for_admins_only() {
+    let e = env("candelete").await;
+    let lib = e.library("Movies", "movies", "movies").await;
+    let file = e.media.join("movies/A/A.mkv");
+    touch(&file);
+    e.item("m1", &lib, "Movie", Some(&file), None).await;
+
+    let (st, item) = e.h.json_req(Method::GET, "/Items/m1", Some(&e.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(item["CanDelete"], json!(true));
+    let (_, list) = e
+        .h
+        .json_req(Method::GET, &format!("/Items?ParentId={lib}&Recursive=true"), Some(&e.token), None)
+        .await;
+    assert_eq!(list["Items"][0]["CanDelete"], json!(true), "{list}");
+    let (_, view) = e.h.json_req(Method::GET, &format!("/Items/{lib}"), Some(&e.token), None).await;
+    assert_eq!(view["CanDelete"], json!(false), "{view}");
+
+    let bob = bob_token(&e).await;
+    let (st, item) = e.h.json_req(Method::GET, "/Items/m1", Some(&bob), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(item["CanDelete"], json!(false));
 }
