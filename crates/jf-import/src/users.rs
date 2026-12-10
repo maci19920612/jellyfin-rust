@@ -164,3 +164,55 @@ pub(crate) async fn import_users(
     }
     Ok(users)
 }
+
+const COLLECTION_FOLDER: &str = "MediaBrowser.Controller.Entities.CollectionFolder";
+
+/// Gives the users this import created upstream's library access and parental limit.
+/// Upstream library IDs map to jellyfin-rust libraries through the library's name (the last
+/// component of upstream's library folder path); unknown ones are dropped and counted.
+pub(crate) async fn apply_access(
+    db: &Db,
+    src: &crate::upstream::Source,
+    users: &Users,
+    libraries: &crate::libraries::Libraries,
+    report: &mut ImportReport,
+) -> anyhow::Result<()> {
+    let folders: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT Id, Path FROM BaseItems WHERE Type = ?")
+            .bind(COLLECTION_FOLDER)
+            .fetch_all(&src.up.pool)
+            .await?;
+    let library_by_folder: HashMap<String, &String> = folders
+        .into_iter()
+        .filter_map(|(id, path)| {
+            let mapped = src.mapper.map(&path?);
+            let name = mapped.trim_end_matches('/').rsplit('/').next()?.to_lowercase();
+            Some((normalize_guid(&id), libraries.id_by_name.get(&name)?))
+        })
+        .collect();
+
+    for m in users.by_upstream_id.values().filter(|m| m.created) {
+        let u = &m.upstream;
+        let mut ids: Vec<String> = Vec::new();
+        if !u.enable_all_folders {
+            for folder in &u.enabled_folders {
+                match library_by_folder.get(folder) {
+                    Some(id) if !ids.contains(id) => ids.push((*id).clone()),
+                    Some(_) => {}
+                    None => report.folders_dropped += 1,
+                }
+            }
+        }
+        db.update_user_policy(
+            &m.local_id,
+            u.is_admin,
+            u.is_disabled,
+            u.is_hidden,
+            u.enable_all_folders,
+            &ids,
+            u.max_parental_rating,
+        )
+        .await?;
+    }
+    Ok(())
+}

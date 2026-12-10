@@ -305,3 +305,90 @@ async fn keeps_newer_local_watch_state() {
     assert_eq!(watch(&db, "alice", &alpha).await.playback_position_ticks, 123);
     assert_eq!(watch(&db, "alice", &e01).await.playback_position_ticks, 6_000_000_000);
 }
+
+async fn check_lists(fx: &fixture::Fixture, db: &jf_db::Db) {
+    let alice = db.get_user_by_name("alice").await.unwrap().unwrap();
+    let alpha = item_at(db, &fx.alpha_file()).await;
+    let beta = item_at(db, &fx.beta_file()).await;
+    let e02 = item_at(db, &fx.e02_file()).await;
+    let pl = db.find_playlist("Road Trip", &alice.id).await.unwrap().unwrap();
+    assert_eq!(pl.media_type, "Video");
+    assert_eq!(pl.item_ids(), vec![e02.id.clone(), alpha.id.clone()]);
+    let saga = db.find_collection_by_name("Saga").await.unwrap().unwrap();
+    assert_eq!(saga.item_ids(), vec![alpha.id, beta.id]);
+}
+
+#[tokio::test]
+async fn imports_playlists_and_collections_from_data_json() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    check_lists(&fx, &db).await;
+    assert_eq!(report.playlists_created, 1);
+    assert_eq!(report.collections_created, 1);
+    assert_eq!(report.playlists_skipped_no_owner, 1);
+    assert_eq!(report.list_members_dropped, 1);
+    let ghost = s(&fx.media.join("movies/Ghost/Ghost.mkv"));
+    assert!(report.unmatched[&ghost].contains("playlist"));
+}
+
+#[tokio::test]
+async fn imports_playlists_from_linked_children_table() {
+    let fx = build(LinkedChildrenIn::Table).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    check_lists(&fx, &db).await;
+    assert_eq!(report.list_members_dropped, 1);
+}
+
+#[tokio::test]
+async fn applies_library_access_and_parental_limit() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.folders_dropped, 1);
+    let movies = db.get_library_by_name("Movies").await.unwrap().unwrap();
+    let bob = db.get_user_by_name("bob").await.unwrap().unwrap();
+    assert!(!bob.enable_all_folders);
+    assert_eq!(bob.enabled_folder_ids(), vec![movies.id]);
+    assert_eq!(bob.max_parental_rating, Some(13));
+    let alice = db.get_user_by_name("alice").await.unwrap().unwrap();
+    assert!(alice.enable_all_folders);
+    assert_eq!(alice.max_parental_rating, None);
+}
+
+#[tokio::test]
+async fn completes_wizard_when_admin_imported() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    assert!(!db.is_startup_wizard_completed().await.unwrap());
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert!(report.wizard_completed);
+    assert!(db.is_startup_wizard_completed().await.unwrap());
+}
+
+#[tokio::test]
+async fn leaves_wizard_alone_without_imported_admin() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    db.create_user("ALICE", "x", false).await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert!(!report.wizard_completed);
+    assert!(!db.is_startup_wizard_completed().await.unwrap());
+}
+
+#[tokio::test]
+async fn writes_report_with_unmatched_paths() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    let file = report.report_file.clone().expect("report file");
+    assert_eq!(file.parent().unwrap(), fx.data);
+    let name = file.file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with("import-jellyfin-") && name.ends_with(".txt"), "{name}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let ghost = s(&fx.media.join("movies/Ghost/Ghost.mkv"));
+    let line = text.lines().find(|l| l.contains(&ghost)).expect("ghost listed");
+    assert!(line.contains("watch state") && line.contains("playlist"), "{line}");
+    assert!(report.summary().contains("Users: 2 created"), "{}", report.summary());
+}

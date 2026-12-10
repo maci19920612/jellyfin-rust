@@ -168,6 +168,21 @@ impl Db {
             .await
     }
 
+    /// The playlist with this name and owner, if any.
+    pub async fn find_playlist(
+        &self,
+        name: &str,
+        owner_user_id: &str,
+    ) -> Result<Option<PlaylistRow>, sqlx::Error> {
+        sqlx::query_as::<_, PlaylistRow>(
+            "SELECT * FROM playlists WHERE name = ? AND owner_user_id = ? ORDER BY created_at LIMIT 1",
+        )
+        .bind(name)
+        .bind(normalize_id(owner_user_id))
+        .fetch_optional(self.pool())
+        .await
+    }
+
     pub async fn update_playlist_items(
         &self,
         id: &str,
@@ -209,6 +224,19 @@ impl Db {
             .bind(normalize_id(id))
             .fetch_optional(self.pool())
             .await
+    }
+
+    /// The collection with this name, if any.
+    pub async fn find_collection_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<CollectionRow>, sqlx::Error> {
+        sqlx::query_as::<_, CollectionRow>(
+            "SELECT * FROM collections WHERE name = ? ORDER BY created_at LIMIT 1",
+        )
+        .bind(name)
+        .fetch_optional(self.pool())
+        .await
     }
 
     pub async fn update_collection_items(

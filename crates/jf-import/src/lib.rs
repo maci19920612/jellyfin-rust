@@ -2,6 +2,7 @@
 
 mod items;
 mod libraries;
+mod lists;
 pub mod paths;
 pub mod report;
 mod upstream;
@@ -70,5 +71,14 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
         items::import_metadata(db, &src, &items, &index, &opts.data_dir, &mut report).await?;
     }
     watch::import_watch_state(db, &src.up, &users, &index, &mut report).await?;
+    lists::import_lists(db, &src, &users, &index, &mut report).await?;
+    users::apply_access(db, &src, &users, &libraries, &mut report).await?;
+
+    // The wizard would otherwise ask for an administrator it can no longer create.
+    if users.admin_created && !db.is_startup_wizard_completed().await? {
+        db.set_config("startup_wizard_completed", "true").await?;
+        report.wizard_completed = true;
+    }
+    report.write_file(&opts.data_dir)?;
     Ok(report)
 }
