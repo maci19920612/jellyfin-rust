@@ -1180,6 +1180,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-import"
+version = "12.4.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "jf-db",
+ "jf-library",
+ "jf-model",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "jf-library"
 version = "12.4.0"
 dependencies = [
@@ -1261,6 +1278,7 @@ dependencies = [
  "jf-api",
  "jf-auth",
  "jf-db",
+ "jf-import",
  "jf-media",
  "serde",
  "tokio",

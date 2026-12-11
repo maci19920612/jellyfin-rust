@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use jf_media::{HwAccel, TranscodeLimits};
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -11,8 +11,11 @@ const GIB: u64 = 1024 * 1024 * 1024;
 #[derive(Debug, Parser)]
 #[command(name = "jf-server", about = "Jellyfin Media Server in Rust")]
 pub struct CliArgs {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Path to optional TOML config file
-    #[arg(long, env = "JF_CONFIG")]
+    #[arg(long, env = "JF_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
     /// Bind host address
@@ -24,11 +27,11 @@ pub struct CliArgs {
     pub port: Option<u16>,
 
     /// Directory for database, images, plugins, and transcode cache (app_data)
-    #[arg(long, env = "JF_DATA_DIR")]
+    #[arg(long, env = "JF_DATA_DIR", global = true)]
     pub data_dir: Option<PathBuf>,
 
     /// Root directory for user media volumes (only read, except that deleting an item deletes its files)
-    #[arg(long, env = "JF_MEDIA_DIR")]
+    #[arg(long, env = "JF_MEDIA_DIR", global = true)]
     pub media_dir: Option<PathBuf>,
 
     /// Directory containing compiled Rust WASM web frontend (dist/)
@@ -76,6 +79,39 @@ pub struct CliArgs {
     /// Where FFmpeg decoding runs: process (a worker process per job) or in-process
     #[arg(long, env = "JF_MEDIA_ISOLATION", value_enum)]
     pub media_isolation: Option<MediaIsolation>,
+}
+
+/// What to do instead of serving.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Import users, watch state, libraries, playlists, collections, access rules, metadata and
+    /// artwork from an upstream Jellyfin 10.11 (or newer) data folder. Run it while jellyfin-rust
+    /// is stopped; upstream is only read.
+    ImportJellyfin(ImportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// Upstream Jellyfin's data folder: the one holding data/jellyfin.db and root/default/
+    #[arg(long)]
+    pub from: PathBuf,
+
+    /// Upstream's metadata folder, when it is not <from>/metadata
+    #[arg(long)]
+    pub metadata_dir: Option<PathBuf>,
+
+    /// Rewrite an upstream path prefix, such as /media=/srv/media or D:\Media=/srv/media
+    /// (repeatable; the longest matching prefix wins)
+    #[arg(long = "map-path", value_name = "FROM=TO")]
+    pub map_path: Vec<jf_import::PathMap>,
+
+    /// Skip metadata, locks and artwork
+    #[arg(long)]
+    pub no_metadata: bool,
+
+    /// Report what would be imported without writing anything
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Where probing, thumbnails, image resizing, subtitle extraction and transcoding run.
@@ -309,5 +345,45 @@ mod tests {
         let cfg: ServerConfig = toml::from_str("media_isolation = \"process\"").unwrap();
         assert_eq!(cfg.media_isolation, MediaIsolation::Process);
         assert!(toml::from_str::<ServerConfig>("media_isolation = \"sandbox\"").is_err());
+    }
+
+    #[test]
+    fn parses_import_subcommand() {
+        let args = CliArgs::try_parse_from([
+            "jf-server",
+            "import-jellyfin",
+            "--from",
+            "/x",
+            "--map-path",
+            "/a=/b",
+            "--map-path",
+            "/c=/d",
+            "--dry-run",
+            "--data-dir",
+            "/data",
+        ])
+        .unwrap();
+        assert_eq!(args.data_dir.as_deref(), Some(Path::new("/data")));
+        let Some(Command::ImportJellyfin(import)) = args.command else {
+            panic!("expected import-jellyfin");
+        };
+        assert_eq!(import.from, PathBuf::from("/x"));
+        assert_eq!(import.map_path.len(), 2);
+        assert_eq!(import.map_path[1].from, "/c");
+        assert_eq!(import.map_path[1].to, "/d");
+        assert!(import.dry_run);
+        assert!(!import.no_metadata);
+        assert_eq!(import.metadata_dir, None);
+        assert!(
+            CliArgs::try_parse_from(["jf-server", "import-jellyfin", "--from", "/x", "--map-path", "nope"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn plain_invocation_has_no_subcommand() {
+        let args = CliArgs::try_parse_from(["jf-server", "--port", "8097"]).unwrap();
+        assert!(args.command.is_none());
+        assert_eq!(args.port, Some(8097));
     }
 }

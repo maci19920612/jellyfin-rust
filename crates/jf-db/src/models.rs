@@ -136,6 +136,72 @@ impl ItemRow {
     }
 }
 
+/// Upstream Jellyfin's `MetadataField` names, which are what field locks store.
+pub const METADATA_FIELD_NAMES: [&str; 9] = [
+    "Cast",
+    "Genres",
+    "ProductionLocations",
+    "Studios",
+    "Tags",
+    "Name",
+    "Overview",
+    "Runtime",
+    "OfficialRating",
+];
+
+/// An item's locks. A locked item keeps its metadata (everything but runtime) and artwork on
+/// rescans and refreshes; a locked field keeps its value. Explicit edits ignore both.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemLocks {
+    pub is_locked: bool,
+    /// Upstream `MetadataField` names, see [`METADATA_FIELD_NAMES`].
+    pub locked_fields: Vec<String>,
+}
+
+impl ItemLocks {
+    /// True when the whole item is locked or `field` is (field names ignore ASCII case).
+    pub fn is_field_locked(&self, field: &str) -> bool {
+        self.is_locked || self.has_field_lock(field)
+    }
+
+    fn has_field_lock(&self, field: &str) -> bool {
+        self.locked_fields.iter().any(|f| f.eq_ignore_ascii_case(field))
+    }
+
+    /// Puts the values of locked fields in `original` back into `target`. The item lock covers
+    /// every metadata field except runtime, which only the `Runtime` field lock keeps.
+    pub fn restore_locked(&self, target: &mut ItemRow, original: &ItemRow) {
+        if self.is_field_locked("Name") {
+            target.name = original.name.clone();
+            target.sort_name = original.sort_name.clone();
+        }
+        if self.is_field_locked("Overview") {
+            target.overview = original.overview.clone();
+        }
+        if self.is_field_locked("Genres") {
+            target.genres_json = original.genres_json.clone();
+        }
+        if self.is_field_locked("Studios") {
+            target.studios_json = original.studios_json.clone();
+        }
+        if self.is_field_locked("Cast") {
+            target.people_json = original.people_json.clone();
+        }
+        if self.is_field_locked("OfficialRating") {
+            target.official_rating = original.official_rating.clone();
+        }
+        if self.has_field_lock("Runtime") {
+            target.runtime_ticks = original.runtime_ticks;
+        }
+        if self.is_locked {
+            target.original_title = original.original_title.clone();
+            target.production_year = original.production_year;
+            target.premiere_date = original.premiere_date.clone();
+            target.community_rating = original.community_rating;
+        }
+    }
+}
+
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct ItemImageRow {
     pub item_id: String,

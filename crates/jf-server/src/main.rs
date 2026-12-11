@@ -12,7 +12,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{CliArgs, MediaIsolation, ServerConfig};
+use crate::config::{CliArgs, Command, ImportArgs, MediaIsolation, ServerConfig};
 
 fn main() -> anyhow::Result<()> {
     // The server binary is also its media worker: `jf-server __media-worker` runs one media job
@@ -23,26 +23,29 @@ fn main() -> anyhow::Result<()> {
     {
         std::process::exit(jf_media::worker::worker_main());
     }
+    let args = CliArgs::parse();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(serve())
+        .block_on(async move {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info,sqlx=warn")),
+                )
+                .init();
+            // Initialize native FFmpeg (libavformat/libavcodec/libavutil) once at startup.
+            jf_media::ensure_ffmpeg_init();
+            let cfg = ServerConfig::load(&args)?;
+            set_media_isolation(&cfg)?;
+            match &args.command {
+                Some(Command::ImportJellyfin(import)) => import_jellyfin(&cfg, import).await,
+                None => serve(cfg).await,
+            }
+        })
 }
 
-async fn serve() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info,sqlx=warn")),
-        )
-        .init();
-
-    // Initialize native FFmpeg (libavformat/libavcodec/libavutil) once at startup.
-    jf_media::ensure_ffmpeg_init();
-
-    let args = CliArgs::parse();
-    let cfg = ServerConfig::load(&args)?;
-
+fn set_media_isolation(cfg: &ServerConfig) -> anyhow::Result<()> {
     match cfg.media_isolation {
         MediaIsolation::Process => {
             jf_media::worker::set_worker_executable(Some(std::env::current_exe()?));
@@ -52,7 +55,35 @@ async fn serve() -> anyhow::Result<()> {
             warn!("media decoding runs inside the server process (media_isolation = in-process)");
         }
     }
+    Ok(())
+}
 
+/// `jf-server import-jellyfin`: imports from an upstream Jellyfin data folder and prints a
+/// summary. A dry run against a data folder without a database uses an empty in-memory one,
+/// so it creates no files.
+async fn import_jellyfin(cfg: &ServerConfig, import: &ImportArgs) -> anyhow::Result<()> {
+    let db_path = cfg.data_dir.join("jellyfin.db");
+    let db = if import.dry_run && !db_path.exists() {
+        jf_db::connect_in_memory().await?
+    } else {
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        jf_db::connect(&db_path).await?
+    };
+    let opts = jf_import::ImportOptions {
+        from: import.from.clone(),
+        metadata_dir: import.metadata_dir.clone(),
+        path_maps: import.map_path.clone(),
+        media_dir: cfg.media_dir.clone(),
+        data_dir: cfg.data_dir.clone(),
+        no_metadata: import.no_metadata,
+        dry_run: import.dry_run,
+    };
+    let report = jf_import::run_import(&db, &opts).await?;
+    print!("{}", report.summary());
+    Ok(())
+}
+
+async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cfg.data_dir)?;
     let db_path = cfg.data_dir.join("jellyfin.db");
     let db = jf_db::connect(&db_path).await?;

@@ -9,6 +9,7 @@ members = [
     "crates/jf-media",
     "crates/jf-metadata",
     "crates/jf-library",
+    "crates/jf-import",
     "crates/jf-api",
     "crates/jf-server",
 ]
@@ -56,6 +57,7 @@ jf-auth = { path = "crates/jf-auth" }
 jf-media = { path = "crates/jf-media" }
 jf-metadata = { path = "crates/jf-metadata" }
 jf-library = { path = "crates/jf-library" }
+jf-import = { path = "crates/jf-import" }
 jf-api = { path = "crates/jf-api" }
 
 [profile.release]

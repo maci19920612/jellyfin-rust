@@ -120,6 +120,58 @@ Open **http://127.0.0.1:8096/web/index.html** in your browser:
 3. Choose a content type (`Movies`, `Shows`, `Music`, `Books`, `Home Videos and Photos`, `Music Videos`, or `Mixed Movies and Shows`) and pick any subfolder inside your configured `media` volume using the **Directory Chooser**.
 4. Optionally, in **Dashboard → Users**, limit a user to some libraries (**Access** tab) or set a maximum parental rating (**Parental Control** tab); administrators always see everything. Ratings come from `<mpaa>` in NFO files. Items without a rating stay visible under any rating limit, so use library access to keep content strictly apart.
 
+### Migrating from Jellyfin
+
+`jf-server import-jellyfin` copies what you have in an upstream Jellyfin 10.11 (or newer) server into jellyfin-rust, matching items by file path:
+
+- **Users**, with their administrator, hidden and disabled flags, library access and parental rating limit. Passwords are not imported: an imported user has no password and can sign in only from the server machine until an administrator sets one (the server warns about such accounts at startup). A jellyfin-rust user with the same name (ignoring case) is kept as it is and receives the watch state and playlists.
+- **Watch state** per user and item: played, play count, resume position, favourite and last played date.
+- **Libraries**: each upstream library becomes a library with its folders that lie inside the `media` volume; folders outside it are skipped. A library with the same name gets the missing folders added.
+- **Playlists** (with their owner) and **collections**, in order.
+- **Metadata and artwork**: name, sort name, original title, overview, year, premiere date, ratings, genres, studios, cast, date added, and the Primary, Backdrop, Banner, Logo and Thumb images. Images stored inside upstream's own folders are copied into `appData/posters`, so the old install can be removed afterwards.
+- **Locks**: upstream's "lock this item" and locked fields. jellyfin-rust honours them: rescans and metadata refreshes leave a locked item alone and keep locked fields. Rescans also no longer clear values the file or NFO has none for, so imported and hand-edited metadata survive. The metadata editor has a **Lock this item** checkbox, and `POST /Items/{id}` accepts `LockData` and `LockedFields`.
+
+Not imported: passwords, tags, taglines, provider IDs, per-user ratings, remembered audio and subtitle tracks, collection, playlist and person images, display preferences, devices, API keys, Live TV, plugins and their settings. Jellyfin 10.10 and older keep their library in a different database; upgrade upstream to 10.11 first.
+
+Stop jellyfin-rust, and stop upstream Jellyfin (or copy its data folder) so its database is not changing. Then point `--from` at upstream's data folder, the one holding `data/jellyfin.db` and `root/default/`:
+
+```bash
+./target/release/jf-server import-jellyfin \
+  --from /var/lib/jellyfin \
+  --data-dir ./app_data \
+  --media-dir /path/to/your/media \
+  --map-path /data/media=/path/to/your/media \
+  --dry-run
+```
+
+- `--map-path FROM=TO` rewrites the start of upstream's paths into the paths jellyfin-rust sees, for example when upstream ran in Docker with the media mounted at `/data/media`, or on Windows (`--map-path 'D:\Media=/path/to/your/media'`). Repeat it for several prefixes; the longest matching one wins.
+- `--metadata-dir <dir>` names upstream's metadata folder when it is not `<from>/metadata`.
+- `--dry-run` shows what would be created and how many upstream paths exist on this machine after mapping, without writing anything. Run it first to check your `--map-path` values.
+- `--no-metadata` imports everything except metadata, locks and artwork.
+
+The import scans the libraries it creates, prints a summary and writes `appData/import-jellyfin-<time>.txt` listing every upstream path it could not match. If it creates the first administrator, the startup wizard is marked complete. Running it again is safe: users, libraries, playlists and collections are matched by name and updated, metadata is applied again, and watch state is only replaced where upstream's is more recent than jellyfin-rust's.
+
+With Docker Compose, mount upstream's data folder into a one-off container (the image's entrypoint is `jf-server`):
+
+```bash
+docker compose stop jellyfin-rust
+docker compose run --rm -v /path/to/upstream/config:/upstream:ro jellyfin-rust \
+  import-jellyfin --from /upstream --map-path /data/media=/media
+docker compose start jellyfin-rust
+```
+
+An imported administrator has no password, and from the host a container never counts as "this machine", so set the password from inside the container. The first command prints the user's `Id` and an `AccessToken`; put them into the second:
+
+```bash
+docker exec jellyfin-rust curl -s http://127.0.0.1:8096/Users/AuthenticateByName \
+  -H 'Content-Type: application/json' \
+  -H 'X-Emby-Authorization: MediaBrowser Client="cli", Device="cli", DeviceId="cli", Version="1"' \
+  -d '{"Username":"<name>","Pw":""}'
+docker exec jellyfin-rust curl -s http://127.0.0.1:8096/Users/<Id>/Password \
+  -H 'Content-Type: application/json' -H 'X-Emby-Token: <AccessToken>' \
+  -d '{"CurrentPw":"","NewPw":"<new password>"}'
+```
+
 ---
 
 ## Server Configuration Reference
@@ -230,7 +282,8 @@ Sidecar files are the files next to a media file named `<name>.<anything>` or `<
 | `crates/jf-auth` | Async Argon2id password hashing, SHA-256 session tokens, login rate limiting, `MediaBrowser`/`Emby` auth header parser |
 | `crates/jf-media` | Native `libav*` probing, keyframes, JPEG thumbnails, `libswscale` image resizing, WebVTT subtitles, range streaming, fMP4 & HLS transcoding |
 | `crates/jf-metadata` | XBMC NFO parser, `.lrc` lyrics, local artwork discovery, TMDB, TVMaze & MusicBrainz clients |
-| `crates/jf-library` | Symlink-safe media library scanner respecting `.ignore` rules |
+| `crates/jf-library` | Symlink-safe media library scanner respecting `.ignore` rules and item locks |
+| `crates/jf-import` | One-shot importer from an upstream Jellyfin 10.11+ data folder (`jf-server import-jellyfin`) |
 | `crates/jf-api` | Axum REST + WebSocket routers, RBAC & security headers, SyncPlay, Scheduled Tasks, DLNA, Plugins |
 | `crates/jf-server` | CLI server binary serving API + Rust WASM frontend |
 | `crates/jf-web` | Pure-Rust Yew WASM SPA frontend |

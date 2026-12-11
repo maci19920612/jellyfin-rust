@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use chrono::Utc;
-use jf_db::{new_id, Db, ItemRow, LibraryRow};
+use jf_db::{new_id, Db, ItemLocks, ItemRow, LibraryRow};
 use jf_media::{probe_file, ProbeResult};
 use jf_metadata::{discover_dir_images, discover_file_images, parse_nfo_file, NfoMetadata};
 use jf_model::make_sort_name;
@@ -10,6 +10,8 @@ use jf_naming::{
     parse_track_name, resolve_movie_from_path, resolve_series_name,
 };
 use tracing::{info, warn};
+
+use crate::merge::{merge_scanned, Guessed};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Default)]
@@ -147,6 +149,11 @@ async fn scan_movie(db: &Db, lib: &LibraryRow, root: &Path, path: &Path) -> anyh
             .map(|e| e.to_ascii_lowercase())
     });
 
+    let guessed = Guessed {
+        name: nfo.title.is_none(),
+        production_year: nfo.year.is_none(),
+        sort_title_from_nfo: nfo.sort_title.is_some(),
+    };
     let name = nfo.title.clone().unwrap_or(parsed.title);
     let sort_name = nfo
         .sort_title
@@ -185,12 +192,17 @@ async fn scan_movie(db: &Db, lib: &LibraryRow, root: &Path, path: &Path) -> anyh
         runtime_ticks: probe.runtime_ticks,
         media_streams_json: serde_json::to_string(&probe.streams).unwrap_or_else(|_| "[]".into()),
         size_bytes,
-        date_created: existing.map(|i| i.date_created).unwrap_or_else(|| now.clone()),
+        date_created: existing
+            .as_ref()
+            .map(|i| i.date_created.clone())
+            .unwrap_or_else(|| now.clone()),
         date_modified: now,
     };
 
+    let locks = stored_locks(db, existing.as_ref()).await?;
+    let row = merge_scanned(existing.as_ref(), row, guessed, &locks);
     db.upsert_item(&row).await?;
-    attach_images(db, &id, path, path.parent()).await?;
+    attach_images(db, &id, path, path.parent(), locks.is_locked).await?;
     Ok(())
 }
 
@@ -267,6 +279,10 @@ async fn scan_episode(
             .map(|e| e.to_ascii_lowercase())
     });
 
+    let guessed = Guessed {
+        name: nfo.title.is_none(),
+        ..Default::default()
+    };
     let name = nfo
         .title
         .or_else(|| parsed.and_then(|p| p.title))
@@ -303,12 +319,17 @@ async fn scan_episode(
         runtime_ticks: probe.runtime_ticks,
         media_streams_json: serde_json::to_string(&probe.streams).unwrap_or_else(|_| "[]".into()),
         size_bytes,
-        date_created: existing.map(|i| i.date_created).unwrap_or_else(|| now.clone()),
+        date_created: existing
+            .as_ref()
+            .map(|i| i.date_created.clone())
+            .unwrap_or_else(|| now.clone()),
         date_modified: now,
     };
 
+    let locks = stored_locks(db, existing.as_ref()).await?;
+    let row = merge_scanned(existing.as_ref(), row, guessed, &locks);
     db.upsert_item(&row).await?;
-    attach_file_images_only(db, &id, path).await?;
+    attach_images(db, &id, path, None, locks.is_locked).await?;
     Ok(series_dir_path.map(|d| d.to_string_lossy().to_string()))
 }
 
@@ -483,6 +504,10 @@ async fn scan_audio_track(
         .cloned()
         .or(dir_album)
         .unwrap_or_else(|| "Unknown Album".to_string());
+    let guessed = Guessed {
+        name: !probe.tags.contains_key("title"),
+        ..Default::default()
+    };
     let title = probe.tags.get("title").cloned().unwrap_or(parsed.title);
     let track_num = probe
         .tags
@@ -544,12 +569,24 @@ async fn scan_audio_track(
         runtime_ticks: probe.runtime_ticks,
         media_streams_json: serde_json::to_string(&probe.streams).unwrap_or_else(|_| "[]".into()),
         size_bytes,
-        date_created: existing.map(|i| i.date_created).unwrap_or_else(|| now.clone()),
+        date_created: existing
+            .as_ref()
+            .map(|i| i.date_created.clone())
+            .unwrap_or_else(|| now.clone()),
         date_modified: now,
     };
 
+    let locks = stored_locks(db, existing.as_ref()).await?;
+    let row = merge_scanned(existing.as_ref(), row, guessed, &locks);
     db.upsert_item(&row).await?;
     Ok(())
+}
+
+async fn stored_locks(db: &Db, existing: Option<&ItemRow>) -> anyhow::Result<ItemLocks> {
+    Ok(match existing {
+        Some(item) => db.get_item_locks(&item.id).await?,
+        None => ItemLocks::default(),
+    })
 }
 
 async fn ensure_artist(db: &Db, lib: &LibraryRow, artist_name: &str) -> anyhow::Result<String> {
@@ -655,29 +692,49 @@ async fn ensure_album(
     Ok(id)
 }
 
+/// Sets artwork found next to the media file (file-named images first, then folder images) for
+/// each image type the item has none for, or whose file is gone. A locked item gets none.
 async fn attach_images(
     db: &Db,
     item_id: &str,
     file_path: &Path,
     dir_path: Option<&Path>,
+    locked: bool,
 ) -> anyhow::Result<()> {
+    if locked {
+        return Ok(());
+    }
+    let mut found = discover_file_images(file_path);
     if let Some(dir) = dir_path {
-        attach_dir_images(db, item_id, dir).await?;
+        found.extend(discover_dir_images(dir));
     }
-    attach_file_images_only(db, item_id, file_path).await?;
-    Ok(())
+    attach_found_images(db, item_id, found).await
 }
 
+/// Folder artwork (`poster.jpg`, `fanart.jpg`, ...) for a series, season or album.
 async fn attach_dir_images(db: &Db, item_id: &str, dir: &Path) -> anyhow::Result<()> {
-    for img in discover_dir_images(dir) {
-        db.upsert_item_image(item_id, &img.image_type, &img.path.to_string_lossy())
-            .await?;
-    }
-    Ok(())
+    attach_found_images(db, item_id, discover_dir_images(dir)).await
 }
 
-async fn attach_file_images_only(db: &Db, item_id: &str, file_path: &Path) -> anyhow::Result<()> {
-    for img in discover_file_images(file_path) {
+/// Stores the first found image of each type the item has none for, or whose file is gone.
+async fn attach_found_images(
+    db: &Db,
+    item_id: &str,
+    found: Vec<jf_metadata::DiscoveredImage>,
+) -> anyhow::Result<()> {
+    let stored = db.get_item_images(item_id).await?;
+    let mut done: Vec<String> = Vec::new();
+    for img in found {
+        if done.iter().any(|t| t.eq_ignore_ascii_case(&img.image_type)) {
+            continue;
+        }
+        done.push(img.image_type.clone());
+        let current = stored
+            .iter()
+            .find(|s| s.image_type.eq_ignore_ascii_case(&img.image_type));
+        if current.is_some_and(|c| Path::new(&c.path).is_file()) {
+            continue;
+        }
         db.upsert_item_image(item_id, &img.image_type, &img.path.to_string_lossy())
             .await?;
     }
@@ -688,6 +745,111 @@ async fn attach_file_images_only(db: &Db, item_id: &str, file_path: &Path) -> an
 mod tests {
     use super::*;
     use jf_db::connect_in_memory;
+
+    /// A movies library with one movie, `Alpha (2001)/Alpha (2001).mp4`, scanned once.
+    async fn scanned_movie(tag: &str) -> (Db, LibraryRow, std::path::PathBuf, std::path::PathBuf) {
+        let db = connect_in_memory().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-merge-{tag}-{}", new_id()));
+        let movie_dir = dir.join("Alpha (2001)");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        let file = movie_dir.join("Alpha (2001).mp4");
+        std::fs::write(&file, b"dummy").unwrap();
+        let lib = db
+            .create_library("Movies", "movies", &[dir.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &lib).await.unwrap();
+        (db, lib, dir, file)
+    }
+
+    async fn item_at(db: &Db, file: &Path) -> ItemRow {
+        db.get_item_by_path(&file.to_string_lossy()).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn rescan_keeps_edited_overview_without_nfo() {
+        let (db, lib, dir, file) = scanned_movie("edit").await;
+        let mut item = item_at(&db, &file).await;
+        item.name = "Edited Name".into();
+        item.overview = Some("Edited overview".into());
+        db.upsert_item(&item).await.unwrap();
+
+        scan_library(&db, &lib).await.unwrap();
+        let after = item_at(&db, &file).await;
+        assert_eq!(after.id, item.id);
+        assert_eq!(after.name, "Edited Name");
+        assert_eq!(after.overview.as_deref(), Some("Edited overview"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rescan_applies_new_nfo_title_unless_name_locked() {
+        let (db, lib, dir, file) = scanned_movie("nfo").await;
+        let nfo = file.with_extension("nfo");
+        std::fs::write(&nfo, "<movie><title>New Title</title></movie>").unwrap();
+        scan_library(&db, &lib).await.unwrap();
+        let item = item_at(&db, &file).await;
+        assert_eq!(item.name, "New Title");
+
+        let locks = jf_db::ItemLocks {
+            is_locked: false,
+            locked_fields: vec!["Name".into()],
+        };
+        db.set_item_locks(&item.id, &locks).await.unwrap();
+        std::fs::write(&nfo, "<movie><title>Newer Title</title></movie>").unwrap();
+        scan_library(&db, &lib).await.unwrap();
+        assert_eq!(item_at(&db, &file).await.name, "New Title");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rescan_does_not_replace_existing_artwork() {
+        let (db, lib, dir, file) = scanned_movie("art").await;
+        let item = item_at(&db, &file).await;
+        let chosen = dir.join("chosen.jpg");
+        std::fs::write(&chosen, b"img").unwrap();
+        db.upsert_item_image(&item.id, "Primary", &chosen.to_string_lossy())
+            .await
+            .unwrap();
+        std::fs::write(file.parent().unwrap().join("poster.jpg"), b"img").unwrap();
+
+        scan_library(&db, &lib).await.unwrap();
+        let primary = db.get_item_image(&item.id, "Primary").await.unwrap().unwrap();
+        assert_eq!(primary.path, chosen.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rescan_replaces_artwork_whose_file_is_gone() {
+        let (db, lib, dir, file) = scanned_movie("gone").await;
+        let item = item_at(&db, &file).await;
+        db.upsert_item_image(&item.id, "Primary", &dir.join("deleted.jpg").to_string_lossy())
+            .await
+            .unwrap();
+        let poster = file.parent().unwrap().join("poster.jpg");
+        std::fs::write(&poster, b"img").unwrap();
+
+        scan_library(&db, &lib).await.unwrap();
+        let primary = db.get_item_image(&item.id, "Primary").await.unwrap().unwrap();
+        assert_eq!(primary.path, poster.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn locked_item_gets_no_artwork() {
+        let (db, lib, dir, file) = scanned_movie("locked").await;
+        let item = item_at(&db, &file).await;
+        let locks = jf_db::ItemLocks {
+            is_locked: true,
+            locked_fields: vec![],
+        };
+        db.set_item_locks(&item.id, &locks).await.unwrap();
+        std::fs::write(file.parent().unwrap().join("poster.jpg"), b"img").unwrap();
+
+        scan_library(&db, &lib).await.unwrap();
+        assert!(db.get_item_image(&item.id, "Primary").await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     // Ported from Jellyfin.Server.Integration.Tests/DotIgnoreLibraryRootTests.cs
     #[tokio::test]
