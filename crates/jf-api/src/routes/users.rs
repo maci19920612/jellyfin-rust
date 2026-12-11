@@ -23,6 +23,10 @@ pub fn routes() -> Router<AppState> {
         .route("/Users/{user_id}", get(get_user).delete(delete_user))
         .route("/Users/{user_id}/Policy", post(update_user_policy))
         .route("/Users/{user_id}/Password", post(update_user_password))
+        .route(
+            "/Users/{user_id}/Configuration",
+            get(get_user_configuration).post(update_user_configuration),
+        )
         .route("/Auth/Keys", get(list_api_keys).post(create_api_key))
         .route("/Auth/Keys/{key}", axum::routing::delete(revoke_api_key))
         .route("/Devices", get(list_devices).delete(delete_device))
@@ -504,5 +508,47 @@ async fn update_display_prefs(
         .db
         .set_display_preferences(&id, &auth.user.id, client, &raw)
         .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The user's own settings, or any user's for an admin.
+async fn configuration_target(auth: &AuthUser, state: &AppState, user_id: &str) -> Result<jf_db::UserRow, ApiError> {
+    let id = jf_db::normalize_id(user_id);
+    if auth.user.id != id && !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    state
+        .db
+        .get_user_by_id(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))
+}
+
+async fn get_user_configuration(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+) -> Result<Json<crate::dto::UserConfigurationDto>, ApiError> {
+    let user = configuration_target(&auth, &state, &user_id).await?;
+    Ok(Json(crate::dto::UserDto::from_row(&user, "").configuration))
+}
+
+/// The settings this server stores; the client sends its whole configuration object.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UserConfigurationBody {
+    display_missing_episodes: Option<bool>,
+}
+
+async fn update_user_configuration(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    Json(body): Json<UserConfigurationBody>,
+) -> Result<StatusCode, ApiError> {
+    let user = configuration_target(&auth, &state, &user_id).await?;
+    if let Some(on) = body.display_missing_episodes {
+        state.db.set_user_display_missing_episodes(&user.id, on).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }

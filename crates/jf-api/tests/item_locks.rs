@@ -2,6 +2,7 @@
 
 mod common;
 
+use common::test_plugin::{item_of, tv_library, OFFLINE};
 use common::{mk_item_row, TestHarness};
 use http::{Method, StatusCode};
 use serde_json::json;
@@ -138,4 +139,33 @@ async fn full_refresh_keeps_locked_field() {
     let item = h.state.db.get_item_by_id("aa04").await.unwrap().unwrap();
     assert_eq!(item.overview.as_deref(), Some("Stored overview"));
     assert_eq!(item.production_year, Some(2005));
+}
+
+/// Field locks hold against plugin metadata too: a locked cast keeps its people, without the
+/// provider's ids for its own cast, and locked tags keep theirs; other fields still update.
+#[tokio::test]
+async fn field_locks_hold_against_plugin_metadata() {
+    let h = TestHarness::new("locks_plugin").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let people = json!([{ "name": "Ada Example", "type": "Actor", "providerIds": { "Test": "p1" } }]);
+    tv_library(&h, json!({ "people": people }), &OFFLINE).await;
+    let mut episode = item_of(&h, "Episode").await;
+    episode.people_json = json!([{ "Name": "Own Actor", "Type": "Actor" }]).to_string();
+    episode.tags_json = json!(["Mine"]).to_string();
+    h.state.db.upsert_item(&episode).await.unwrap();
+    let locks = jf_db::ItemLocks { is_locked: false, locked_fields: vec!["Cast".into(), "Tags".into()] };
+    h.state.db.set_item_locks(&episode.id, &locks).await.unwrap();
+
+    let uri = format!("/Items/{}/Refresh?MetadataRefreshMode=FullRefresh", episode.id);
+    let (st, _) = h.json_req(Method::POST, &uri, Some(&token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let after = h.state.db.get_item_by_id(&episode.id).await.unwrap().unwrap();
+    assert_eq!(after.overview.as_deref(), Some("From the test plugin"));
+    assert_eq!(after.tags(), ["Mine"]);
+    let links = h.state.db.item_people(&episode.id).await.unwrap();
+    let names: Vec<&str> = links.iter().map(|(_, p)| p.name.as_str()).collect();
+    assert_eq!(names, ["Own Actor"]);
+    assert!(links[0].1.provider_ids().is_empty(), "{:?}", links[0].1.provider_ids());
+    h.state.plugins.shutdown_all().await;
 }

@@ -201,6 +201,7 @@ impl WorkerRequest {
             gpu: hwaccel.uses_device_nodes(),
             // CUDA reserves a lot of address space.
             unlimited_address_space: nvenc,
+            ..Default::default()
         }
     }
 

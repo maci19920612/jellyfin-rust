@@ -47,8 +47,10 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
 COPY crates ./crates
+COPY plugins ./plugins
 
-RUN cargo build --release --bin jf-server
+RUN cargo build --release --bin jf-server \
+    && cargo build --release -p jellyfin-rust-plugin-tvdb
 
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal Debian Trixie runtime with native libav* shared libraries
@@ -85,11 +87,16 @@ RUN groupadd --gid 1000 jellyfin \
 COPY --from=server-builder /app/target/release/jf-server /usr/local/bin/jf-server
 COPY --from=web-builder /app/crates/jf-web/dist /usr/share/jellyfin-web
 
+# Bundled plugins (read-only): TheTVDB
+COPY --from=server-builder /app/target/release/jellyfin-rust-plugin-tvdb /usr/lib/jellyfin-rust/plugins/tvdb/
+COPY plugins/tvdb/plugin.json plugins/tvdb/LICENSE /usr/lib/jellyfin-rust/plugins/tvdb/
+
 ENV JF_HOST=0.0.0.0 \
     JF_PORT=8096 \
     JF_DATA_DIR=/config \
     JF_MEDIA_DIR=/media \
     JF_WEB_DIR=/usr/share/jellyfin-web \
+    JF_BUNDLED_PLUGINS_DIR=/usr/lib/jellyfin-rust/plugins \
     JF_HWACCEL=none \
     MALLOC_ARENA_MAX=2 \
     RUST_LOG=info,tower_http=info,sqlx=warn

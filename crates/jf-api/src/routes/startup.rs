@@ -173,6 +173,7 @@ async fn update_startup_user(
         created_at: chrono::Utc::now().to_rfc3339(),
         last_login_date: None,
         last_activity_date: None,
+        display_missing_episodes: false,
     };
     // Atomic: only one request can create the first admin.
     if !state.db.create_first_admin(&user).await? {

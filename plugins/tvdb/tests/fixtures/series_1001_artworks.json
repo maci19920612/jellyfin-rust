@@ -1,0 +1,16 @@
+{
+  "id": 1001, "name": "Synthetic Show",
+  "artworks": [
+    { "id": 1, "type": 2, "image": "https://artworks.example.invalid/series/1001/poster-hun.jpg", "language": "hun", "score": 100, "width": 680, "height": 1000 },
+    { "id": 2, "type": 2, "image": "https://artworks.example.invalid/series/1001/poster-eng.jpg", "language": "eng", "score": 500, "width": 680, "height": 1000,
+      "thumbnail": "https://artworks.example.invalid/series/1001/poster-eng_t.jpg" },
+    { "id": 3, "type": 3, "image": "https://artworks.example.invalid/series/1001/background.jpg", "language": null, "score": 300, "width": 1920, "height": 1080 },
+    { "id": 4, "type": 1, "image": "https://artworks.example.invalid/series/1001/banner.jpg", "language": "eng", "score": 10, "width": 758, "height": 140 },
+    { "id": 5, "type": 23, "image": "https://artworks.example.invalid/series/1001/logo.png", "language": "eng", "score": 10 },
+    { "id": 6, "type": 22, "image": "https://artworks.example.invalid/series/1001/clearart.png", "language": "eng", "score": 10 },
+    { "id": 7, "type": 5, "image": "https://artworks.example.invalid/series/1001/icon.png", "language": "eng", "score": 10 },
+    { "id": 8, "type": 2, "image": "", "language": "eng", "score": 999 },
+    { "id": 9, "type": 2, "image": "https://artworks.example.invalid/banners/", "language": "eng", "score": 999 },
+    { "id": 10, "type": 2, "image": "ftp://artworks.example.invalid/series/1001/old.jpg", "language": "eng", "score": 999 }
+  ]
+}

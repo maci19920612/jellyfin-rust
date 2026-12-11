@@ -1,0 +1,7 @@
+[
+  { "recordId": 1001, "entityType": "series", "method": "update", "timeStamp": 1700000000 },
+  { "recordId": 1002, "entityType": "series", "method": "delete", "timeStamp": 1700000001 },
+  { "recordId": 2001, "entityType": "movies", "method": "update", "timeStamp": 1700000002 },
+  { "recordId": 21001, "entityType": "episodes", "method": "update", "timeStamp": 1700000003 },
+  { "recordId": 3001, "entityType": "people", "method": "update", "timeStamp": 1700000004 }
+]

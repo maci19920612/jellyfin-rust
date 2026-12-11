@@ -21,6 +21,8 @@ pub enum Route {
     Settings { section: Option<String> },
     QuickConnect,
     Dashboard { tab: String },
+    /// A person's page, by name.
+    Person(String),
 }
 
 impl Route {
@@ -65,6 +67,7 @@ impl Route {
                 _ => "#/settings".to_string(),
             },
             Route::QuickConnect => "#/quickconnect".to_string(),
+            Route::Person(name) => format!("#/person?name={}", encode_param(name)),
             Route::Dashboard { tab } => format!("#/dashboard?tab={}", encode_param(tab)),
         }
     }
@@ -127,6 +130,10 @@ impl Route {
                 section: get("section").filter(|s| !s.is_empty()),
             },
             "quickconnect" => Route::QuickConnect,
+            "person" => match get("name") {
+                Some(name) if !name.trim().is_empty() => Route::Person(name),
+                _ => Route::Home,
+            },
             "dashboard" => Route::Dashboard {
                 tab: get("tab").unwrap_or_else(|| "dashboard".to_string()),
             },
@@ -202,14 +209,14 @@ pub fn navigate_back_or(fallback: Route) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn encode_param(s: &str) -> String {
+pub(crate) fn encode_param(s: &str) -> String {
     js_sys::encode_uri_component(s)
         .as_string()
         .unwrap_or_else(|| s.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn encode_param(s: &str) -> String {
+pub(crate) fn encode_param(s: &str) -> String {
     s.replace(' ', "%20")
 }
 
@@ -276,6 +283,7 @@ mod tests {
                 "#/settings?section=subtitles",
             ),
             (Route::QuickConnect, "#/quickconnect"),
+            (Route::Person("Ada Example".into()), "#/person?name=Ada%20Example"),
             (
                 Route::Dashboard {
                     tab: "playback-transcoding".into(),

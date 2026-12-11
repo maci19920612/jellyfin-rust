@@ -1,12 +1,18 @@
-use std::path::Path as FsPath;
+//! `/Plugins`: listing, enabling, disabling, uninstalling and configuring plugins.
+
+use std::path::{Path as FsPath, PathBuf};
 
 use axum::extract::{Path, State};
-use axum::routing::{delete, get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use http::StatusCode;
-use jf_db::{new_id, Db, PluginRow};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use http::{header, StatusCode};
+use jf_db::{normalize_id, PluginRow};
+use jf_plugin_sdk::manifest::Manifest;
+use jf_plugin_sdk::settings::{mask_secrets, merge_secrets, validate_settings};
+use jf_plugins::{HostError, RuntimeStatus};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
 
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
@@ -15,25 +21,19 @@ use crate::state::AppState;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/Plugins", get(list_plugins))
-        .route("/Plugins/{plugin_id}/{version}", delete(uninstall_plugin))
+        .route("/Plugins/{plugin_id}", axum::routing::delete(uninstall_plugin))
+        .route("/Plugins/{plugin_id}/{version}", axum::routing::delete(uninstall_plugin_version))
         .route("/Plugins/{plugin_id}/{version}/Enable", post(enable_plugin))
         .route("/Plugins/{plugin_id}/{version}/Disable", post(disable_plugin))
         .route(
             "/Plugins/{plugin_id}/Configuration",
             get(get_plugin_config).post(update_plugin_config),
         )
+        .route("/Plugins/{plugin_id}/Image", get(plugin_image))
+        .route("/Plugins/{plugin_id}/Manifest", get(plugin_manifest))
 }
 
-#[derive(Debug, Deserialize)]
-struct PluginManifest {
-    id: Option<String>,
-    name: String,
-    version: String,
-    #[serde(default)]
-    description: String,
-    entry: Option<String>,
-}
-
+/// Jellyfin's `PluginInfo`, plus details for admins.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct PluginInfoDto {
@@ -41,76 +41,90 @@ struct PluginInfoDto {
     version: String,
     id: String,
     description: String,
-    status: String,
+    status: &'static str,
     can_uninstall: bool,
     has_image: bool,
+    configuration_file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stderr_tail: Option<Vec<String>>,
 }
 
-impl From<PluginRow> for PluginInfoDto {
-    fn from(r: PluginRow) -> Self {
-        Self {
-            name: r.name,
-            version: r.version,
-            id: r.id,
-            description: r.description,
-            status: r.status,
-            can_uninstall: true,
-            has_image: false,
-        }
-    }
+fn manifest_of(row: &PluginRow) -> Option<Manifest> {
+    Manifest::parse(&row.manifest_json).ok()
 }
 
-pub async fn discover_plugins(db: &Db, plugins_dir: &FsPath) -> anyhow::Result<usize> {
-    if !plugins_dir.is_dir() {
-        return Ok(0);
+/// The plugin's image, if it declares one that exists inside its folder.
+fn image_path(row: &PluginRow, manifest: Option<&Manifest>) -> Option<PathBuf> {
+    let name = manifest?.image.as_ref()?;
+    let dir = std::fs::canonicalize(row.dir_path.as_ref()?).ok()?;
+    let path = std::fs::canonicalize(dir.join(name)).ok()?;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    (path.starts_with(&dir) && path.is_file() && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "svg" | "webp"))
+        .then_some(path)
+}
+
+async fn plugin_info(state: &AppState, row: PluginRow, admin: bool) -> PluginInfoDto {
+    let manifest = manifest_of(&row);
+    let runtime = state.plugins.runtime_status(&row.id).await;
+    let (status, ready, message) = match (row.status.as_str(), &runtime) {
+        ("Disabled", _) => ("Disabled", false, None),
+        ("NotFound", _) => ("Deleted", false, Some("The plugin's folder is gone".to_owned())),
+        (_, RuntimeStatus::Malfunctioned { reason, .. }) => ("Malfunctioned", false, Some(reason.clone())),
+        ("Malfunctioned", _) => ("Malfunctioned", false, row.last_error.clone()),
+        (_, RuntimeStatus::Running { ready, message }) => ("Active", *ready, message.clone()),
+        (_, RuntimeStatus::Backoff { .. }) => ("Active", false, Some("Restarting after a crash".into())),
+        (_, RuntimeStatus::Starting) => ("Active", false, Some("Starting".into())),
+        _ => ("Active", false, Some("Not running".into())),
+    };
+    let has_image = image_path(&row, manifest.as_ref()).is_some();
+    let stderr_tail = if admin { Some(state.plugins.stderr_tail(&row.id).await) } else { None };
+    PluginInfoDto {
+        can_uninstall: row.source == "user",
+        has_image,
+        configuration_file_name: None,
+        author: admin.then(|| manifest.as_ref().map(|m| m.author.clone()).unwrap_or_default()),
+        source: admin.then(|| row.source.clone()),
+        ready: admin.then_some(ready),
+        status_message: if admin { message } else { None },
+        stderr_tail,
+        status,
+        name: row.name,
+        version: row.version,
+        id: row.id,
+        description: row.description,
     }
-    let mut count = 0;
-    for entry in std::fs::read_dir(plugins_dir)?.filter_map(Result::ok) {
-        let manifest_path = entry.path().join("plugin.json");
-        if !manifest_path.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) else {
-            continue;
-        };
-        let id = manifest.id.unwrap_or_else(new_id);
-        let plugin_dir_canon = std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path());
-        let entry_path = manifest.entry.and_then(|e| {
-            let p = entry.path().join(&e);
-            if p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return None;
-            }
-            let canon = std::fs::canonicalize(&p).ok()?;
-            canon
-                .starts_with(&plugin_dir_canon)
-                .then(|| canon.to_string_lossy().to_string())
-        });
-        db.upsert_plugin(&PluginRow {
-            id,
-            name: manifest.name,
-            version: manifest.version,
-            description: manifest.description,
-            status: "Active".to_string(),
-            entry_path,
-            config_json: "{}".to_string(),
-        })
-        .await?;
-        count += 1;
-    }
-    Ok(count)
 }
 
 async fn list_plugins(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<PluginInfoDto>>, ApiError> {
     let rows = state.db.list_plugins().await?;
-    Ok(Json(rows.into_iter().map(PluginInfoDto::from).collect()))
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(plugin_info(&state, row, auth.user.is_admin).await);
+    }
+    Ok(Json(out))
+}
+
+fn require_admin(auth: &AuthUser) -> Result<(), ApiError> {
+    if auth.user.is_admin { Ok(()) } else { Err(ApiError::Forbidden) }
+}
+
+async fn plugin_row(state: &AppState, plugin_id: &str) -> Result<PluginRow, ApiError> {
+    state
+        .db
+        .get_plugin(plugin_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Plugin {plugin_id} not found")))
 }
 
 async fn enable_plugin(
@@ -118,11 +132,11 @@ async fn enable_plugin(
     State(state): State<AppState>,
     Path((plugin_id, _version)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    if !auth.user.is_admin {
-        return Err(ApiError::Forbidden);
-    }
-    if !state.db.set_plugin_status(&plugin_id, "Active").await? {
-        return Err(ApiError::NotFound(format!("Plugin {plugin_id} not found")));
+    require_admin(&auth)?;
+    let row = plugin_row(&state, &plugin_id).await?;
+    state.db.set_plugin_error(&row.id, "Active", None).await?;
+    if let Err(e) = state.plugins.start(&row.id).await {
+        tracing::warn!(plugin = %row.name, error = %e, "enabled plugin did not start");
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -132,46 +146,77 @@ async fn disable_plugin(
     State(state): State<AppState>,
     Path((plugin_id, _version)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    if !auth.user.is_admin {
-        return Err(ApiError::Forbidden);
-    }
-    if !state.db.set_plugin_status(&plugin_id, "Disabled").await? {
-        return Err(ApiError::NotFound(format!("Plugin {plugin_id} not found")));
-    }
+    require_admin(&auth)?;
+    let row = plugin_row(&state, &plugin_id).await?;
+    state.db.set_plugin_status(&row.id, "Disabled").await?;
+    state.plugins.stop(&row.id).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn uninstall_plugin_version(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path((plugin_id, _version)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    uninstall(auth, state, plugin_id).await
 }
 
 async fn uninstall_plugin(
     auth: AuthUser,
     State(state): State<AppState>,
-    Path((plugin_id, _version)): Path<(String, String)>,
+    Path(plugin_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    if !auth.user.is_admin {
-        return Err(ApiError::Forbidden);
+    uninstall(auth, state, plugin_id).await
+}
+
+/// Stops a user-installed plugin and deletes its row, its data and its folder. The folder is
+/// deleted only when it lies inside `appData/plugins`.
+async fn uninstall(auth: AuthUser, state: AppState, plugin_id: String) -> Result<StatusCode, ApiError> {
+    require_admin(&auth)?;
+    let row = plugin_row(&state, &plugin_id).await?;
+    if row.source != "user" {
+        return Err(ApiError::BadRequest("bundled plugins cannot be uninstalled".into()));
     }
-    if !state.db.delete_plugin(&plugin_id).await? {
-        return Err(ApiError::NotFound(format!("Plugin {plugin_id} not found")));
+    state.plugins.stop(&row.id).await;
+    state.db.delete_plugin(&row.id).await?;
+    let data = state.data_dir.join("plugin-data").join(normalize_id(&row.id));
+    let _ = std::fs::remove_dir_all(&data);
+    if let Some(dir) = row.dir_path.as_deref().and_then(|d| std::fs::canonicalize(d).ok())
+        && let Ok(user_root) = std::fs::canonicalize(state.data_dir.join("plugins"))
+        && dir.starts_with(&user_root)
+        && dir != user_root
+        && let Err(e) = std::fs::remove_dir_all(&dir)
+    {
+        tracing::warn!(dir = %dir.display(), error = %e, "cannot delete the plugin folder");
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The manifest's defaults overlaid with the stored settings, secrets masked.
 async fn get_plugin_config(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(plugin_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if !auth.user.is_admin {
-        return Err(ApiError::Forbidden);
+    require_admin(&auth)?;
+    let row = plugin_row(&state, &plugin_id).await?;
+    let fields = manifest_of(&row).map(|m| m.settings).unwrap_or_default();
+    let stored: Value = serde_json::from_str(&row.config_json).unwrap_or_else(|_| json!({}));
+    let mut effective = Map::new();
+    for f in &fields {
+        if let Some(d) = &f.default {
+            effective.insert(f.key.clone(), d.clone());
+        }
     }
-    let plugins = state.db.list_plugins().await?;
-    let norm = jf_db::normalize_id(&plugin_id);
-    let plugin = plugins
-        .into_iter()
-        .find(|p| p.id == norm)
-        .ok_or_else(|| ApiError::NotFound(format!("Plugin {plugin_id} not found")))?;
-    let val: Value =
-        serde_json::from_str(&plugin.config_json).unwrap_or(Value::Object(Default::default()));
-    Ok(Json(val))
+    if let Value::Object(stored) = stored {
+        effective.extend(stored.into_iter().filter(|(_, v)| !v.is_null()));
+    }
+    Ok(Json(mask_secrets(&fields, &Value::Object(effective))))
+}
+
+fn settings_errors(errors: impl IntoIterator<Item = (String, String)>) -> Response {
+    let errors: Map<String, Value> = errors.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+    (StatusCode::BAD_REQUEST, Json(json!({ "Errors": errors }))).into_response()
 }
 
 async fn update_plugin_config(
@@ -179,17 +224,53 @@ async fn update_plugin_config(
     State(state): State<AppState>,
     Path(plugin_id): Path<String>,
     Json(body): Json<Value>,
-) -> Result<StatusCode, ApiError> {
-    if !auth.user.is_admin {
-        return Err(ApiError::Forbidden);
+) -> Result<Response, ApiError> {
+    require_admin(&auth)?;
+    let row = plugin_row(&state, &plugin_id).await?;
+    let fields = manifest_of(&row).map(|m| m.settings).unwrap_or_default();
+    let stored: Value = serde_json::from_str(&row.config_json).unwrap_or_else(|_| json!({}));
+    let merged = merge_secrets(&fields, &stored, &body);
+    let valid = match validate_settings(&fields, &merged) {
+        Ok(v) => Value::Object(v),
+        Err(errors) => return Ok(settings_errors(errors)),
+    };
+    match state.plugins.configure(&row.id, valid).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(HostError::Rejected(fields)) => Ok(settings_errors(fields)),
+        Err(e) => Err(ApiError::BadGateway(e.to_string())),
     }
-    let plugins = state.db.list_plugins().await?;
-    let norm = jf_db::normalize_id(&plugin_id);
-    let mut plugin = plugins
-        .into_iter()
-        .find(|p| p.id == norm)
-        .ok_or_else(|| ApiError::NotFound(format!("Plugin {plugin_id} not found")))?;
-    plugin.config_json = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
-    state.db.upsert_plugin(&plugin).await?;
-    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn plugin_image(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Path(plugin_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let row = plugin_row(&state, &plugin_id).await?;
+    let path = image_path(&row, manifest_of(&row).as_ref())
+        .ok_or_else(|| ApiError::NotFound("the plugin has no image".into()))?;
+    let bytes = tokio::fs::read(&path).await.map_err(|e| ApiError::NotFound(e.to_string()))?;
+    let mime = content_type(&path);
+    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+}
+
+fn content_type(path: &FsPath) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("svg") => "image/svg+xml",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn plugin_manifest(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(plugin_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(&auth)?;
+    let row = plugin_row(&state, &plugin_id).await?;
+    let manifest: Value = serde_json::from_str(&row.manifest_json).unwrap_or_else(|_| json!({}));
+    Ok(Json(manifest))
 }

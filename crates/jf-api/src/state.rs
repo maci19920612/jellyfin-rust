@@ -29,6 +29,12 @@ pub struct AppState {
     pub trusted_proxies: crate::client_ip::TrustedProxies,
     /// Token required to run the setup wizard from a non-local client.
     pub setup_token: Option<Arc<str>>,
+    /// Running plugins. Starts without any; the server replaces it with a sandboxed host.
+    pub plugins: jf_plugins::PluginHost,
+    /// Downloads remote images (public addresses only).
+    pub image_fetcher: Arc<dyn crate::net::ImageFetcher>,
+    /// Image URLs recently offered to admins in the image picker, the only ones it downloads.
+    pub offered_images: Arc<crate::routes::remote::OfferedImages>,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -51,7 +57,20 @@ impl AppState {
         tmdb_api_key: Option<String>,
     ) -> Self {
         let transcode_dir = data_dir.join("transcodes");
+        // Unsandboxed: only tests start plugins through this default host. The server installs
+        // its own, which launches plugins through the sandbox, with `with_plugins`.
+        let plugins = jf_plugins::PluginHost::new(
+            db.clone(),
+            jf_plugins::Launcher::Direct,
+            data_dir.join("plugin-data"),
+            jf_plugin_sdk::ServerInfo { name: "Jellyfin Rust".into(), version: "12.4.0".into() },
+            "en".into(),
+            "US".into(),
+        );
         Self {
+            plugins,
+            image_fetcher: Arc::new(crate::net::PublicImageFetcher),
+            offered_images: Arc::default(),
             db,
             data_dir,
             media_dir: PathBuf::from("/"),
@@ -93,6 +112,16 @@ impl AppState {
     /// Makes hardware transcodes use `device`, see [`TranscodeManager::with_hwaccel_device`].
     pub fn with_hwaccel_device(mut self, device: Option<String>) -> Self {
         self.transcode = self.transcode.with_hwaccel_device(device);
+        self
+    }
+
+    pub fn with_image_fetcher(mut self, fetcher: Arc<dyn crate::net::ImageFetcher>) -> Self {
+        self.image_fetcher = fetcher;
+        self
+    }
+
+    pub fn with_plugins(mut self, plugins: jf_plugins::PluginHost) -> Self {
+        self.plugins = plugins;
         self
     }
 
@@ -273,6 +302,60 @@ impl AppState {
         true
     }
 
+    /// Keeps the task list in step with the running plugins' declared tasks.
+    pub async fn sync_plugin_tasks(&self) {
+        self.tasks.sync_plugin_tasks(&self.plugins.active().await).await;
+    }
+
+    /// Runs a plugin's task (`<pluginId>.<taskKey>`): the plugin's part reports 0–90 % of the
+    /// progress, then every item (and person) whose provider ids match one of the result's
+    /// targets gets a full refresh.
+    async fn run_plugin_task(&self, task_id: &str) -> Result<(), String> {
+        let (plugin_id, key) = task_id.split_once('.').ok_or_else(|| format!("Unknown task {task_id}"))?;
+        let last_run_utc = self
+            .tasks
+            .get(task_id)
+            .await
+            .and_then(|t| t.last_execution_result)
+            .filter(|r| r.status == "Completed")
+            .map(|r| r.start_time_utc);
+        let (tasks, id) = (self.tasks.clone(), task_id.to_string());
+        let on_progress = Arc::new(move |percent: f64| {
+            let (tasks, id) = (tasks.clone(), id.clone());
+            tokio::spawn(async move { tasks.set_progress(&id, percent * 0.9).await });
+        });
+        let params = jf_plugin_sdk::TaskRunParams { key: key.to_string(), last_run_utc, progress_token: String::new() };
+        let result = self.plugins.run_task(plugin_id, params, on_progress).await.map_err(|e| e.to_string())?;
+        self.tasks.set_progress(task_id, 90.0).await;
+
+        let opts = crate::refresh::RefreshOptions { full_refresh: true, replace_images: false };
+        let mut done = std::collections::HashSet::new();
+        for target in &result.refresh {
+            for (k, v) in &target.provider_ids {
+                if target.kind == jf_plugin_sdk::ItemKind::Person {
+                    for person in self.db.find_persons_by_provider_id(k, v).await.map_err(|e| e.to_string())? {
+                        if done.insert(person.id.clone()) {
+                            let _ = crate::refresh::refresh_person(self, &person.id, opts).await;
+                        }
+                    }
+                    continue;
+                }
+                let items = self.db.find_items_by_provider_id(target.kind.as_str(), k, v).await.map_err(|e| e.to_string())?;
+                for item in items {
+                    if done.insert(item.id.clone())
+                        && let Err(e) = crate::refresh::refresh_item(self, &item.id, opts).await
+                    {
+                        tracing::warn!(item = %item.id, error = %e, "refresh asked by a plugin task failed");
+                    }
+                }
+            }
+        }
+        if let Some(message) = result.message {
+            tracing::info!(task = %task_id, refreshed = done.len(), "{message}");
+        }
+        Ok(())
+    }
+
     pub fn run_scheduled_task(&self, task_id: &str) {
         let id = task_id.to_string();
         let state = self.clone();
@@ -293,6 +376,7 @@ impl AppState {
                     state.transcode.cleanup_all().await;
                     None
                 }
+                plugin_task if crate::tasks::is_plugin_task(plugin_task) => state.run_plugin_task(plugin_task).await.err(),
                 _ => Some(format!("Unknown task {id}")),
             };
             state.tasks.mark_finished(&id, started, err).await;

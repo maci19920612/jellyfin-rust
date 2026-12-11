@@ -5,7 +5,7 @@ use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::{
     ItemAccess, ItemImageRow, ItemLocks, ItemQuery, ItemRow, LibraryRow, SessionRow,
-    UserItemDataRow, UserRow,
+    UserItemDataRow, UserRow, VirtualItems,
 };
 use crate::{new_id, normalize_id};
 
@@ -101,8 +101,8 @@ impl Db {
         let res = sqlx::query(
             "INSERT OR IGNORE INTO users (id, name, password_hash, is_admin, is_disabled,
                 is_hidden, enable_all_folders, enabled_folders, max_parental_rating, created_at,
-                last_login_date, last_activity_date)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                last_login_date, last_activity_date, display_missing_episodes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(normalize_id(&user.id))
         .bind(&user.name)
@@ -116,6 +116,7 @@ impl Db {
         .bind(&user.created_at)
         .bind(&user.last_login_date)
         .bind(&user.last_activity_date)
+        .bind(user.display_missing_episodes)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
@@ -386,6 +387,23 @@ impl Db {
             .ok_or(sqlx::Error::RowNotFound)
     }
 
+    pub async fn get_library(&self, id: &str) -> Result<Option<LibraryRow>, sqlx::Error> {
+        sqlx::query_as::<_, LibraryRow>("SELECT * FROM libraries WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Replaces the library's options JSON. False when there is no such library.
+    pub async fn set_library_options(&self, id: &str, options_json: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("UPDATE libraries SET options_json = ? WHERE id = ?")
+            .bind(options_json)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn list_libraries(&self) -> Result<Vec<LibraryRow>, sqlx::Error> {
         sqlx::query_as::<_, LibraryRow>("SELECT * FROM libraries ORDER BY name ASC")
             .fetch_all(&self.pool)
@@ -473,11 +491,17 @@ impl Db {
                 parent_index_number, series_id, series_name, season_id, album_id, album_name,
                 artist_names_json, genres_json, studios_json, people_json, chapters_json,
                 community_rating, official_rating, parental_rating_value, runtime_ticks,
-                media_streams_json, size_bytes, date_created, date_modified
+                media_streams_json, size_bytes, date_created, date_modified,
+                provider_ids_json, tags_json, production_locations_json, status, air_days_json,
+                air_time, end_date, display_order, is_virtual, airs_before_season_number,
+                airs_before_episode_number, airs_after_season_number, tagline
              ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
                 ?, ?, ?
@@ -512,7 +536,20 @@ impl Db {
                 runtime_ticks = excluded.runtime_ticks,
                 media_streams_json = excluded.media_streams_json,
                 size_bytes = excluded.size_bytes,
-                date_modified = excluded.date_modified",
+                date_modified = excluded.date_modified,
+                provider_ids_json = excluded.provider_ids_json,
+                tags_json = excluded.tags_json,
+                production_locations_json = excluded.production_locations_json,
+                status = excluded.status,
+                air_days_json = excluded.air_days_json,
+                air_time = excluded.air_time,
+                end_date = excluded.end_date,
+                display_order = excluded.display_order,
+                is_virtual = excluded.is_virtual,
+                airs_before_season_number = excluded.airs_before_season_number,
+                airs_before_episode_number = excluded.airs_before_episode_number,
+                airs_after_season_number = excluded.airs_after_season_number,
+                tagline = excluded.tagline",
         )
         .bind(&item.id)
         .bind(&item.parent_id)
@@ -550,9 +587,44 @@ impl Db {
         .bind(item.size_bytes)
         .bind(&item.date_created)
         .bind(&item.date_modified)
+        .bind(&item.provider_ids_json)
+        .bind(&item.tags_json)
+        .bind(&item.production_locations_json)
+        .bind(&item.status)
+        .bind(&item.air_days_json)
+        .bind(&item.air_time)
+        .bind(&item.end_date)
+        .bind(&item.display_order)
+        .bind(item.is_virtual)
+        .bind(item.airs_before_season_number)
+        .bind(item.airs_before_episode_number)
+        .bind(item.airs_after_season_number)
+        .bind(&item.tagline)
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Items of `kind` whose provider id `key` is `value`. `key` must be letters and digits only
+    /// (it becomes part of a JSON path).
+    pub async fn find_items_by_provider_id(
+        &self,
+        kind: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Vec<ItemRow>, sqlx::Error> {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(sqlx::Error::Protocol(format!("invalid provider id key {key:?}")));
+        }
+        sqlx::query_as::<_, ItemRow>(
+            "SELECT * FROM items
+             WHERE item_type = ? AND json_extract(provider_ids_json, '$.' || ?) = ?",
+        )
+        .bind(kind)
+        .bind(key)
+        .bind(value)
+        .fetch_all(&self.pool)
+        .await
     }
 
     /// Fill `parental_rating_value` for rows that have a rating but no value yet
@@ -811,7 +883,7 @@ impl Db {
         limit: i64,
         access: Option<&ItemAccess>,
     ) -> Result<Vec<ItemRow>, sqlx::Error> {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT i.* FROM items i WHERE 1=1");
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT i.* FROM items i WHERE i.is_virtual = 0");
         if let Some(pid) = parent_id {
             let norm = normalize_id(pid);
             qb.push(" AND (i.library_id = ")
@@ -843,7 +915,7 @@ impl Db {
         present_paths: &[String],
     ) -> Result<u64, sqlx::Error> {
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT id, path FROM items WHERE library_id = ? AND path IS NOT NULL")
+            sqlx::query_as("SELECT id, path FROM items WHERE library_id = ? AND path IS NOT NULL AND is_virtual = 0")
                 .bind(library_id)
                 .fetch_all(&self.pool)
                 .await?;
@@ -860,6 +932,73 @@ impl Db {
             }
         }
         Ok(removed)
+    }
+
+    // ---- Missing-episode placeholders ----
+
+    /// Deletes a series' virtual seasons and episodes; returns how many.
+    pub async fn delete_virtual_children(&self, series_id: &str) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM items WHERE series_id = ? AND is_virtual = 1")
+            .bind(normalize_id(series_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Deletes the virtual episodes at a series' season and episode number (a file now has it).
+    pub async fn delete_virtual_episode_at(&self, series_id: &str, season: i32, episode: i32) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query(
+            "DELETE FROM items WHERE series_id = ? AND item_type = 'Episode' AND is_virtual = 1
+             AND parent_index_number = ? AND index_number = ?",
+        )
+        .bind(normalize_id(series_id))
+        .bind(season)
+        .bind(episode)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// Deletes a series' virtual seasons that no longer hold any episode; returns how many.
+    pub async fn delete_empty_virtual_seasons(&self, series_id: &str) -> Result<u64, sqlx::Error> {
+        let res = sqlx::query(
+            "DELETE FROM items WHERE series_id = ? AND item_type = 'Season' AND is_virtual = 1
+             AND NOT EXISTS (SELECT 1 FROM items e WHERE e.parent_id = items.id)",
+        )
+        .bind(normalize_id(series_id))
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// A series' season by number, a real one before a virtual one.
+    pub async fn find_season_by_number(&self, series_id: &str, number: i32) -> Result<Option<ItemRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemRow>(
+            "SELECT * FROM items WHERE series_id = ? AND item_type = 'Season' AND index_number = ?
+             ORDER BY is_virtual ASC LIMIT 1",
+        )
+        .bind(normalize_id(series_id))
+        .bind(number)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Makes a placeholder a real item (a file arrived for it).
+    pub async fn clear_virtual(&self, item_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE items SET is_virtual = 0 WHERE id = ?")
+            .bind(normalize_id(item_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_user_display_missing_episodes(&self, user_id: &str, on: bool) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE users SET display_missing_episodes = ? WHERE id = ?")
+            .bind(on)
+            .bind(normalize_id(user_id))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     // ---- Images ----
@@ -1125,6 +1264,23 @@ pub(crate) fn push_access_filter(qb: &mut QueryBuilder<'_, Sqlite>, access: &Ite
 }
 
 fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
+    if !q.person_ids.is_empty() {
+        qb.push(" AND i.id IN (SELECT ip.item_id FROM item_people ip WHERE ip.person_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in &q.person_ids {
+            sep.push_bind(normalize_id(id));
+        }
+        qb.push("))");
+    }
+    match q.virtual_items {
+        VirtualItems::Hide => {
+            qb.push(" AND i.is_virtual = 0");
+        }
+        VirtualItems::Only => {
+            qb.push(" AND i.is_virtual = 1");
+        }
+        VirtualItems::Show => {}
+    }
     if let Some(ref lib_id) = q.library_id {
         qb.push(" AND i.library_id = ")
             .push_bind(normalize_id(lib_id));
@@ -1232,31 +1388,9 @@ mod tests {
             item_type: item_type.into(),
             name: id.into(),
             sort_name: id.into(),
-            original_title: None,
-            overview: None,
-            path: None,
-            container: None,
-            production_year: None,
-            premiere_date: None,
-            index_number: None,
-            parent_index_number: None,
-            series_id: None,
-            series_name: None,
-            season_id: None,
-            album_id: None,
-            album_name: None,
-            artist_names_json: "[]".into(),
-            genres_json: "[]".into(),
-            studios_json: "[]".into(),
-            people_json: "[]".into(),
-            chapters_json: "[]".into(),
-            community_rating: None,
-            official_rating: None,
-            runtime_ticks: None,
-            media_streams_json: "[]".into(),
-            size_bytes: None,
             date_created: "2026-01-01T00:00:00Z".into(),
             date_modified: "2026-01-01T00:00:00Z".into(),
+            ..ItemRow::default()
         }
     }
 
@@ -1320,6 +1454,7 @@ mod tests {
             size_bytes: Some(10),
             date_created: "2020-01-01T00:00:00+00:00".into(),
             date_modified: "2020-01-01T00:00:00+00:00".into(),
+            ..ItemRow::default()
         }
     }
 
@@ -1374,6 +1509,7 @@ mod tests {
             created_at: "2024-01-01T00:00:00+00:00".into(),
             last_login_date: Some("2024-02-01T00:00:00+00:00".into()),
             last_activity_date: None,
+            display_missing_episodes: true,
         };
         assert!(db.insert_user(&user).await.unwrap());
         let stored = db.get_user_by_id(&user.id).await.unwrap().unwrap();
@@ -1382,6 +1518,7 @@ mod tests {
         assert_eq!(stored.enabled_folder_ids(), vec!["lib1"]);
         assert_eq!(stored.max_parental_rating, Some(13));
         assert_eq!(stored.last_login_date, user.last_login_date);
+        assert!(stored.display_missing_episodes);
 
         user.name = "other".into();
         assert!(!db.insert_user(&user).await.unwrap());
@@ -1404,6 +1541,55 @@ mod tests {
         assert_eq!(target.runtime_ticks, Some(100));
         assert_eq!(target.overview.as_deref(), Some("Changed overview"));
         assert_eq!(target.genres_json, r#"["Comedy"]"#);
+    }
+
+    #[test]
+    fn restore_locked_covers_provider_fields() {
+        let mut original = sample_item("a1", "lib");
+        original.tags_json = r#"["Mine"]"#.into();
+        original.production_locations_json = r#"["Here"]"#.into();
+        original.tagline = Some("Own tagline".into());
+        original.status = Some("Ended".into());
+        original.air_days_json = r#"["Monday"]"#.into();
+        original.air_time = Some("20:00".into());
+        original.end_date = Some("2010-01-01".into());
+        original.airs_before_season_number = Some(2);
+        original.airs_before_episode_number = Some(3);
+        original.airs_after_season_number = Some(1);
+        let changed = |o: &ItemRow| ItemRow {
+            tags_json: r#"["Theirs"]"#.into(),
+            production_locations_json: r#"["There"]"#.into(),
+            tagline: Some("Their tagline".into()),
+            status: Some("Continuing".into()),
+            air_days_json: r#"["Friday"]"#.into(),
+            air_time: Some("21:00".into()),
+            end_date: None,
+            airs_before_season_number: None,
+            airs_before_episode_number: None,
+            airs_after_season_number: None,
+            ..o.clone()
+        };
+
+        let fields = ItemLocks { is_locked: false, locked_fields: vec!["Tags".into(), "ProductionLocations".into()] };
+        let mut target = changed(&original);
+        fields.restore_locked(&mut target, &original);
+        assert_eq!(target.tags_json, original.tags_json);
+        assert_eq!(target.production_locations_json, original.production_locations_json);
+        assert_eq!(target.tagline.as_deref(), Some("Their tagline"));
+
+        let item = ItemLocks { is_locked: true, locked_fields: vec![] };
+        let mut target = changed(&original);
+        item.restore_locked(&mut target, &original);
+        assert_eq!(target.tags_json, original.tags_json);
+        assert_eq!(target.production_locations_json, original.production_locations_json);
+        assert_eq!(target.tagline, original.tagline);
+        assert_eq!(target.status, original.status);
+        assert_eq!(target.air_days_json, original.air_days_json);
+        assert_eq!(target.air_time, original.air_time);
+        assert_eq!(target.end_date, original.end_date);
+        assert_eq!(target.airs_before_season_number, Some(2));
+        assert_eq!(target.airs_before_episode_number, Some(3));
+        assert_eq!(target.airs_after_season_number, Some(1));
     }
 
     #[test]

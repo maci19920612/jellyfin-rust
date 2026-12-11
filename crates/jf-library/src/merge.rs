@@ -117,6 +117,7 @@ mod tests {
             size_bytes: Some(10),
             date_created: "2020-01-01T00:00:00+00:00".into(),
             date_modified: "2020-01-01T00:00:00+00:00".into(),
+            ..ItemRow::default()
         }
     }
 

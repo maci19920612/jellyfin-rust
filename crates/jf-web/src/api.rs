@@ -361,6 +361,81 @@ pub async fn fetch_item(auth: &SessionAuth, id: &str) -> Result<BaseItemDto, Str
     get_json(&format!("/Users/{}/Items/{id}", auth.user.id), Some(&auth.token)).await
 }
 
+/// The server's copy of a remote image it offered (search results, the image picker).
+pub fn remote_image_src(token: &str, url: &str) -> String {
+    format!("/Items/RemoteSearch/Image?imageUrl={}&api_key={token}", crate::router::encode_param(url))
+}
+
+/// Every provider's matches for an item (`kind`: Series, Movie, Person).
+pub async fn remote_search(auth: &SessionAuth, kind: &str, body: &Value) -> Result<Vec<RemoteSearchResult>, String> {
+    post_json(&format!("/Items/RemoteSearch/{kind}"), Some(&auth.token), body).await
+}
+
+/// Gives the item the match's ids and refreshes it from them.
+pub async fn apply_remote_result(
+    auth: &SessionAuth,
+    item_id: &str,
+    result: &RemoteSearchResult,
+    replace_images: bool,
+) -> Result<(), String> {
+    let body = serde_json::to_value(result).map_err(|e| e.to_string())?;
+    post_empty(
+        &format!("/Items/RemoteSearch/Apply/{item_id}?ReplaceAllImages={replace_images}"),
+        Some(&auth.token),
+        Some(&body),
+    )
+    .await
+}
+
+pub async fn fetch_remote_image_providers(auth: &SessionAuth, item_id: &str) -> Result<Vec<ImageProviderInfo>, String> {
+    get_json(&format!("/Items/{item_id}/RemoteImages/Providers"), Some(&auth.token)).await
+}
+
+pub async fn fetch_remote_images(
+    auth: &SessionAuth,
+    item_id: &str,
+    image_type: &str,
+    provider: &str,
+    all_languages: bool,
+) -> Result<RemoteImagesResult, String> {
+    let mut url = format!(
+        "/Items/{item_id}/RemoteImages?Type={}&IncludeAllLanguages={all_languages}",
+        crate::router::encode_param(image_type)
+    );
+    if !provider.is_empty() {
+        url.push_str(&format!("&ProviderName={}", crate::router::encode_param(provider)));
+    }
+    get_json(&url, Some(&auth.token)).await
+}
+
+pub async fn download_remote_image(auth: &SessionAuth, item_id: &str, image_type: &str, url: &str) -> Result<(), String> {
+    post_empty(
+        &format!(
+            "/Items/{item_id}/RemoteImages/Download?Type={}&ImageUrl={}",
+            crate::router::encode_param(image_type),
+            crate::router::encode_param(url)
+        ),
+        Some(&auth.token),
+        None,
+    )
+    .await
+}
+
+/// A person, by name.
+pub async fn fetch_person(auth: &SessionAuth, name: &str) -> Result<BaseItemDto, String> {
+    get_json(&format!("/Persons/{}", crate::router::encode_param(name)), Some(&auth.token)).await
+}
+
+/// The library items a person appears in, newest first.
+pub async fn fetch_person_items(auth: &SessionAuth, person_id: &str) -> Result<Vec<BaseItemDto>, String> {
+    let url = format!(
+        "/Items?Recursive=true&PersonIds={}&SortBy=PremiereDate&SortOrder=Descending&Limit=200",
+        crate::router::encode_param(person_id)
+    );
+    let q: QueryResult<BaseItemDto> = get_json(&url, Some(&auth.token)).await?;
+    Ok(q.items)
+}
+
 pub async fn fetch_similar(auth: &SessionAuth, id: &str) -> Result<Vec<BaseItemDto>, String> {
     let q: QueryResult<BaseItemDto> =
         get_json(&format!("/Items/{id}/Similar?Limit=12"), Some(&auth.token)).await?;

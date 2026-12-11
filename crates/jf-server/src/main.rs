@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use axum::response::Redirect;
 use axum::routing::get;
 use clap::Parser;
-use jf_api::routes::{dlna, plugins};
+use jf_api::routes::dlna;
 use jf_api::{build_router, AppState};
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
@@ -22,6 +22,13 @@ fn main() -> anyhow::Result<()> {
         .is_some_and(|arg| arg == jf_media::worker::WORKER_ARG)
     {
         std::process::exit(jf_media::worker::worker_main());
+    }
+    // `jf-server __plugin-launch …` sandboxes itself and becomes a plugin.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == jf_plugins::launch::LAUNCH_ARG)
+    {
+        std::process::exit(jf_plugins::launch::launch_main());
     }
     let args = CliArgs::parse();
     tokio::runtime::Builder::new_multi_thread()
@@ -92,10 +99,21 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         .await?
         .unwrap_or_else(jf_db::new_id);
 
-    let plugins_dir = cfg.data_dir.join("plugins");
-    match plugins::discover_plugins(&db, &plugins_dir).await {
-        Ok(n) if n > 0 => info!(count = n, "discovered local plugins"),
-        Ok(_) => {}
+    let user_plugins = cfg.data_dir.join("plugins");
+    let bundled_plugins = cfg.bundled_plugins_dir();
+    let found = jf_plugins::discover(bundled_plugins.as_deref(), &user_plugins);
+    match jf_plugins::sync_registry(&db, &found).await {
+        Ok(()) => {
+            for p in &found {
+                info!(
+                    plugin = %p.manifest.name,
+                    version = %p.manifest.version,
+                    source = p.source.as_str(),
+                    problems = %p.problems.join("; "),
+                    "discovered plugin"
+                );
+            }
+        }
         Err(e) => warn!(error = %e, "plugin discovery failed"),
     }
 
@@ -109,6 +127,11 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         Err(e) => warn!(error = %e, "could not check for accounts without a password"),
     }
 
+    match db.migrate_people_json().await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("linked the cast of {n} items to people"),
+        Err(e) => tracing::warn!("could not link casts to people: {e}"),
+    }
     match db.backfill_parental_rating_values().await {
         Ok(n) if n > 0 => info!(count = n, "backfilled parental rating values"),
         Ok(_) => {}
@@ -153,6 +176,24 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     // Stops idle HLS sessions and keeps the transcode directory under its cap until exit.
     state.transcode.spawn_background_reaper();
 
+    // Plugins run as sandboxed child processes, launched through this binary.
+    let plugin_host = jf_plugins::PluginHost::new(
+        state.db.clone(),
+        jf_plugins::Launcher::Sandboxed { server_exe: std::env::current_exe()? },
+        cfg.data_dir.join("plugin-data"),
+        jf_plugin_sdk::ServerInfo {
+            name: "Jellyfin Rust".into(),
+            version: state.server_version.clone(),
+        },
+        state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into()),
+        state.db.get_config("metadata_country").await?.unwrap_or_else(|| "US".into()),
+    );
+    let state = state.with_plugins(plugin_host.clone());
+    {
+        let host = plugin_host.clone();
+        tokio::spawn(async move { host.start_all().await });
+    }
+
     if cfg.enable_dlna {
         dlna::spawn_ssdp_responder(server_id.clone(), cfg.port);
     }
@@ -193,6 +234,7 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             info!("shutting down Jellyfin Rust server");
             cleanup_state.transcode.cleanup_all().await;
+            cleanup_state.plugins.shutdown_all().await;
         })
         .await?;
 

@@ -1,0 +1,31 @@
+[package]
+name = "jf-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Discovers, launches, supervises and calls jellyfin-rust plugins"
+
+[features]
+# Helpers for other crates' tests (building the test and example plugins).
+test-support = []
+
+[dependencies]
+anyhow.workspace = true
+jf-db.workspace = true
+jf-media.workspace = true
+jf-plugin-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+# Its own test helpers, for tests/examples.rs.
+jf-plugins = { path = ".", features = ["test-support"] }
+jf-media.workspace = true
+libc = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

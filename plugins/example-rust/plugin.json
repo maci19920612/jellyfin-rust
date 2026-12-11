@@ -1,0 +1,18 @@
+{
+  "manifestVersion": 1,
+  "id": "445e4c3f-6d7f-4a46-a645-6ccc653077bc",
+  "name": "Example (Rust)",
+  "version": "1.0.0",
+  "description": "Example metadata plugin: movie details from movies.json in its folder.",
+  "author": "jellyfin-rust contributors",
+  "license": "MIT OR Apache-2.0",
+  "entry": "jf-plugin-example",
+  "protocol": 1,
+  "capabilities": ["metadata"],
+  "providerName": "Example (Rust)",
+  "kinds": ["Movie"],
+  "settings": [
+    { "key": "greeting", "label": "Greeting", "type": "text", "default": "Hello",
+      "help": "Put in front of every overview, to show that settings reach the plugin." }
+  ]
+}

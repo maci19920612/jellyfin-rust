@@ -1,0 +1,14 @@
+[
+  { "id": 1, "name": "Banner", "recordType": "series", "slug": "banners" },
+  { "id": 2, "name": "Poster", "recordType": "series", "slug": "posters" },
+  { "id": 3, "name": "Background", "recordType": "series", "slug": "backgrounds" },
+  { "id": 5, "name": "Icon", "recordType": "series", "slug": "icons" },
+  { "id": 6, "name": "Banner", "recordType": "season", "slug": "banners" },
+  { "id": 7, "name": "Poster", "recordType": "season", "slug": "posters" },
+  { "id": 8, "name": "Background", "recordType": "season", "slug": "backgrounds" },
+  { "id": 14, "name": "Poster", "recordType": "movie", "slug": "posters" },
+  { "id": 15, "name": "Background", "recordType": "movie", "slug": "backgrounds" },
+  { "id": 22, "name": "ClearArt", "recordType": "series", "slug": "clearart" },
+  { "id": 23, "name": "ClearLogo", "recordType": "series", "slug": "clearlogo" },
+  { "id": 25, "name": "ClearLogo", "recordType": "movie", "slug": "clearlogo" }
+]

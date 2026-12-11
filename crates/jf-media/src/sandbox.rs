@@ -36,6 +36,12 @@ pub struct SandboxPolicy {
     /// Do not limit the address space (Linux). CUDA reserves far more virtual memory than
     /// [`MAX_ADDRESS_SPACE`].
     pub unlimited_address_space: bool,
+    /// Let the process open outgoing TCP connections and read what name resolution and TLS
+    /// need (`/etc/resolv.conf`, `/etc/hosts`, certificates). Plugins that call web services.
+    pub network_client: bool,
+    /// Let the process execute programs from its read paths and the system paths: a plugin is
+    /// started by `exec`, and a script plugin runs its interpreter.
+    pub exec: bool,
 }
 
 /// Most files a worker may have open at once.
@@ -303,6 +309,32 @@ mod linux {
         paths
     }
 
+    /// What name resolution and TLS read: resolver configuration, hosts, NSS, the time zone and
+    /// CA certificates (those under `/usr` are covered by the system paths).
+    fn network_client_read_paths() -> Vec<PathBuf> {
+        [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/gai.conf",
+            "/etc/host.conf",
+            "/etc/services",
+            "/etc/localtime",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/pki",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect()
+    }
+
+    /// Reading, plus executing when `exec` is set.
+    fn read_or_exec_access(exec: bool) -> BitFlags<AccessFs> {
+        if exec { read_access() | AccessFs::Execute } else { read_access() }
+    }
+
     /// What became of the Landlock ruleset.
     #[derive(Debug, PartialEq, Eq)]
     pub(super) enum Landlock {
@@ -343,16 +375,31 @@ mod linux {
             let _ = std::fs::create_dir_all(dir);
         }
         let ruleset = (|| -> Result<_, RulesetError> {
+            // TCP bind and connect, with no rule that allows any: a worker opens files only. A
+            // network client may connect, so only binding is handled for it.
+            let net = if policy.network_client {
+                BitFlags::from(AccessNet::BindTcp)
+            } else {
+                AccessNet::from_all(ABI_USED)
+            };
+            let network_paths =
+                if policy.network_client { network_client_read_paths() } else { Vec::new() };
             Ruleset::default()
                 .handle_access(AccessFs::from_all(ABI_USED))?
-                // TCP bind and connect, with no rule that allows any: a worker opens files only.
-                .handle_access(AccessNet::from_all(ABI_USED))?
+                .handle_access(net)?
                 .scope(Scope::from_all(ABI_USED))?
                 .create()?
                 // `set_no_new_privs` has set it.
                 .no_new_privs(false)
-                .add_rules(path_beneath_rules(system_read_paths(), read_access()))?
-                .add_rules(path_beneath_rules(&policy.read_paths, read_access()))?
+                .add_rules(path_beneath_rules(
+                    system_read_paths(),
+                    read_or_exec_access(policy.exec),
+                ))?
+                .add_rules(path_beneath_rules(network_paths, read_access()))?
+                .add_rules(path_beneath_rules(
+                    &policy.read_paths,
+                    read_or_exec_access(policy.exec),
+                ))?
                 .add_rules(path_beneath_rules(
                     if policy.gpu { gpu_read_paths() } else { Vec::new() },
                     read_access(),

@@ -1,8 +1,13 @@
 pub mod client_ip;
 pub mod dto;
 pub mod error;
+pub mod missing;
+pub mod providers;
+pub mod refresh;
+pub mod external_urls;
 pub mod extractors;
 pub mod media_delete;
+pub mod net;
 pub mod routes;
 pub mod state;
 pub mod syncplay;

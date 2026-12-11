@@ -1,0 +1,9 @@
+{
+  "series": { "id": 1001, "name": "Synthetic Show" },
+  "episodes": [
+    { "id": 21002, "seriesId": 1001, "name": "Second Try", "aired": "2001-09-21", "seasonNumber": 1, "number": 1 },
+    { "id": 21001, "seriesId": 1001, "name": "Pilot Test", "aired": "2001-09-14", "seasonNumber": 1, "number": 2 },
+    { "id": 21003, "seriesId": 1001, "name": "Return", "aired": "2002-09-13", "seasonNumber": 2, "number": 1 },
+    { "id": 21004, "seriesId": 1001, "name": "The End", "aired": "2002-09-20", "seasonNumber": 2, "number": 2 }
+  ]
+}

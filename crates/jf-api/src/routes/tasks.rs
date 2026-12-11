@@ -19,6 +19,7 @@ async fn list_tasks(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<TaskInfoDto>>, ApiError> {
+    state.sync_plugin_tasks().await;
     Ok(Json(state.tasks.list().await))
 }
 
@@ -27,6 +28,7 @@ async fn get_task(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
 ) -> Result<Json<TaskInfoDto>, ApiError> {
+    state.sync_plugin_tasks().await;
     let task = state
         .tasks
         .get(&task_id)
@@ -43,6 +45,7 @@ async fn start_task(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    state.sync_plugin_tasks().await;
     if state.tasks.get(&task_id).await.is_none() {
         return Err(ApiError::NotFound(format!("Task {task_id} not found")));
     }

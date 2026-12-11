@@ -243,6 +243,11 @@ pub struct PersonDto {
     pub person_type: String,
     #[serde(default)]
     pub image_url: Option<String>,
+    /// The person's id, when the server linked the cast to people.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub primary_image_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
@@ -297,6 +302,168 @@ pub struct BaseItemDto {
     pub user_data: Option<UserItemDataDto>,
     #[serde(default)]
     pub child_count: Option<i64>,
+    #[serde(default)]
+    pub provider_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub external_urls: Vec<ExternalUrlDto>,
+    /// `FileSystem`, or `Virtual` for a missing season or episode.
+    #[serde(default)]
+    pub location_type: Option<String>,
+    #[serde(default)]
+    pub display_order: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub air_days: Vec<String>,
+    #[serde(default)]
+    pub air_time: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    /// A person's birth date; an item's premiere.
+    #[serde(default)]
+    pub premiere_date: Option<String>,
+    /// A person's birthplace.
+    #[serde(default)]
+    pub production_locations: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub is_missing: bool,
+}
+
+/// Whether the item has a file to play: missing-episode placeholders (`LocationType: Virtual`,
+/// `IsMissing`) do not.
+pub fn is_playable(item: &BaseItemDto) -> bool {
+    !item.is_missing && item.location_type.as_deref() != Some("Virtual")
+}
+
+/// What the metadata editor offers for an item (`GET /Items/{id}/MetadataEditor`).
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct MetadataEditorInfo {
+    #[serde(default)]
+    pub external_id_infos: Vec<ExternalIdInfo>,
+    #[serde(default)]
+    pub display_orders: Vec<DisplayOrderInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExternalIdInfo {
+    pub name: String,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct DisplayOrderInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub provider: String,
+}
+
+/// One provider id field of the metadata editor.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProviderIdRow {
+    pub key: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// The editor's provider id fields, filled with the item's current ids.
+pub fn provider_id_rows(
+    info: &MetadataEditorInfo,
+    current: &std::collections::BTreeMap<String, String>,
+) -> Vec<ProviderIdRow> {
+    info.external_id_infos
+        .iter()
+        .map(|i| ProviderIdRow {
+            key: i.key.clone(),
+            name: i.name.clone(),
+            value: current.get(&i.key).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The `ProviderIds` to save: the server replaces the whole set, so ids the editor does not show
+/// are sent back unchanged; cleared fields are left out.
+pub fn provider_ids_payload(
+    current: &std::collections::BTreeMap<String, String>,
+    rows: &[ProviderIdRow],
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = current.clone();
+    for row in rows {
+        let value = row.value.trim();
+        if value.is_empty() {
+            out.remove(&row.key);
+        } else {
+            out.insert(row.key.clone(), value.to_owned());
+        }
+    }
+    out
+}
+
+/// A match from a provider's search (Identify).
+#[derive(Debug, Clone, Deserialize, serde::Serialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RemoteSearchResult {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub production_year: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premiere_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub provider_ids: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub search_provider_name: String,
+}
+
+/// An image a provider offers (image picker).
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RemoteImageInfo {
+    #[serde(default)]
+    pub provider_name: String,
+    pub url: String,
+    #[serde(rename = "Type", default)]
+    pub image_type: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct RemoteImagesResult {
+    #[serde(default)]
+    pub images: Vec<RemoteImageInfo>,
+    #[serde(default)]
+    pub providers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ImageProviderInfo {
+    pub name: String,
+    #[serde(default)]
+    pub supported_images: Vec<String>,
+}
+
+/// A link to the item on another site.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExternalUrlDto {
+    pub name: String,
+    pub url: String,
 }
 
 impl BaseItemDto {
@@ -419,9 +586,142 @@ pub struct SessionAuth {
     pub user: UserDto,
 }
 
+/// A plugin as `/Plugins` lists it (Jellyfin's `PluginInfo` plus admin details).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PluginInfo {
+    pub name: String,
+    pub version: String,
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    pub status: String,
+    #[serde(default)]
+    pub can_uninstall: bool,
+    #[serde(default)]
+    pub has_image: bool,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub ready: Option<bool>,
+    #[serde(default)]
+    pub status_message: Option<String>,
+    #[serde(default)]
+    pub stderr_tail: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSelectOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// One setting of a plugin's manifest (mirrors the server's schema).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<serde_json::Value>,
+    #[serde(default)]
+    pub help: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub integer: bool,
+    #[serde(default)]
+    pub options: Vec<PluginSelectOption>,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// The parts of a plugin manifest the dashboard uses.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifestView {
+    pub name: String,
+    #[serde(default)]
+    pub settings: Vec<PluginSettingField>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_episode_is_not_playable() {
+        let real = BaseItemDto { id: "e1".into(), item_type: "Episode".into(), location_type: Some("FileSystem".into()), ..Default::default() };
+        assert!(is_playable(&real));
+        assert!(is_playable(&BaseItemDto { id: "e0".into(), ..Default::default() }), "older servers send no LocationType");
+        let missing = BaseItemDto { location_type: Some("Virtual".into()), is_missing: true, ..real.clone() };
+        assert!(!is_playable(&missing));
+        assert!(!is_playable(&BaseItemDto { location_type: Some("Virtual".into()), ..real.clone() }));
+        assert!(!is_playable(&BaseItemDto { is_missing: true, ..real }));
+    }
+
+    #[test]
+    fn metadata_editor_rows_and_payload() {
+        let info: MetadataEditorInfo = serde_json::from_value(serde_json::json!({
+            "ExternalIdInfos": [
+                { "Name": "IMDb", "Key": "Imdb", "Type": "Series" },
+                { "Name": "TheTVDB", "Key": "Tvdb", "Type": "Series" }
+            ],
+            "DisplayOrders": [ { "Id": "dvd", "Name": "DVD", "Provider": "TheTVDB" } ]
+        }))
+        .unwrap();
+        assert_eq!(info.display_orders[0].id, "dvd");
+        let current: std::collections::BTreeMap<String, String> =
+            [("Tvdb", "1001"), ("TvdbSlug", "synthetic-show"), ("Imdb", "tt1")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+        let mut rows = provider_id_rows(&info, &current);
+        let keys: Vec<(&str, &str, &str)> = rows.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.value.as_str())).collect();
+        assert_eq!(keys, [("Imdb", "IMDb", "tt1"), ("Tvdb", "TheTVDB", "1001")]);
+        rows[0].value = " ".into();
+        rows[1].value = "2002".into();
+        let payload = provider_ids_payload(&current, &rows);
+        let sent: Vec<(&str, &str)> = payload.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        // Cleared ids go, edited ids change, ids the form does not show stay.
+        assert_eq!(sent, [("Tvdb", "2002"), ("TvdbSlug", "synthetic-show")]);
+    }
+
+    #[test]
+    fn item_parses_external_urls_and_provider_ids() {
+        let item: BaseItemDto = serde_json::from_value(serde_json::json!({
+            "Id": "s1", "Name": "Synthetic Show", "Type": "Series",
+            "ProviderIds": { "Tvdb": "1001", "Imdb": "tt0000001" },
+            "ExternalUrls": [ { "Name": "TheTVDB", "Url": "https://www.thetvdb.com/series/synthetic-show" } ],
+            "LocationType": "FileSystem", "DisplayOrder": "dvd", "Status": "Ended",
+            "AirDays": ["Monday"], "AirTime": "20:00", "EndDate": "2004-05-20", "Tags": ["Sitcom"]
+        }))
+        .unwrap();
+        assert_eq!(item.provider_ids.get("Tvdb").map(String::as_str), Some("1001"));
+        assert_eq!(item.external_urls[0].name, "TheTVDB");
+        assert_eq!(item.external_urls[0].url, "https://www.thetvdb.com/series/synthetic-show");
+        assert_eq!(item.display_order.as_deref(), Some("dvd"));
+        assert_eq!(item.status.as_deref(), Some("Ended"));
+        assert_eq!(item.air_days, ["Monday"]);
+        assert!(!item.is_missing);
+        let missing: BaseItemDto = serde_json::from_value(serde_json::json!({
+            "Id": "e1", "Name": "x", "LocationType": "Virtual", "IsMissing": true
+        }))
+        .unwrap();
+        assert!(missing.is_missing);
+        assert_eq!(missing.location_type.as_deref(), Some("Virtual"));
+    }
 
     #[test]
     fn user_policy_parses_access_fields() {

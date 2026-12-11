@@ -574,6 +574,88 @@ impl Db {
         Ok(())
     }
 
+    /// Records a plugin found on disk. Updates what the manifest says but never the status or
+    /// the settings an admin chose; a plugin that was `NotFound` becomes `Active` again.
+    pub async fn upsert_discovered_plugin(&self, plugin: &PluginRow) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO plugins (id, name, version, description, status, entry_path, config_json,
+                                  manifest_json, source, dir_path, last_error)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                version = excluded.version,
+                description = excluded.description,
+                entry_path = excluded.entry_path,
+                manifest_json = excluded.manifest_json,
+                source = excluded.source,
+                dir_path = excluded.dir_path,
+                last_error = excluded.last_error,
+                status = CASE WHEN plugins.status = 'NotFound' THEN 'Active' ELSE plugins.status END",
+        )
+        .bind(normalize_id(&plugin.id))
+        .bind(&plugin.name)
+        .bind(&plugin.version)
+        .bind(&plugin.description)
+        .bind(&plugin.status)
+        .bind(&plugin.entry_path)
+        .bind(&plugin.config_json)
+        .bind(&plugin.manifest_json)
+        .bind(&plugin.source)
+        .bind(&plugin.dir_path)
+        .bind(&plugin.last_error)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_plugin(&self, id: &str) -> Result<Option<PluginRow>, sqlx::Error> {
+        sqlx::query_as::<_, PluginRow>("SELECT * FROM plugins WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(self.pool())
+            .await
+    }
+
+    pub async fn set_plugin_error(
+        &self,
+        id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("UPDATE plugins SET status = ?, last_error = ? WHERE id = ?")
+            .bind(status)
+            .bind(error)
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn set_plugin_config(&self, id: &str, config_json: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("UPDATE plugins SET config_json = ? WHERE id = ?")
+            .bind(config_json)
+            .bind(normalize_id(id))
+            .execute(self.pool())
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Marks every plugin not in `present_ids` as `NotFound`, keeping its row and settings so a
+    /// reinstall picks them up again. Returns how many rows changed.
+    pub async fn mark_plugins_not_found(&self, present_ids: &[String]) -> Result<u64, sqlx::Error> {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE plugins SET status = 'NotFound' WHERE status != 'NotFound'",
+        );
+        if !present_ids.is_empty() {
+            qb.push(" AND id NOT IN (");
+            let mut sep = qb.separated(", ");
+            for id in present_ids {
+                sep.push_bind(normalize_id(id));
+            }
+            qb.push(")");
+        }
+        Ok(qb.build().execute(self.pool()).await?.rows_affected())
+    }
+
     pub async fn list_plugins(&self) -> Result<Vec<PluginRow>, sqlx::Error> {
         sqlx::query_as::<_, PluginRow>("SELECT * FROM plugins ORDER BY name ASC")
             .fetch_all(self.pool())
@@ -601,6 +683,101 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use crate::connect_in_memory;
+
+    fn discovered(id: &str, version: &str) -> crate::PluginRow {
+        crate::PluginRow {
+            id: id.into(),
+            name: "Example".into(),
+            version: version.into(),
+            description: "A plugin".into(),
+            status: "Active".into(),
+            entry_path: Some("/plugins/example/run".into()),
+            config_json: "{}".into(),
+            manifest_json: r#"{"name":"Example"}"#.into(),
+            source: "user".into(),
+            dir_path: Some("/plugins/example".into()),
+            last_error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_ids_round_trip_and_lookup() {
+        let db = connect_in_memory().await.unwrap();
+        let lib = db.create_library("Shows", "tvshows", &[]).await.unwrap();
+        let mut series = crate::ItemRow {
+            id: "series1".into(),
+            library_id: lib.id.clone(),
+            item_type: "Series".into(),
+            name: "Example Show".into(),
+            sort_name: "example show".into(),
+            status: Some("Ended".into()),
+            display_order: Some("dvd".into()),
+            ..Default::default()
+        };
+        series.set_provider_ids(&[("Tvdb".to_string(), "81189".to_string())].into());
+        db.upsert_item(&series).await.unwrap();
+        let mut other = series.clone();
+        other.id = "series2".into();
+        other.set_provider_ids(&[("Tvdb".to_string(), "1".to_string())].into());
+        db.upsert_item(&other).await.unwrap();
+
+        let found = db.find_items_by_provider_id("Series", "Tvdb", "81189").await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "series1");
+        assert_eq!(found[0].provider_ids().get("Tvdb").map(String::as_str), Some("81189"));
+        assert_eq!(found[0].status.as_deref(), Some("Ended"));
+        assert_eq!(found[0].display_order.as_deref(), Some("dvd"));
+        assert!(!found[0].is_virtual);
+        assert!(db.find_items_by_provider_id("Movie", "Tvdb", "81189").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_provider_key() {
+        let db = connect_in_memory().await.unwrap();
+        for key in ["a'b", "", "Tvdb.x", "a b"] {
+            assert!(db.find_items_by_provider_id("Series", key, "1").await.is_err(), "{key:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_keeps_status_and_config() {
+        let db = connect_in_memory().await.unwrap();
+        let id = "445e4c3f6d7f4a46a6456ccc653077bc";
+        db.upsert_discovered_plugin(&discovered(id, "1.0.0")).await.unwrap();
+        assert!(db.set_plugin_status(id, "Disabled").await.unwrap());
+        assert!(db.set_plugin_config(id, r#"{"a":1}"#).await.unwrap());
+        db.upsert_discovered_plugin(&discovered(id, "1.1.0")).await.unwrap();
+        let row = db.get_plugin(id).await.unwrap().unwrap();
+        assert_eq!(row.status, "Disabled");
+        assert_eq!(row.config_json, r#"{"a":1}"#);
+        assert_eq!(row.version, "1.1.0");
+        assert_eq!(row.manifest_json, r#"{"name":"Example"}"#);
+    }
+
+    #[tokio::test]
+    async fn missing_plugins_are_marked_not_found_and_come_back() {
+        let db = connect_in_memory().await.unwrap();
+        let (a, b) = ("aaaaaaaa000040008000000000000001", "bbbbbbbb000040008000000000000002");
+        db.upsert_discovered_plugin(&discovered(a, "1")).await.unwrap();
+        db.upsert_discovered_plugin(&discovered(b, "1")).await.unwrap();
+        assert_eq!(db.mark_plugins_not_found(&[a.to_string()]).await.unwrap(), 1);
+        assert_eq!(db.get_plugin(b).await.unwrap().unwrap().status, "NotFound");
+        assert_eq!(db.get_plugin(a).await.unwrap().unwrap().status, "Active");
+        db.upsert_discovered_plugin(&discovered(b, "1")).await.unwrap();
+        assert_eq!(db.get_plugin(b).await.unwrap().unwrap().status, "Active");
+    }
+
+    #[tokio::test]
+    async fn plugin_errors_are_recorded_with_a_status() {
+        let db = connect_in_memory().await.unwrap();
+        let id = "cccccccc000040008000000000000003";
+        db.upsert_discovered_plugin(&discovered(id, "1")).await.unwrap();
+        assert!(db.set_plugin_error(id, "Malfunctioned", Some("crashed")).await.unwrap());
+        let row = db.get_plugin(id).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.last_error.as_deref()), ("Malfunctioned", Some("crashed")));
+        assert!(db.set_plugin_error(id, "Active", None).await.unwrap());
+        assert_eq!(db.get_plugin(id).await.unwrap().unwrap().last_error, None);
+    }
 
     #[tokio::test]
     async fn api_keys_activity_log_and_playlists_crud() {

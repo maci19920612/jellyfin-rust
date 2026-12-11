@@ -536,6 +536,19 @@ pub fn app() -> Html {
                             />
                         }
                     }
+                    Route::Person(name) => {
+                        let key = name.clone();
+                        html! {
+                            <crate::person::PersonPage
+                                key={key}
+                                auth={auth.clone()}
+                                name={name}
+                                on_navigate={on_navigate.clone()}
+                                on_play={on_play.clone()}
+                                on_toast={show_toast.clone()}
+                            />
+                        }
+                    }
                     Route::Video { .. } => html! {},
                     Route::Search => html! {
                         <SearchView auth={auth.clone()} on_navigate={on_navigate.clone()} />
@@ -1117,7 +1130,7 @@ fn home_view(props: &HomeProps) -> Html {
     }
 }
 
-fn render_shelf_poster_card(
+pub(crate) fn render_shelf_poster_card(
     item: &BaseItemDto,
     token: &str,
     on_navigate: Callback<Route>,
@@ -1128,7 +1141,7 @@ fn render_shelf_poster_card(
     let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
-    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
     let sub_line = item
         .production_year
         .map(|y| {
@@ -1207,7 +1220,7 @@ fn render_landscape_card(
     let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
-    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+    let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
     let top_line = item
         .series_name
         .clone()
@@ -1562,7 +1575,7 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                             let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
                                             let on_navigate = props.on_navigate.clone();
                                             let on_play = props.on_play.clone();
-                                            let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio");
+                                            let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
                                             let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
                                             html! {
                                                 <div
@@ -1650,6 +1663,9 @@ enum DetailModal {
     EditImages,
     MediaInfo,
     ConfirmDelete,
+    Identify,
+    /// The remote image picker, for the type chosen in Edit Images.
+    ImagePicker,
 }
 
 #[derive(Properties, PartialEq)]
@@ -1694,6 +1710,9 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let edit_rating = use_state(String::new);
     let edit_genres = use_state(String::new);
     let edit_locked = use_state(|| false);
+    let edit_display_order = use_state(String::new);
+    let edit_ids = use_state(Vec::<crate::models::ProviderIdRow>::new);
+    let edit_orders = use_state(Vec::<crate::models::DisplayOrderInfo>::new);
 
     // Edit images form state
     let img_url_input = use_state(String::new);
@@ -1882,8 +1901,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
         .collect();
 
     let playable_id = match cur.item_type.as_str() {
-        "Movie" | "Episode" | "Audio" => Some(cur.id.clone()),
-        "Season" => episodes.first().map(|e| e.id.clone()),
+        "Movie" | "Episode" | "Audio" if crate::models::is_playable(&cur) => Some(cur.id.clone()),
+        "Season" => episodes.iter().find(|e| crate::models::is_playable(e)).map(|e| e.id.clone()),
         "Series" => (*series_first_ep).clone(),
         _ => None,
     };
@@ -2054,6 +2073,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             >{icons::replay(20)}</button>
                                         </>
                                     }
+                                } else if !crate::models::is_playable(&cur) {
+                                    html! { <span class="jf-missing-badge jf-missing-badge-lg">{"Missing"}</span> }
                                 } else {
                                     html! {}
                                 }
@@ -2080,7 +2101,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
 
                             {
                                 if *more_open {
-                                    let is_playable_file = matches!(cur.item_type.as_str(), "Movie" | "Episode" | "Audio");
+                                    let is_playable_file = matches!(cur.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(&cur);
                                     let dl_url = format!("/Videos/{}/stream?static=true&api_key={}", cur.id, props.auth.token);
                                     let is_admin = props.auth.user.policy.is_administrator;
                                     let cur_for_edit = cur.clone();
@@ -2109,8 +2130,15 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     let edit_rating = edit_rating.clone();
                                                     let edit_genres = edit_genres.clone();
                                                     let edit_locked = edit_locked.clone();
+                                                    let edit_display_order = edit_display_order.clone();
+                                                    let edit_ids = edit_ids.clone();
+                                                    let edit_orders = edit_orders.clone();
+                                                    let auth_edit = props.auth.clone();
                                                     let more_open_img = more_open.clone();
                                                     let modal_img = modal.clone();
+                                                    let more_open_identify = more_open.clone();
+                                                    let modal_identify = modal.clone();
+                                                    let can_identify = matches!(cur.item_type.as_str(), "Series" | "Movie");
                                                     let more_open_ref = more_open.clone();
                                                     let modal_ref = modal.clone();
                                                     html! {
@@ -2125,9 +2153,34 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     edit_rating.set(cur_for_edit.community_rating.map(|r| format!("{r:.1}")).unwrap_or_default());
                                                                     edit_genres.set(cur_for_edit.genres.join(", "));
                                                                     edit_locked.set(cur_for_edit.lock_data.unwrap_or(false));
+                                                                    edit_display_order.set(cur_for_edit.display_order.clone().unwrap_or_default());
+                                                                    edit_ids.set(Vec::new());
+                                                                    edit_orders.set(Vec::new());
                                                                     modal_edit.set(DetailModal::EditMetadata);
+                                                                    // The id fields and episode orders come from the server.
+                                                                    let token = auth_edit.token.clone();
+                                                                    let item_id = cur_for_edit.id.clone();
+                                                                    let current = cur_for_edit.provider_ids.clone();
+                                                                    let edit_ids = edit_ids.clone();
+                                                                    let edit_orders = edit_orders.clone();
+                                                                    spawn_local(async move {
+                                                                        let url = format!("/Items/{item_id}/MetadataEditor");
+                                                                        if let Ok(info) = api::get_json::<crate::models::MetadataEditorInfo>(&url, Some(&token)).await {
+                                                                            edit_ids.set(crate::models::provider_id_rows(&info, &current));
+                                                                            edit_orders.set(info.display_orders);
+                                                                        }
+                                                                    });
                                                                 })}
                                                             >{icons::edit(18)}<span>{"Edit metadata"}</span></button>
+                                                            if can_identify {
+                                                                <button
+                                                                    class="jf-menu-item"
+                                                                    onclick={Callback::from(move |_| {
+                                                                        more_open_identify.set(false);
+                                                                        modal_identify.set(DetailModal::Identify);
+                                                                    })}
+                                                                >{icons::search(18)}<span>{"Identify"}</span></button>
+                                                            }
                                                             <button
                                                                 class="jf-menu-item"
                                                                 onclick={Callback::from(move |_| {
@@ -2288,6 +2341,13 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 let edit_year_cb = edit_year.clone();
                                 let edit_rating_cb = edit_rating.clone();
                                 let edit_genres_cb = edit_genres.clone();
+                                let is_series = cur.item_type == "Series";
+                                let order_v = (*edit_display_order).clone();
+                                let order_cb = edit_display_order.clone();
+                                let orders_v = (*edit_orders).clone();
+                                let ids_v = (*edit_ids).clone();
+                                let current_ids = cur.provider_ids.clone();
+                                let item_type = cur.item_type.clone();
                                 html! {
                                     <div class="jf-modal-backdrop">
                                         <div class="jf-modal">
@@ -2332,6 +2392,66 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     edit_genres_cb.set(i.value());
                                                 })} />
                                             </div>
+                                            {
+                                                if is_series {
+                                                    let known = order_v.is_empty() || orders_v.iter().any(|o| o.id == order_v);
+                                                    html! {
+                                                        <div class="jf-field">
+                                                            <label for="jf-edit-display-order">{"Episode order"}</label>
+                                                            <select id="jf-edit-display-order" class="jf-select" onchange={Callback::from(move |e: Event| {
+                                                                let s: HtmlSelectElement = e.target_unchecked_into();
+                                                                order_cb.set(s.value());
+                                                            })}>
+                                                                <option value="" selected={order_v.is_empty()}>{"Default"}</option>
+                                                                { for orders_v.iter().map(|o| html! {
+                                                                    <option value={o.id.clone()} selected={o.id == order_v}>
+                                                                        { format!("{} ({})", o.name, o.provider) }
+                                                                    </option>
+                                                                }) }
+                                                                {
+                                                                    if known {
+                                                                        html! {}
+                                                                    } else {
+                                                                        html! { <option value={order_v.clone()} selected=true>{order_v.clone()}</option> }
+                                                                    }
+                                                                }
+                                                            </select>
+                                                        </div>
+                                                    }
+                                                } else {
+                                                    html! {}
+                                                }
+                                            }
+                                            {
+                                                if ids_v.is_empty() {
+                                                    html! {}
+                                                } else {
+                                                    html! {
+                                                        <div class="jf-edit-ids">
+                                                            <div class="jf-edit-ids-title">{"External IDs"}</div>
+                                                            {
+                                                                for ids_v.iter().enumerate().map(|(n, row)| {
+                                                                    let edit_ids = edit_ids.clone();
+                                                                    let input_id = format!("jf-edit-id-{}", row.key);
+                                                                    html! {
+                                                                        <div class="jf-field">
+                                                                            <label for={input_id.clone()}>{ format!("{} {} ID", row.name, item_type) }</label>
+                                                                            <input id={input_id} class="jf-input" value={row.value.clone()} oninput={Callback::from(move |e: InputEvent| {
+                                                                                let i: HtmlInputElement = e.target_unchecked_into();
+                                                                                let mut rows = (*edit_ids).clone();
+                                                                                if let Some(r) = rows.get_mut(n) {
+                                                                                    r.value = i.value();
+                                                                                }
+                                                                                edit_ids.set(rows);
+                                                                            })} />
+                                                                        </div>
+                                                                    }
+                                                                })
+                                                            }
+                                                        </div>
+                                                    }
+                                                }
+                                            }
                                             <label class="jf-field" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
                                                 <input type="checkbox" checked={edit_locked_v} onchange={Callback::from(move |e: Event| {
                                                     let i: HtmlInputElement = e.target_unchecked_into();
@@ -2347,7 +2467,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 <button class="jf-btn-primary" onclick={Callback::from(move |_| {
                                                     let auth = auth.clone();
                                                     let id = id.clone();
-                                                    let body = edit_metadata_body(
+                                                    let mut body = edit_metadata_body(
                                                         &edit_name_v,
                                                         &edit_overview_v,
                                                         &edit_year_v,
@@ -2355,6 +2475,13 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                         &edit_genres_v,
                                                         edit_locked_v,
                                                     );
+                                                    if is_series {
+                                                        body["DisplayOrder"] = json!(order_v);
+                                                    }
+                                                    // Only once the editor's id fields have loaded.
+                                                    if !ids_v.is_empty() {
+                                                        body["ProviderIds"] = json!(crate::models::provider_ids_payload(&current_ids, &ids_v));
+                                                    }
                                                     let modal_save = modal_save.clone();
                                                     let reload_tick_cb = reload_tick_cb.clone();
                                                     let on_toast = on_toast.clone();
@@ -2405,6 +2532,12 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     <option value="Primary" selected={img_type_v == "Primary"}>{"Primary"}</option>
                                                     <option value="Backdrop" selected={img_type_v == "Backdrop"}>{"Backdrop"}</option>
                                                 </select>
+                                            </div>
+                                            <div class="jf-field">
+                                                <button type="button" class="jf-btn-secondary" onclick={{
+                                                    let modal = modal.clone();
+                                                    Callback::from(move |_| modal.set(DetailModal::ImagePicker))
+                                                }}>{icons::search(16)}{" Search providers for images"}</button>
                                             </div>
                                             <div class="jf-field">
                                                 <label>{"Set Image from URL"}</label>
@@ -2500,6 +2633,47 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             </div>
                                         </div>
                                     </div>
+                                }
+                            }
+                            DetailModal::Identify => {
+                                let close = modal.clone();
+                                let applied = (modal.clone(), reload_tick.clone(), img_bust.clone());
+                                html! {
+                                    <crate::identify::IdentifyDialog
+                                        auth={props.auth.clone()}
+                                        item_id={cur.id.clone()}
+                                        item_type={cur.item_type.clone()}
+                                        name={cur.name.clone()}
+                                        year={cur.production_year}
+                                        provider_ids={cur.provider_ids.clone()}
+                                        on_close={Callback::from(move |_| close.set(DetailModal::None))}
+                                        on_applied={Callback::from(move |_| {
+                                            let (modal, reload_tick, img_bust) = &applied;
+                                            img_bust.set(**img_bust + 1);
+                                            reload_tick.set(**reload_tick + 1);
+                                            modal.set(DetailModal::None);
+                                        })}
+                                        on_toast={props.on_toast.clone()}
+                                    />
+                                }
+                            }
+                            DetailModal::ImagePicker => {
+                                let close = modal.clone();
+                                let done = (modal.clone(), reload_tick.clone(), img_bust.clone());
+                                html! {
+                                    <crate::image_picker::RemoteImagePicker
+                                        auth={props.auth.clone()}
+                                        item_id={cur.id.clone()}
+                                        image_type={(*img_type_select).clone()}
+                                        on_close={Callback::from(move |_| close.set(DetailModal::EditImages))}
+                                        on_downloaded={Callback::from(move |_| {
+                                            let (modal, reload_tick, img_bust) = &done;
+                                            img_bust.set(**img_bust + 1);
+                                            reload_tick.set(**reload_tick + 1);
+                                            modal.set(DetailModal::None);
+                                        })}
+                                        on_toast={props.on_toast.clone()}
+                                    />
                                 }
                             }
                             DetailModal::MediaInfo => {
@@ -2661,8 +2835,11 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                             html! {}
                                         }
                                     }
+                                    { render_links(&cur.external_urls) }
                                 </div>
                             }
+                        } else if !cur.external_urls.is_empty() {
+                            html! { <div class="jf-meta-table">{ render_links(&cur.external_urls) }</div> }
                         } else {
                             html! {}
                         }
@@ -2733,23 +2910,32 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     None => ep.name.clone(),
                                                 };
                                                 let ep_ends = format_item_ends_at(ep.run_time_ticks);
+                                                let ep_playable = crate::models::is_playable(ep);
                                                 html! {
                                                     <div
-                                                        class="jf-episode-row"
+                                                        class={classes!("jf-episode-row", (!ep_playable).then_some("jf-episode-missing"))}
                                                         onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
                                                     >
                                                         <div class="jf-episode-thumb">
                                                             <img src={img} alt={ep.name.clone()} loading="lazy" />
-                                                            <div class="jf-card-hover-overlay">
-                                                                <button
-                                                                    class="jf-overlay-play-btn"
-                                                                    title="Play Episode"
-                                                                    onclick={Callback::from(move |e: MouseEvent| {
-                                                                        e.stop_propagation();
-                                                                        on_play.emit((play_id.clone(), None, None, false));
-                                                                    })}
-                                                                >{icons::play_arrow(24)}</button>
-                                                            </div>
+                                                            {
+                                                                if ep_playable {
+                                                                    html! {
+                                                                        <div class="jf-card-hover-overlay">
+                                                                            <button
+                                                                                class="jf-overlay-play-btn"
+                                                                                title="Play Episode"
+                                                                                onclick={Callback::from(move |e: MouseEvent| {
+                                                                                    e.stop_propagation();
+                                                                                    on_play.emit((play_id.clone(), None, None, false));
+                                                                                })}
+                                                                            >{icons::play_arrow(24)}</button>
+                                                                        </div>
+                                                                    }
+                                                                } else {
+                                                                    html! {}
+                                                                }
+                                                            }
                                                             { if ep_played { html! { <span class="jf-badge">{icons::check(14)}</span> } } else { html! {} } }
                                                             {
                                                                 if ep_pct > 0.5 {
@@ -2764,7 +2950,10 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             }
                                                         </div>
                                                         <div class="jf-episode-info">
-                                                            <div class="jf-episode-name">{label}</div>
+                                                            <div class="jf-episode-name">
+                                                                {label}
+                                                                { if ep_playable { html! {} } else { html! { <span class="jf-missing-badge">{"Missing"}</span> } } }
+                                                            </div>
                                                             <div class="jf-episode-meta">
                                                                 { if let Some(rt) = ep.runtime_minutes_label() { html! { <span>{rt}</span> } } else { html! {} } }
                                                                 {
@@ -2798,6 +2987,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     on_nav_info.emit(Route::ItemDetail(id_info.clone()));
                                                                 })}
                                                             >{icons::info_icon(19)}</button>
+                                                            if ep_playable {
                                                             <button
                                                                 class={classes!("jf-ep-icon-btn", ep_played.then_some("played"))}
                                                                 title="Mark Played"
@@ -2834,6 +3024,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                     on_nav_more.emit(Route::ItemDetail(id_more.clone()));
                                                                 })}
                                                             >{icons::more_vert(19)}</button>
+                                                            }
                                                         </div>
                                                     </div>
                                                 }
@@ -2888,13 +3079,15 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             Some(n) => format!("{n}. {}", ep.name),
                                                             None => ep.name.clone(),
                                                         };
+                                                        let ep_playable = crate::models::is_playable(ep);
                                                         html! {
                                                             <div
-                                                                class="jf-landscape-card"
+                                                                class={classes!("jf-landscape-card", (!ep_playable).then_some("jf-episode-missing"))}
                                                                 onclick={Callback::from(move |_| on_navigate.emit(Route::ItemDetail(id.clone())))}
                                                             >
                                                                 <div class="jf-thumb-box">
                                                                     <img src={img} alt={ep.name.clone()} loading="lazy" />
+                                                                    if ep_playable {
                                                                     <div class="jf-card-hover-overlay">
                                                                         <button
                                                                             class="jf-overlay-play-btn"
@@ -2905,6 +3098,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                             })}
                                                                         >{icons::play_arrow(26)}</button>
                                                                     </div>
+                                                                    }
                                                                     { if played { html! { <span class="jf-badge">{icons::check(14)}</span> } } else { html! {} } }
                                                                     {
                                                                         if pct > 0.5 {
@@ -2951,24 +3145,37 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             .filter(|r| !r.is_empty())
                                                             .map(|r| format!("as {r}"))
                                                             .unwrap_or_else(|| p.person_type.clone());
+                                                        let person_name = p.name.clone();
+                                                        let on_person = props.on_navigate.clone();
+                                                        // The person's stored photo, else the cast list's portrait.
+                                                        let photo = match (&p.id, &p.primary_image_tag) {
+                                                            (Some(id), Some(tag)) => Some(format!(
+                                                                "/Items/{id}/Images/Primary?maxWidth=240&quality=90&tag={tag}&api_key={}",
+                                                                props.auth.token
+                                                            )),
+                                                            _ => p.image_url.is_some().then(|| format!(
+                                                                "/Items/{}/Cast/{}/Image?maxWidth=240&quality=90&api_key={}",
+                                                                people_owner_id, idx, props.auth.token
+                                                            )),
+                                                        };
                                                         html! {
-                                                            <div class="jf-cast-card">
+                                                            <button
+                                                                type="button"
+                                                                class="jf-cast-card"
+                                                                title={format!("{}: open their page", p.name)}
+                                                                onclick={Callback::from(move |_| on_person.emit(Route::Person(person_name.clone())))}
+                                                            >
                                                                 <div class={bg_cls}>
                                                                     {
-                                                                        if p.image_url.is_some() {
-                                                                            let cast_src = format!(
-                                                                                "/Items/{}/Cast/{}/Image?maxWidth=240&quality=90&api_key={}",
-                                                                                people_owner_id, idx, props.auth.token
-                                                                            );
-                                                                            html! { <img src={cast_src} alt={p.name.clone()} loading="lazy" /> }
-                                                                        } else {
-                                                                            icons::person(52)
+                                                                        match photo {
+                                                                            Some(src) => html! { <img src={src} alt={p.name.clone()} loading="lazy" /> },
+                                                                            None => icons::person(52),
                                                                         }
                                                                     }
                                                                 </div>
                                                                 <div class="jf-card-caption">{&p.name}</div>
                                                                 <div class="jf-card-sub">{role_txt}</div>
-                                                            </div>
+                                                            </button>
                                                         }
                                                     })
                                                 }
@@ -3327,6 +3534,29 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                 }
             </div>
         </main>
+    }
+}
+
+/// The "Links" row of a detail page: each link opens the other site in a new tab.
+pub(crate) fn render_links(links: &[crate::models::ExternalUrlDto]) -> Html {
+    let safe: Vec<&crate::models::ExternalUrlDto> = links
+        .iter()
+        .filter(|l| l.url.starts_with("https://") || l.url.starts_with("http://"))
+        .collect();
+    if safe.is_empty() {
+        return html! {};
+    }
+    html! {
+        <>
+            <div class="jf-stream-label">{"Links"}</div>
+            <div class="jf-detail-links">
+                {
+                    for safe.iter().map(|l| html! {
+                        <a class="jf-detail-link" href={l.url.clone()} target="_blank" rel="noopener noreferrer">{&l.name}</a>
+                    })
+                }
+            </div>
+        </>
     }
 }
 

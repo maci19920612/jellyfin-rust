@@ -1117,6 +1117,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jellyfin-rust-plugin-tvdb"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "jf-plugin-sdk",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "jf-api"
 version = "12.4.0"
 dependencies = [
@@ -1132,6 +1149,8 @@ dependencies = [
  "jf-metadata",
  "jf-model",
  "jf-naming",
+ "jf-plugin-sdk",
+ "jf-plugins",
  "mime_guess",
  "reqwest",
  "serde",
@@ -1269,6 +1288,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-plugin-example"
+version = "1.0.0"
+dependencies = [
+ "jf-plugin-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "jf-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "jf-plugins"
+version = "12.4.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "jf-db",
+ "jf-media",
+ "jf-plugin-sdk",
+ "jf-plugins",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "jf-server"
 version = "12.4.0"
 dependencies = [
@@ -1280,6 +1338,8 @@ dependencies = [
  "jf-db",
  "jf-import",
  "jf-media",
+ "jf-plugin-sdk",
+ "jf-plugins",
  "serde",
  "tokio",
  "toml",

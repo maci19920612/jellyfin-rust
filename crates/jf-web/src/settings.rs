@@ -308,12 +308,24 @@ pub async fn fetch_user_prefs(auth: &SessionAuth) -> UserPreferences {
         if prefs.home_sections.len() < 10 {
             prefs.home_sections.resize(10, "none".into());
         }
+        apply_server_configuration(auth, &mut prefs).await;
         save_user_prefs_local(&prefs);
         return prefs;
     }
-    let local = load_user_prefs();
+    let mut local = load_user_prefs();
+    apply_server_configuration(auth, &mut local).await;
     apply_client_preferences(&local);
     local
+}
+
+/// Settings the server itself uses come from the user's configuration there.
+async fn apply_server_configuration(auth: &SessionAuth, prefs: &mut UserPreferences) {
+    let url = format!("/Users/{}/Configuration", auth.user.id);
+    if let Ok(config) = api::get_json::<Value>(&url, Some(&auth.token)).await
+        && let Some(on) = config.get("DisplayMissingEpisodes").and_then(Value::as_bool)
+    {
+        prefs.display_missing_episodes = on;
+    }
 }
 
 pub async fn save_user_prefs(auth: &SessionAuth, prefs: &UserPreferences) -> Result<(), String> {
@@ -333,6 +345,12 @@ pub async fn save_user_prefs(auth: &SessionAuth, prefs: &UserPreferences) -> Res
                 "jfUserPreferencesJson": serialized
             }
         })),
+    )
+    .await?;
+    api::post_empty(
+        &format!("/Users/{}/Configuration", auth.user.id),
+        Some(&auth.token),
+        Some(&json!({ "DisplayMissingEpisodes": prefs.display_missing_episodes })),
     )
     .await
 }
@@ -1041,7 +1059,7 @@ fn render_display(
                 {checkbox_field(
                     "Display missing episodes within seasons",
                     p.display_missing_episodes,
-                    Some("This must also be enabled for TV libraries in the server configuration."),
+                    Some("Shows the episodes a metadata plugin such as TheTVDB lists that you have no file for."),
                     upd_bool(prefs, |s, v| s.display_missing_episodes = v),
                 )}
 

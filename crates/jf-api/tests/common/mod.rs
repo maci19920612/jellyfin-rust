@@ -12,6 +12,8 @@ use jf_api::{build_router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+pub mod test_plugin;
+
 pub struct TestHarness {
     pub app: Router,
     pub state: AppState,
@@ -289,6 +291,7 @@ pub fn mk_item_row(id: &str, library_id: &str, item_type: &str, name: &str) -> j
         size_bytes: None,
         date_created: "2026-01-01T00:00:00Z".into(),
         date_modified: "2026-01-01T00:00:00Z".into(),
+        ..Default::default()
     }
 }
 

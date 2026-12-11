@@ -137,4 +137,70 @@ impl TaskManager {
             });
         }
     }
+
+    /// Makes the active plugins' declared tasks (key `<pluginId>.<taskKey>`, category = the
+    /// plugin's name, interval trigger from `defaultIntervalHours`) match the task list: new
+    /// ones are added, changed ones updated (keeping their last result), and those of plugins no
+    /// longer running removed unless they are running.
+    pub async fn sync_plugin_tasks(&self, plugins: &[jf_plugins::ActivePlugin]) {
+        let mut wanted: HashMap<String, TaskInfoDto> = HashMap::new();
+        for plugin in plugins {
+            for t in &plugin.manifest.tasks {
+                let key = format!("{}.{}", plugin.id, t.key);
+                wanted.insert(
+                    key.clone(),
+                    TaskInfoDto {
+                        name: t.name.clone(),
+                        state: "Idle".to_string(),
+                        current_progress_percentage: None,
+                        id: key.clone(),
+                        last_execution_result: None,
+                        triggers: t
+                            .default_interval_hours
+                            .filter(|h| *h > 0)
+                            .map(|h| TaskTriggerDto {
+                                trigger_type: "IntervalTrigger".to_string(),
+                                interval_ticks: Some(i64::from(h) * 3600 * 10_000_000),
+                            })
+                            .into_iter()
+                            .collect(),
+                        description: t.description.clone(),
+                        category: plugin.name.clone(),
+                        is_hidden: false,
+                        key,
+                    },
+                );
+            }
+        }
+        let mut map = self.tasks.write().await;
+        map.retain(|id, t| !is_plugin_task(id) || wanted.contains_key(id) || t.state == "Running");
+        for (id, task) in wanted {
+            match map.get_mut(&id) {
+                Some(existing) => {
+                    existing.name = task.name;
+                    existing.description = task.description;
+                    existing.category = task.category;
+                    existing.triggers = task.triggers;
+                }
+                None => {
+                    map.insert(id, task);
+                }
+            }
+        }
+    }
+
+    /// The running task's progress, 0–100.
+    pub async fn set_progress(&self, id: &str, percent: f64) {
+        let mut map = self.tasks.write().await;
+        if let Some(t) = map.get_mut(id)
+            && t.state == "Running"
+        {
+            t.current_progress_percentage = Some(percent.clamp(0.0, 100.0));
+        }
+    }
+}
+
+/// Plugin task ids are `<pluginId>.<taskKey>`; the server's own have no dot.
+pub fn is_plugin_task(id: &str) -> bool {
+    id.contains('.')
 }

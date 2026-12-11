@@ -16,6 +16,8 @@ jf-media.workspace = true
 jf-metadata.workspace = true
 jf-model.workspace = true
 jf-naming.workspace = true
+jf-plugin-sdk.workspace = true
+jf-plugins.workspace = true
 mime_guess.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -32,4 +34,5 @@ uuid.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
+jf-plugins = { workspace = true, features = ["test-support"] }
 tower.workspace = true

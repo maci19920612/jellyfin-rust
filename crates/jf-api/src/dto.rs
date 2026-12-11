@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use jf_db::{
     ChapterInfo, ItemImageRow, ItemRow, LibraryRow, MediaStreamInfo, SessionRow, UserItemDataRow,
@@ -111,7 +111,7 @@ impl UserDto {
             last_activity_date: row.last_activity_date.clone(),
             configuration: UserConfigurationDto {
                 play_default_audio_track: true,
-                display_missing_episodes: false,
+                display_missing_episodes: row.display_missing_episodes,
                 subtitle_mode: "Default".to_string(),
                 enable_local_password: false,
                 ordered_views: vec![],
@@ -198,6 +198,9 @@ pub struct VirtualFolderInfoDto {
     pub collection_type: Option<String>,
     pub item_id: String,
     pub refresh_status: String,
+    /// The provider order and disabled providers, in effective order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_options: Option<crate::providers::ProviderOptions>,
 }
 
 impl VirtualFolderInfoDto {
@@ -208,6 +211,7 @@ impl VirtualFolderInfoDto {
             collection_type: Some(lib.collection_type.clone()),
             item_id: lib.id.clone(),
             refresh_status: "Idle".to_string(),
+            library_options: None,
         }
     }
 }
@@ -273,6 +277,32 @@ pub struct PersonDto {
     pub person_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_url: Option<String>,
+    /// The person's item id (`/Items/{Id}`, `/Persons/{Name}`), when the cast is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_image_tag: Option<String>,
+}
+
+/// The image tag of a person's stored photo.
+pub fn person_image_tag(person: &jf_db::PersonRow) -> Option<String> {
+    person
+        .primary_image_path
+        .as_deref()
+        .map(|path| jf_model::stable_tag_hash(&format!("{path}:{}", person.date_modified)))
+}
+
+/// Adds person ids to a cast list built from `people_json`: entry `n` gets the person linked at
+/// position `n` when the names match.
+pub fn link_people(people: &mut [PersonDto], links: &[(jf_db::ItemPersonRow, jf_db::PersonRow)]) {
+    for (link, person) in links {
+        if let Some(dto) = usize::try_from(link.sort_order).ok().and_then(|n| people.get_mut(n))
+            && dto.name.trim().eq_ignore_ascii_case(person.name.trim())
+        {
+            dto.id = Some(person.id.clone());
+            dto.primary_image_tag = person_image_tag(person);
+        }
+    }
 }
 
 fn default_actor_type() -> String {
@@ -291,6 +321,8 @@ fn parse_people_json(raw: &str) -> Vec<PersonDto> {
             role: None,
             person_type: "Actor".to_string(),
             image_url: None,
+            id: None,
+            primary_image_tag: None,
         })
         .collect()
 }
@@ -369,6 +401,47 @@ pub struct BaseItemDto {
     /// Upstream `MetadataField` names of locked fields (single-item responses only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked_fields: Option<Vec<String>>,
+    /// Always present (`{}` without ids): Jellyfin clients expect the object.
+    #[serde(default)]
+    pub provider_ids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub production_locations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub air_days: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub air_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_order: Option<String>,
+    /// `FileSystem`, or `Virtual` for a missing season or episode.
+    #[serde(default)]
+    pub location_type: String,
+    /// `true` for a missing (virtual) episode; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_missing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airs_before_season_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airs_before_episode_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airs_after_season_number: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub taglines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_urls: Vec<ExternalUrlDto>,
+}
+
+/// A link to the item on another site, such as its TheTVDB page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ExternalUrlDto {
+    pub name: String,
+    pub url: String,
 }
 
 impl BaseItemDto {
@@ -458,6 +531,21 @@ impl BaseItemDto {
             media_streams: parsed_streams,
             lock_data: None,
             locked_fields: None,
+            provider_ids: row.provider_ids(),
+            tags: row.tags(),
+            production_locations: row.production_locations(),
+            status: row.status.clone(),
+            air_days: row.air_days(),
+            air_time: row.air_time.clone(),
+            end_date: row.end_date.clone(),
+            display_order: row.display_order.clone(),
+            location_type: if row.is_virtual { "Virtual" } else { "FileSystem" }.to_string(),
+            is_missing: (row.is_virtual && row.item_type == "Episode").then_some(true),
+            airs_before_season_number: row.airs_before_season_number,
+            airs_before_episode_number: row.airs_before_episode_number,
+            airs_after_season_number: row.airs_after_season_number,
+            taglines: row.tagline.iter().cloned().collect(),
+            external_urls: Vec::new(),
         }
     }
 
@@ -509,6 +597,21 @@ impl BaseItemDto {
             media_streams: vec![],
             lock_data: None,
             locked_fields: None,
+            provider_ids: BTreeMap::new(),
+            tags: vec![],
+            production_locations: vec![],
+            status: None,
+            air_days: vec![],
+            air_time: None,
+            end_date: None,
+            display_order: None,
+            location_type: "FileSystem".to_string(),
+            is_missing: None,
+            airs_before_season_number: None,
+            airs_before_episode_number: None,
+            airs_after_season_number: None,
+            taglines: vec![],
+            external_urls: vec![],
         }
     }
 }
@@ -616,4 +719,93 @@ fn image_file_tag(path: &str) -> String {
         return stable_tag_hash(&format!("{path}:{len}:{mtime}"));
     }
     stable_tag_hash(path)
+}
+
+impl BaseItemDto {
+    /// A person as an item: biography, birth date (`PremiereDate`), death date (`EndDate`),
+    /// birthplace (`ProductionLocations`), ids and photo.
+    pub fn from_person(person: &jf_db::PersonRow, server_id: &str) -> Self {
+        let row = ItemRow {
+            id: person.id.clone(),
+            library_id: String::new(),
+            item_type: "Person".to_string(),
+            name: person.name.clone(),
+            sort_name: person.sort_name.clone(),
+            overview: person.overview.clone(),
+            premiere_date: person.birth_date.clone(),
+            production_year: person.birth_date.as_deref().and_then(|d| d.get(..4)).and_then(|y| y.parse().ok()),
+            end_date: person.death_date.clone(),
+            production_locations_json: person.production_locations_json.clone(),
+            provider_ids_json: person.provider_ids_json.clone(),
+            date_created: person.date_modified.clone(),
+            date_modified: person.date_modified.clone(),
+            ..Default::default()
+        };
+        let mut dto = BaseItemDto::from_item(&row, server_id, None, None, false);
+        dto.is_folder = false;
+        if let Some(tag) = person_image_tag(person) {
+            dto.image_tags.insert("Primary".to_string(), tag);
+        }
+        dto
+    }
+
+    /// The person as an item row, for helpers that take items (external links).
+    pub fn person_row(person: &jf_db::PersonRow) -> ItemRow {
+        ItemRow {
+            id: person.id.clone(),
+            item_type: "Person".to_string(),
+            name: person.name.clone(),
+            provider_ids_json: person.provider_ids_json.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(item_type: &str) -> ItemRow {
+        ItemRow {
+            id: "i1".into(),
+            library_id: "l1".into(),
+            item_type: item_type.into(),
+            name: "Example".into(),
+            sort_name: "example".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dto_exposes_provider_ids_and_location_type() {
+        let mut series = row("Series");
+        series.set_provider_ids(&[("Tvdb".to_string(), "81189".to_string())].into());
+        series.status = Some("Continuing".into());
+        series.air_days_json = r#"["Sunday"]"#.into();
+        series.tagline = Some("A line".into());
+        series.display_order = Some("dvd".into());
+        let v = serde_json::to_value(BaseItemDto::from_item(&series, "s", None, None, false)).unwrap();
+        assert_eq!(v["ProviderIds"]["Tvdb"], "81189");
+        assert_eq!(v["LocationType"], "FileSystem");
+        assert!(v.get("IsMissing").is_none());
+        assert_eq!(v["Status"], "Continuing");
+        assert_eq!(v["AirDays"][0], "Sunday");
+        assert_eq!(v["Taglines"][0], "A line");
+        assert_eq!(v["DisplayOrder"], "dvd");
+        assert!(v.get("ExternalUrls").is_none(), "empty links are skipped");
+
+        // Jellyfin clients expect the object even without ids.
+        let v = serde_json::to_value(BaseItemDto::from_item(&row("Movie"), "s", None, None, false)).unwrap();
+        assert_eq!(v["ProviderIds"], serde_json::json!({}));
+        assert!(v.get("Taglines").is_none());
+
+        let mut missing = row("Episode");
+        missing.is_virtual = true;
+        missing.airs_before_season_number = Some(2);
+        let v = serde_json::to_value(BaseItemDto::from_item(&missing, "s", None, None, false)).unwrap();
+        assert_eq!(v["LocationType"], "Virtual");
+        assert_eq!(v["IsMissing"], true);
+        assert_eq!(v["AirsBeforeSeasonNumber"], 2);
+        assert!(v.get("MediaSources").is_none(), "a virtual episode has nothing to play");
+    }
 }

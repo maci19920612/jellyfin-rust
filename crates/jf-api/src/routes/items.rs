@@ -30,7 +30,6 @@ pub fn routes() -> Router<AppState> {
         .route("/MusicGenres", get(list_genres))
         .route("/Studios", get(list_studios))
         .route("/Years", get(list_years))
-        .route("/Persons", get(list_persons))
         .route("/Artists", get(list_artists))
         .route("/Artists/AlbumArtists", get(list_artists))
         .route(
@@ -83,6 +82,15 @@ pub struct ItemsQueryParams {
     pub genres: Option<String>,
     #[serde(alias = "Years")]
     pub years: Option<String>,
+    /// `true`: only missing-episode placeholders; `false`: none.
+    #[serde(alias = "IsMissing")]
+    pub is_missing: Option<bool>,
+    /// `FileSystem` and/or `Virtual`.
+    #[serde(alias = "LocationTypes")]
+    pub location_types: Option<String>,
+    /// Only items these people (comma-separated ids) appear in.
+    #[serde(alias = "PersonIds")]
+    pub person_ids: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -214,6 +222,8 @@ async fn run_item_query(
         start_index: params.start_index.map(|s| s.max(0)),
         limit: params.limit.map(|l| l.clamp(0, 1000)),
         access: ItemAccess::for_user(user),
+        virtual_items: crate::missing::virtual_filter(params.is_missing, params.location_types.as_deref(), false),
+        person_ids: split_csv(params.person_ids),
         ..Default::default()
     };
 
@@ -335,14 +345,32 @@ async fn fetch_single_item(
     {
         return Ok(Json(BaseItemDto::from_library_view(&lib, &server_id, user.is_admin)));
     }
-    let item = state.get_accessible_item(user, item_id).await?;
+    let item = match state.get_accessible_item(user, item_id).await {
+        Ok(item) => item,
+        Err(ApiError::NotFound(msg)) => {
+            // A person's id.
+            let person = state.db.get_person(item_id).await?;
+            return match crate::routes::persons::visible(state, user, person).await? {
+                Some(person) => Ok(Json(crate::routes::persons::person_dto(state, &person).await?)),
+                None => Err(ApiError::NotFound(msg)),
+            };
+        }
+        Err(e) => return Err(e),
+    };
     let imgs = state.db.get_item_images(&item.id).await?;
     let ud = state.db.get_user_item_data(&user.id, &item.id).await?;
     let locks = state.db.get_item_locks(&item.id).await?;
-    Ok(Json(
-        BaseItemDto::from_item(&item, &server_id, Some(&imgs), Some(&ud), user.is_admin)
-            .with_locks(&locks),
-    ))
+    let mut dto = BaseItemDto::from_item(&item, &server_id, Some(&imgs), Some(&ud), user.is_admin)
+        .with_locks(&locks);
+    crate::dto::link_people(&mut dto.people, &state.db.item_people(&item.id).await?);
+    // Only single items carry links: lists would pay for them on every row.
+    let series = match &item.series_id {
+        Some(id) => state.db.get_item_by_id(id).await?,
+        None => None,
+    };
+    let plugins = state.plugins.active().await;
+    dto.external_urls = crate::external_urls::external_urls(&item, series.as_ref(), &plugins);
+    Ok(Json(dto))
 }
 
 async fn get_item(
@@ -520,27 +548,6 @@ async fn list_years(
     let items = vals
         .into_iter()
         .map(|y| json!({ "Name": y.to_string(), "Type": "Year" }))
-        .collect();
-    Ok(Json(QueryResult {
-        items,
-        total_record_count: total,
-        start_index: 0,
-    }))
-}
-
-async fn list_persons(
-    auth: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<QueryResult<Value>>, ApiError> {
-    let access = ItemAccess::for_user(&auth.user);
-    let vals = state
-        .db
-        .list_distinct_json_field("people_json", access.as_ref())
-        .await?;
-    let total = vals.len() as i64;
-    let items = vals
-        .into_iter()
-        .map(|p| json!({ "Name": p, "Type": "Person" }))
         .collect();
     Ok(Json(QueryResult {
         items,
@@ -901,6 +908,7 @@ mod tests {
             size_bytes: None,
             date_created: String::new(),
             date_modified: String::new(),
+            ..Default::default()
         };
 
         let segs = derive_segments_from_chapters(&item);

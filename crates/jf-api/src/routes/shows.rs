@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::dto::{BaseItemDto, QueryResult};
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
+use crate::missing::virtual_filter;
 use crate::routes::items::hydrate_items;
 use crate::state::AppState;
 
@@ -28,13 +29,29 @@ struct EpisodesQuery {
     start_index: Option<i64>,
     #[serde(alias = "Limit")]
     limit: Option<i64>,
+    #[serde(alias = "IsMissing")]
+    is_missing: Option<bool>,
+    #[serde(alias = "LocationTypes")]
+    location_types: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonsQuery {
+    #[serde(alias = "IsMissing")]
+    is_missing: Option<bool>,
+    #[serde(alias = "LocationTypes")]
+    location_types: Option<String>,
 }
 
 async fn get_seasons(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(series_id): Path<String>,
+    Query(q): Query<SeasonsQuery>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
+    let virtual_items =
+        virtual_filter(q.is_missing, q.location_types.as_deref(), auth.user.display_missing_episodes);
     let (rows, total) = state
         .db
         .query_items(&ItemQuery {
@@ -42,6 +59,7 @@ async fn get_seasons(
             include_item_types: vec!["Season".to_string()],
             sort_by: Some("IndexNumber".to_string()),
             access: ItemAccess::for_user(&auth.user),
+            virtual_items,
             ..Default::default()
         })
         .await?;
@@ -69,6 +87,11 @@ async fn get_episodes(
             start_index: q.start_index.map(|s| s.max(0)),
             limit: q.limit.map(|l| l.clamp(0, 1000)),
             access: ItemAccess::for_user(&auth.user),
+            virtual_items: virtual_filter(
+                q.is_missing,
+                q.location_types.as_deref(),
+                auth.user.display_missing_episodes,
+            ),
             ..Default::default()
         })
         .await?;

@@ -3,11 +3,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::{HeaderMap, StatusCode};
 use jf_db::{ItemAccess, UserRow};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::client_ip::ClientIp;
 use crate::dto::{BaseItemDto, QueryResult, VirtualFolderInfoDto};
 use crate::error::ApiError;
+use crate::providers::{self, ProviderOptions};
 use crate::extractors::{AuthUser, MaybeAuthUser};
 use crate::state::AppState;
 
@@ -24,6 +25,8 @@ pub fn routes() -> Router<AppState> {
             post(add_media_path).delete(remove_media_path),
         )
         .route("/Library/VirtualFolders/Name", post(rename_virtual_folder))
+        .route("/Library/VirtualFolders/LibraryOptions", post(update_library_options))
+        .route("/Libraries/AvailableOptions", get(available_options))
         .route(
             "/Library/VirtualFolders/RefreshMetadata",
             post(refresh_library_metadata),
@@ -59,6 +62,8 @@ struct AddVirtualFolderBody {
 struct LibraryOptionsBody {
     #[serde(default, alias = "pathInfos")]
     path_infos: Vec<PathInfoBody>,
+    #[serde(flatten)]
+    providers: ProviderOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,9 +176,78 @@ async fn list_virtual_folders(
 ) -> Result<Json<Vec<VirtualFolderInfoDto>>, ApiError> {
     require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
     let libs = state.db.list_libraries().await?;
-    Ok(Json(
-        libs.iter().map(VirtualFolderInfoDto::from_row).collect(),
-    ))
+    let mut out = Vec::with_capacity(libs.len());
+    for lib in &libs {
+        let mut dto = VirtualFolderInfoDto::from_row(lib);
+        dto.library_options = Some(providers::effective_options(&state, lib).await);
+        out.push(dto);
+    }
+    Ok(Json(out))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateLibraryOptionsBody {
+    #[serde(alias = "id")]
+    id: String,
+    #[serde(default, alias = "libraryOptions")]
+    library_options: ProviderOptions,
+}
+
+/// Stores a library's provider order and disabled providers (the rest of Jellyfin's library
+/// options is not kept).
+async fn update_library_options(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<UpdateLibraryOptionsBody>,
+) -> Result<StatusCode, ApiError> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden);
+    }
+    let json = serde_json::to_string(&body.library_options).map_err(anyhow::Error::from)?;
+    if !state.db.set_library_options(&jf_db::normalize_id(&body.id), &json).await? {
+        return Err(ApiError::NotFound(format!("Library {} not found", body.id)));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AvailableOptionsQuery {
+    #[serde(default, alias = "libraryContentType", rename = "LibraryContentType")]
+    library_content_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct FetcherInfo {
+    name: String,
+    default_enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct AvailableOptionsDto {
+    metadata_fetchers: Vec<FetcherInfo>,
+    image_fetchers: Vec<FetcherInfo>,
+}
+
+/// The metadata and image providers a library of this type can use, in their default order.
+async fn available_options(
+    maybe_auth: MaybeAuthUser,
+    client: ClientIp,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Query(q): Query<AvailableOptionsQuery>,
+) -> Result<Json<AvailableOptionsDto>, ApiError> {
+    require_admin_or_wizard(&state, &maybe_auth, &client, &headers).await?;
+    let kind = q.library_content_type.unwrap_or_default().to_ascii_lowercase();
+    let fetchers = |order: Vec<String>| {
+        order.into_iter().map(|name| FetcherInfo { name, default_enabled: true }).collect()
+    };
+    Ok(Json(AvailableOptionsDto {
+        metadata_fetchers: fetchers(providers::available_metadata(&state, &kind).await.default_order),
+        image_fetchers: fetchers(providers::available_images(&state, &kind).await.default_order),
+    }))
 }
 
 async fn add_virtual_folder(
@@ -195,9 +269,11 @@ async fn add_virtual_folder(
             }
         }
     }
+    let mut provider_options = None;
     if let Some(Json(b)) = body
         && let Some(opts) = b.library_options
     {
+        provider_options = Some(opts.providers);
         for info in opts.path_infos {
             let trimmed = info.path.trim();
             if !trimmed.is_empty() {
@@ -214,10 +290,14 @@ async fn add_virtual_folder(
         .collection_type
         .unwrap_or_else(|| "mixed".to_string())
         .to_ascii_lowercase();
-    state
+    let library = state
         .db
         .create_library(q.name.trim(), &collection_type, &paths)
         .await?;
+    if let Some(providers) = provider_options.filter(|p| *p != ProviderOptions::default()) {
+        let json = serde_json::to_string(&providers).map_err(anyhow::Error::from)?;
+        state.db.set_library_options(&library.id, &json).await?;
+    }
 
     if q.refresh_library {
         state.trigger_library_scan();

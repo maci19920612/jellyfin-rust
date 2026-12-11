@@ -11,7 +11,8 @@ A full Rust port of the [Jellyfin Media Server](https://github.com/jellyfin/jell
 - **Native FFmpeg integration** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`, `libavfilter`, `libavdevice` via `ffmpeg-next`) — zero `ffmpeg` / `ffprobe` CLI subprocess calls in production code.
 - **Pure-Rust WebAssembly frontend** (`crates/jf-web` built with `yew` + `trunk`) implementing the Jellyfin layout, Home shelves, dynamic title-bar libraries, Directory Chooser, Series/Season/Episode views, Settings, Admin Dashboard, and full-screen OSD video player.
 - **Separate `appData` and `media` volumes** — the server never creates or changes files inside the media directory; SQLite, resized image caches, thumbnails, metadata, plugins, and transcodes live exclusively in `appData`. The one exception is deleting an item, which deletes its files (see [Deleting media](#deleting-media)); with a read-only `media` volume everything else works and deletes fail with an error.
-- **Jellyfin REST & WebSocket API compatibility**: Startup wizard, Argon2id auth & SHA-256 session tokens, API keys, Libraries & `.ignore` scanner, Movies/Shows/Seasons/Episodes/Music, NFO/Lyrics/TMDB/TVMaze/MusicBrainz metadata, native fMP4 & HLS transcoding, cached `libswscale` downscaled images with ETags, on-demand embedded & external WebVTT subtitles, SyncPlay, Live TV (M3U + XMLTV + DVR timers), opt-in DLNA/UPnP, Plugins, Scheduled Tasks, Playlists, Collections, and Activity Log.
+- **Jellyfin REST & WebSocket API compatibility**: Startup wizard, Argon2id auth & SHA-256 session tokens, API keys, Libraries & `.ignore` scanner, Movies/Shows/Seasons/Episodes/Music, NFO/Lyrics/TMDB/TVMaze/MusicBrainz metadata, native fMP4 & HLS transcoding, cached `libswscale` downscaled images with ETags, on-demand embedded & external WebVTT subtitles, SyncPlay, Live TV (M3U + XMLTV + DVR timers), opt-in DLNA/UPnP, Scheduled Tasks, Playlists, Collections, and Activity Log.
+- **jellyfin-rust plugins** (separate programs in any language; Jellyfin's .NET plugins are not supported) — metadata, images, episode orders and scheduled tasks, managed in Dashboard → Plugins. See [Plugins](#plugins).
 
 ---
 
@@ -65,6 +66,7 @@ docker compose up -d
 - `/config` is mounted read-write (`${JF_APP_DATA_DIR:-./app_data}`).
 - `/media` is mounted writable (`${JF_MEDIA_DIR:-~/Downloads}:/media`) so that deleting an item can delete its files. The server writes nothing else there; add `:ro` to keep it read-only if you never delete from jellyfin-rust (deletes then fail with an error). For deletes to work, the container's user (`uid=1000`) needs write access to the media files and their folders.
 - The container runs as non-root user `jellyfin` (`uid=1000`, `gid=1000`) with a built-in `/health` healthcheck.
+- The image bundles the TheTVDB plugin in `/usr/lib/jellyfin-rust/plugins` (`JF_BUNDLED_PLUGINS_DIR`); it stays *Not configured* until you enter your own TheTVDB API key under **Dashboard → Plugins**.
 - For Linux Intel/AMD hardware transcoding, set `JF_HWACCEL=vaapi` (or `qsv` for Intel Quick Sync), uncomment the `/dev/dri:/dev/dri` device mapping and the `group_add` entry in `docker-compose.yml`, and set `JF_RENDER_GID` to the id of the host group that owns `/dev/dri/renderD*` (`getent group render | cut -d: -f3`). On a machine with more than one GPU, pick one with `JF_HWACCEL_DEVICE`. See *Hardware transcoding* below.
 
 To stop the container:
@@ -74,7 +76,7 @@ docker compose down
 
 ### Option 2: `start.sh` Helper Script (Local Native)
 
-`start.sh` builds both the WASM frontend and release `jf-server` binary, validates that `appData` and `media` do not overlap, and starts the server bound to `127.0.0.1:8096` by default:
+`start.sh` builds the WASM frontend, the release `jf-server` binary and the bundled TheTVDB plugin (staged in `target/release/bundled-plugins` and passed as `--bundled-plugins-dir`), validates that `appData` and `media` do not overlap, and starts the server on port `8096` by default:
 
 ```bash
 ./start.sh
@@ -193,6 +195,7 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--data-dir <path>` | `JF_DATA_DIR` | `data_dir` | `./app_data` (`/config` in Docker) | Writable `appData` directory for SQLite DB, image resize cache, thumbnails, metadata, plugins, and transcodes |
 | `--media-dir <path>` | `JF_MEDIA_DIR` | `media_dir` | `~/Downloads` (fallback `./media`, `/media` in Docker) | Root directory exposed to the library Directory Chooser; all library paths are strictly confined inside this directory. The server only reads it, except that deleting an item deletes its files |
 | `--web-dir <path>` | `JF_WEB_DIR` | `web_dir` | Auto-detected `crates/jf-web/dist` | Directory containing the compiled Trunk WASM frontend |
+| `--bundled-plugins-dir <path>` | `JF_BUNDLED_PLUGINS_DIR` | `bundled_plugins_dir` | `<exe dir>/plugins` when it exists | Read-only directory of plugins shipped with the server. A plugin in `appData/plugins` with the same id takes precedence |
 | `--hwaccel <mode>` | `JF_HWACCEL` | `hwaccel` | `none` (`videotoolbox` in `start.sh`) | Hardware transcoding backend: `none` (`libx264`), `videotoolbox` (macOS), `vaapi` (Linux Intel/AMD), `nvenc` (NVIDIA), `qsv` (Intel Quick Sync). Checked at startup, see *Hardware transcoding* below. An unknown value is logged at ERROR and means `none` |
 | `--hwaccel-device <device>` | `JF_HWACCEL_DEVICE` | `hwaccel_device` | *(the backend's first device)* | GPU for hardware transcoding: a DRM render node for `vaapi` and `qsv` (`/dev/dri/renderD129`, or a stable name such as `/dev/dri/by-path/pci-0000:00:02.0-render`), a CUDA device index for `nvenc` (`1`). Ignored, with a WARN, for `videotoolbox` and `none` |
 | `--tmdb-api-key <key>` | `JF_TMDB_API_KEY` | `tmdb_api_key` | *(none)* | Optional TMDB API key for online movie/show metadata lookups |
@@ -252,7 +255,8 @@ app_data/
 ├── posters/             # Downloaded/uploaded item posters & backdrops
 ├── thumbs/              # Auto-extracted video frame thumbnails
 ├── transcodes/          # HLS segment directories (idle sessions stopped, size capped)
-└── plugins/             # Local plugin directories (plugin.json)
+├── plugins/             # Installed plugins, one folder each (plugin.json + program)
+└── plugin-data/         # Each plugin's private cache and state
 ```
 
 ### Deleting media
@@ -272,6 +276,26 @@ Sidecar files are the files next to a media file named `<name>.<anything>` or `<
 
 ---
 
+## Plugins
+
+jellyfin-rust plugins are separate programs that the server starts, sandboxes and talks to over
+stdin/stdout (JSON-RPC, one message per line), so they can be written in any language. A
+`plugin.json` next to the program describes the plugin and its settings; Dashboard → Plugins
+lists the plugins and shows their settings forms.
+
+**Jellyfin's .NET plugins do not load** — TheTVDB, Jellyfin Enhanced, Intro Skipper, Trakt and the
+rest are .NET assemblies for Jellyfin's own server. TheTVDB has been rewritten as a jellyfin-rust
+plugin and ships with the server ([plugins/tvdb](plugins/tvdb/README.md): it needs your own
+TheTVDB API key); the others are not available.
+
+- Install a plugin: copy its folder to `appData/plugins/<name>/` and restart the server.
+- [docs/plugins/README.md](docs/plugins/README.md): what plugins can do, installing, managing,
+  the sandbox, troubleshooting.
+- [docs/plugins/writing-a-plugin.md](docs/plugins/writing-a-plugin.md): build a plugin in Python or
+  Rust; [docs/plugins/protocol.md](docs/plugins/protocol.md): the protocol and manifest reference.
+
+---
+
 ## Workspace Crates
 
 | Crate | Purpose |
@@ -285,6 +309,9 @@ Sidecar files are the files next to a media file named `<name>.<anything>` or `<
 | `crates/jf-library` | Symlink-safe media library scanner respecting `.ignore` rules and item locks |
 | `crates/jf-import` | One-shot importer from an upstream Jellyfin 10.11+ data folder (`jf-server import-jellyfin`) |
 | `crates/jf-api` | Axum REST + WebSocket routers, RBAC & security headers, SyncPlay, Scheduled Tasks, DLNA, Plugins |
+| `crates/jf-plugin-sdk` | Plugin protocol types, serve loop and test harness for writing plugins in Rust (MIT OR Apache-2.0) |
+| `crates/jf-plugins` | Plugin discovery, sandboxed launcher and supervising host |
+| `plugins/example-rust`, `plugins/example-python` | Example plugins used by the tutorial |
 | `crates/jf-server` | CLI server binary serving API + Rust WASM frontend |
 | `crates/jf-web` | Pure-Rust Yew WASM SPA frontend |
 
