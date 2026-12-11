@@ -145,6 +145,7 @@ pub(crate) async fn import_users(
             created_at: Utc::now().to_rfc3339(),
             last_login_date: u.last_login.clone(),
             last_activity_date: u.last_activity.clone(),
+            display_missing_episodes: false,
         };
         if !dry_run && !db.insert_user(&row).await? {
             row.id = new_id();

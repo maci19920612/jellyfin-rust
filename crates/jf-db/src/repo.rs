@@ -101,8 +101,8 @@ impl Db {
         let res = sqlx::query(
             "INSERT OR IGNORE INTO users (id, name, password_hash, is_admin, is_disabled,
                 is_hidden, enable_all_folders, enabled_folders, max_parental_rating, created_at,
-                last_login_date, last_activity_date)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                last_login_date, last_activity_date, display_missing_episodes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(normalize_id(&user.id))
         .bind(&user.name)
@@ -116,6 +116,7 @@ impl Db {
         .bind(&user.created_at)
         .bind(&user.last_login_date)
         .bind(&user.last_activity_date)
+        .bind(user.display_missing_episodes)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
@@ -1508,6 +1509,7 @@ mod tests {
             created_at: "2024-01-01T00:00:00+00:00".into(),
             last_login_date: Some("2024-02-01T00:00:00+00:00".into()),
             last_activity_date: None,
+            display_missing_episodes: true,
         };
         assert!(db.insert_user(&user).await.unwrap());
         let stored = db.get_user_by_id(&user.id).await.unwrap().unwrap();
@@ -1516,6 +1518,7 @@ mod tests {
         assert_eq!(stored.enabled_folder_ids(), vec!["lib1"]);
         assert_eq!(stored.max_parental_rating, Some(13));
         assert_eq!(stored.last_login_date, user.last_login_date);
+        assert!(stored.display_missing_episodes);
 
         user.name = "other".into();
         assert!(!db.insert_user(&user).await.unwrap());
