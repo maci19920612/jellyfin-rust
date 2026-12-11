@@ -296,6 +296,12 @@ impl ItemLocks {
         if self.is_field_locked("Cast") {
             target.people_json = original.people_json.clone();
         }
+        if self.is_field_locked("Tags") {
+            target.tags_json = original.tags_json.clone();
+        }
+        if self.is_field_locked("ProductionLocations") {
+            target.production_locations_json = original.production_locations_json.clone();
+        }
         if self.is_field_locked("OfficialRating") {
             target.official_rating = original.official_rating.clone();
         }
@@ -307,6 +313,14 @@ impl ItemLocks {
             target.production_year = original.production_year;
             target.premiere_date = original.premiere_date.clone();
             target.community_rating = original.community_rating;
+            target.tagline = original.tagline.clone();
+            target.status = original.status.clone();
+            target.air_days_json = original.air_days_json.clone();
+            target.air_time = original.air_time.clone();
+            target.end_date = original.end_date.clone();
+            target.airs_before_season_number = original.airs_before_season_number;
+            target.airs_before_episode_number = original.airs_before_episode_number;
+            target.airs_after_season_number = original.airs_after_season_number;
         }
     }
 }

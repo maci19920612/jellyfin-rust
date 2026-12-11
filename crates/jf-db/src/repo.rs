@@ -1544,6 +1544,55 @@ mod tests {
     }
 
     #[test]
+    fn restore_locked_covers_provider_fields() {
+        let mut original = sample_item("a1", "lib");
+        original.tags_json = r#"["Mine"]"#.into();
+        original.production_locations_json = r#"["Here"]"#.into();
+        original.tagline = Some("Own tagline".into());
+        original.status = Some("Ended".into());
+        original.air_days_json = r#"["Monday"]"#.into();
+        original.air_time = Some("20:00".into());
+        original.end_date = Some("2010-01-01".into());
+        original.airs_before_season_number = Some(2);
+        original.airs_before_episode_number = Some(3);
+        original.airs_after_season_number = Some(1);
+        let changed = |o: &ItemRow| ItemRow {
+            tags_json: r#"["Theirs"]"#.into(),
+            production_locations_json: r#"["There"]"#.into(),
+            tagline: Some("Their tagline".into()),
+            status: Some("Continuing".into()),
+            air_days_json: r#"["Friday"]"#.into(),
+            air_time: Some("21:00".into()),
+            end_date: None,
+            airs_before_season_number: None,
+            airs_before_episode_number: None,
+            airs_after_season_number: None,
+            ..o.clone()
+        };
+
+        let fields = ItemLocks { is_locked: false, locked_fields: vec!["Tags".into(), "ProductionLocations".into()] };
+        let mut target = changed(&original);
+        fields.restore_locked(&mut target, &original);
+        assert_eq!(target.tags_json, original.tags_json);
+        assert_eq!(target.production_locations_json, original.production_locations_json);
+        assert_eq!(target.tagline.as_deref(), Some("Their tagline"));
+
+        let item = ItemLocks { is_locked: true, locked_fields: vec![] };
+        let mut target = changed(&original);
+        item.restore_locked(&mut target, &original);
+        assert_eq!(target.tags_json, original.tags_json);
+        assert_eq!(target.production_locations_json, original.production_locations_json);
+        assert_eq!(target.tagline, original.tagline);
+        assert_eq!(target.status, original.status);
+        assert_eq!(target.air_days_json, original.air_days_json);
+        assert_eq!(target.air_time, original.air_time);
+        assert_eq!(target.end_date, original.end_date);
+        assert_eq!(target.airs_before_season_number, Some(2));
+        assert_eq!(target.airs_before_episode_number, Some(3));
+        assert_eq!(target.airs_after_season_number, Some(1));
+    }
+
+    #[test]
     fn restore_locked_item_lock_keeps_runtime_unlocked() {
         let original = sample_item("a1", "lib");
         let mut target = changed(&original);
