@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Builds the Docker image and writes a release bundle that can be copied to a Docker host:
+#   release-v<version>/jellyfin-rust-v<version>.tar.gz  the saved image
+#   release-v<version>/import-and-start.sh              loads the image and starts docker compose
+#   release-v<version>/docker-compose.yml               this checkout's compose file, without build:
+# The image name and version come from the image: line in docker-compose.yml.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_DIR"
+
+PLATFORM="linux/amd64"
+OUT_DIR=""
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options]
+
+Builds the Jellyfin Rust Docker image and writes a release bundle with the saved image,
+import-and-start.sh and docker-compose.yml.
+
+Options:
+  --platform <platform>  Platform to build the image for [default: linux/amd64]
+  --out <dir>            Bundle folder [default: release-v<version>]
+  -h, --help             Show this help message
+
+Only the three bundle files are replaced; anything else in the folder (such as the
+app_data a running bundle keeps there) is left alone.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --platform)
+      PLATFORM="$2"
+      shift 2
+      ;;
+    --out)
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+COMPOSE_FILE="${ROOT_DIR}/docker-compose.yml"
+IMPORT_TEMPLATE="${ROOT_DIR}/packaging/import-and-start.sh"
+
+IMAGE="$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' "$COMPOSE_FILE" | head -n 1 | sed 's/[[:space:]]*#.*$//; s/["'\'']//g; s/[[:space:]]*$//')"
+case "$IMAGE" in
+  *:*) ;;
+  *)
+    echo "Error: docker-compose.yml must name a tagged image (image: name:tag), found '${IMAGE}'." >&2
+    exit 1
+    ;;
+esac
+TAG="${IMAGE##*:}"
+VERSION="${TAG#v}"
+OUT_DIR="${OUT_DIR:-${ROOT_DIR}/release-v${VERSION}}"
+ARCHIVE_NAME="jellyfin-rust-v${VERSION}.tar.gz"
+
+TMP_FILES=()
+cleanup() {
+  if [ ${#TMP_FILES[@]} -gt 0 ]; then
+    rm -f "${TMP_FILES[@]}"
+  fi
+}
+trap cleanup EXIT
+
+echo "==> Building ${IMAGE} for ${PLATFORM} ..."
+docker build --platform "$PLATFORM" -t "$IMAGE" "$ROOT_DIR"
+
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+
+# Each file is written next to its final name and moved into place, so a failed run leaves the
+# previous bundle's files whole.
+ARCHIVE_TMP="${OUT_DIR}/.${ARCHIVE_NAME}.tmp"
+IMPORT_TMP="${OUT_DIR}/.import-and-start.sh.tmp"
+COMPOSE_TMP="${OUT_DIR}/.docker-compose.yml.tmp"
+TMP_FILES=("$ARCHIVE_TMP" "$IMPORT_TMP" "$COMPOSE_TMP")
+
+echo "==> Saving ${IMAGE} to ${OUT_DIR}/${ARCHIVE_NAME} ..."
+docker save "$IMAGE" | gzip > "$ARCHIVE_TMP"
+
+echo "==> Copying import-and-start.sh ..."
+sed -e "s|@VERSION@|${VERSION}|g" -e "s|@IMAGE@|${IMAGE}|g" "$IMPORT_TEMPLATE" > "$IMPORT_TMP"
+chmod +x "$IMPORT_TMP"
+
+# The bundle carries no source to build from, so drop the service's build: section and let
+# compose run the loaded image.
+echo "==> Copying docker-compose.yml without its build: section ..."
+awk '
+  /^[[:space:]]*build:([[:space:]]|$)/ { match($0, /^[[:space:]]*/); indent = RLENGTH; skip = 1; next }
+  skip {
+    match($0, /^[[:space:]]*/)
+    if (RLENGTH > indent && $0 !~ /^[[:space:]]*$/) next
+    skip = 0
+  }
+  { print }
+' "$COMPOSE_FILE" > "$COMPOSE_TMP"
+if grep -q '^[[:space:]]*build:' "$COMPOSE_TMP"; then
+  echo "Error: could not remove the build: section from docker-compose.yml." >&2
+  exit 1
+fi
+docker compose -f "$COMPOSE_TMP" config --quiet
+
+mv -f "$ARCHIVE_TMP" "${OUT_DIR}/${ARCHIVE_NAME}"
+mv -f "$IMPORT_TMP" "${OUT_DIR}/import-and-start.sh"
+mv -f "$COMPOSE_TMP" "${OUT_DIR}/docker-compose.yml"
+TMP_FILES=()
+
+echo "==> Release bundle ready in ${OUT_DIR}:"
+ls -lh "${OUT_DIR}/${ARCHIVE_NAME}" "${OUT_DIR}/import-and-start.sh" "${OUT_DIR}/docker-compose.yml"
+echo "Copy the folder to the Docker host and run ./import-and-start.sh --media <path> there."
