@@ -96,7 +96,12 @@ pub async fn refresh_item(state: &AppState, item_id: &str, opts: RefreshOptions)
     locks.restore_locked(&mut item, &original);
     item.date_modified = Utc::now().to_rfc3339();
     state.db.upsert_item(&item).await?;
-    let ids: Vec<_> = cast.unwrap_or_default().into_iter().map(|p| p.provider_ids).collect();
+    // The provider's ids belong to its cast, by position: a locked cast was kept instead.
+    let ids: Vec<_> = if locks.is_field_locked("Cast") {
+        Vec::new()
+    } else {
+        cast.unwrap_or_default().into_iter().map(|p| p.provider_ids).collect()
+    };
     state.db.link_item_people(&item, &ids).await?;
 
     if item.item_type == "Series" {
