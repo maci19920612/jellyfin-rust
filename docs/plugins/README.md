@@ -62,6 +62,22 @@ dir>/plugins` by default, `/usr/lib/jellyfin-rust/plugins` in the Docker image, 
 disabled. To update one, install the newer version into `appData/plugins`: when both directories
 hold a plugin with the same `id`, the copy in `appData/plugins` is used.
 
+A bundled plugin starts **Disabled** the first time the server finds it, so it does not run or
+reach the network until an admin turns it on:
+
+1. Open **Dashboard → Plugins** and press **Enable** on the plugin's card. The plugin starts right
+   away; no restart is needed.
+2. If the card then shows *Not configured*, open **Settings**, fill them in and save. Enable the
+   plugin before you enter an API key: only a running plugin can check the key before it is saved.
+
+The server remembers the choice: an enabled plugin stays enabled across restarts and upgrades, and
+**Disable** turns it off again. Without the web UI, an admin's access token or an API key
+(**Dashboard → API Keys**) can do the same; `GET /Plugins` lists each plugin's `Id` and `Version`:
+
+```sh
+curl -X POST -H "X-Emby-Token: <API key>" http://<server>:8096/Plugins/<Id>/<Version>/Enable
+```
+
 ## Managing plugins
 
 Dashboard → Plugins lists every plugin with its status:
@@ -70,7 +86,7 @@ Dashboard → Plugins lists every plugin with its status:
 | --- | --- |
 | Active | Running and ready. |
 | Not configured | Running, but the plugin says it cannot work yet; its message says why (for example "API key missing"). Open Settings. |
-| Disabled | Turned off by an admin. Its settings are kept. |
+| Disabled | Turned off by an admin, or a bundled plugin nobody has enabled yet. Its settings are kept. Press Enable to start it. |
 | Malfunctioned | Its manifest is invalid, it could not be started, or it crashed three times within ten minutes. The card shows the reason and the plugin's last output. Fix the cause and press Enable. |
 | Missing | It was installed before, but its folder is gone. Its settings are kept in case it comes back. |
 

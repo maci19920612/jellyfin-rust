@@ -191,7 +191,11 @@ async fn setup(server: &Server, fake: &support::FakeTvdb) -> (Api, String) {
     let api = Api { http, base: base.clone(), token: auth["AccessToken"].as_str().unwrap().to_owned() };
     let user_id = auth["User"]["Id"].as_str().unwrap().to_owned();
 
-    // The plugin answers `initialize` shortly after the server starts.
+    // A bundled plugin waits for an admin to enable it, then answers `initialize` shortly after.
+    let plugins = api.get("/Plugins").await;
+    let listed = plugins.as_array().unwrap().iter().find(|p| p["Name"] == "TheTVDB").expect("bundled plugin listed").clone();
+    assert_eq!(listed["Status"], "Disabled", "bundled plugins start disabled: {listed}");
+    api.post(&format!("/Plugins/{PLUGIN_ID}/{}/Enable", listed["Version"].as_str().unwrap()), json!({})).await;
     let tvdb = until("the plugin to start", || async {
         let plugins = api.get("/Plugins").await;
         let tvdb = plugins.as_array().unwrap().iter().find(|p| p["Name"] == "TheTVDB").expect("bundled plugin listed").clone();

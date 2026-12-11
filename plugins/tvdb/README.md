@@ -6,7 +6,21 @@ Jellyfin's [TheTVDB plugin](https://github.com/jellyfin/jellyfin-plugin-tvdb) (v
 .NET code cannot run in jellyfin-rust.
 
 The plugin ships with the server (`start.sh` and the Docker image install it as a bundled plugin),
-so there is nothing to install. It stays **Not configured** until it has an API key.
+so there is nothing to install. It starts **Disabled**: it does not run or contact TheTVDB until
+you turn it on, and then it stays **Not configured** until it has an API key.
+
+## Turning it on
+
+1. Get a TheTVDB API key (below).
+2. In jellyfin-rust, open **Dashboard → Plugins** and press **Enable** on the **TheTVDB** card.
+   The plugin starts right away (no restart needed) and the card shows **Not configured**.
+3. On the same card, open **Settings**, paste the key (and the PIN, if you were given one) and
+   save. The plugin checks the key with TheTVDB before saving; a key TheTVDB refuses is not saved.
+4. Enable TheTVDB for a library: **Dashboard → Libraries → (library) → Metadata downloaders /
+   Image fetchers**. For TV libraries an active TheTVDB comes first by default.
+
+The server remembers that you enabled it, across restarts and upgrades. **Disable** on the card
+turns it off again; its settings are kept.
 
 ## Getting a TheTVDB API key
 
@@ -15,12 +29,6 @@ TheTVDB's API needs a key of your own; the plugin has none built in.
 1. Create an account at [thetvdb.com](https://thetvdb.com) and sign in.
 2. Open your account's API access page and create a key. Read TheTVDB's terms there; some keys
    come with a **subscriber PIN**.
-3. In jellyfin-rust, open **Dashboard → Plugins → TheTVDB → Settings**, paste the key (and the
-   PIN, if you were given one) and save. The plugin checks the key with TheTVDB before saving; a
-   key TheTVDB refuses is not saved.
-
-Then enable TheTVDB for a library: **Dashboard → Libraries → (library) → Metadata downloaders /
-Image fetchers**. For TV libraries an active TheTVDB comes first by default.
 
 ## What it does
 
