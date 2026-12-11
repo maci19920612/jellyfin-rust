@@ -11,3 +11,4 @@ media
 *.db
 *.db-shm
 *.db-wal
+release-*
