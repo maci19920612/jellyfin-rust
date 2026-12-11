@@ -717,4 +717,33 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn release_named_episodes_fall_back_to_episode_numbers() {
+        let db = connect_in_memory().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-episode-names-{}", new_id()));
+        let season = dir.join("Show Name").join("Season 03");
+        std::fs::create_dir_all(&season).unwrap();
+        let files = [
+            ("Show.Name.S03E02.480p.x264-GROUP.mkv", "Episode 2"),
+            ("Show.Name.S03E07.PL.AMZN.WEB-DL.H264-GROUP.mkv", "Episode 7"),
+            ("Show.Name.S03E08.The.Pilot.1080p.WEB-DL.mkv", "The Pilot"),
+        ];
+        for (file, _) in &files {
+            std::fs::write(season.join(file), b"dummy").unwrap();
+        }
+
+        let lib = db
+            .create_library("Shows", "tvshows", &[dir.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &lib).await.unwrap();
+
+        for (file, expected) in &files {
+            let path = season.join(file).to_string_lossy().to_string();
+            let item = db.get_item_by_path(&path).await.unwrap().unwrap();
+            assert_eq!(item.name, *expected, "file={file}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
