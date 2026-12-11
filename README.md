@@ -74,6 +74,19 @@ To stop the container:
 docker compose down
 ```
 
+#### Release bundle for another Docker host
+
+`build-release.sh` builds the image (for `linux/amd64` by default; `--platform linux/arm64` for ARM hosts) and writes a folder you can copy to a Docker host that has no source checkout:
+
+```bash
+./build-release.sh
+# release-v12.4/jellyfin-rust-v12.4.tar.gz   the saved image
+# release-v12.4/import-and-start.sh          loads the image and runs docker compose up -d
+# release-v12.4/docker-compose.yml           this docker-compose.yml without its build: section
+```
+
+The version and image name come from the `image:` line in `docker-compose.yml`. Rebuilding replaces only those three files. On the host, run `./import-and-start.sh --media /path/to/your/media` from the copied folder; `--help` lists the options. It keeps `app_data` next to itself unless you pass `--app-data`. Building for another platform runs under emulation and takes noticeably longer.
+
 ### Option 2: `start.sh` Helper Script (Local Native)
 
 `start.sh` builds the WASM frontend, the release `jf-server` binary and the bundled TheTVDB plugin (staged in `target/release/bundled-plugins` and passed as `--bundled-plugins-dir`), validates that `appData` and `media` do not overlap, and starts the server on port `8096` by default:
