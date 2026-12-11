@@ -1,17 +1,23 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
+use jf_auth::stream_token::StreamScope;
 use jf_db::{Db, ItemAccess, ItemRow, UserRow};
 use jf_media::{HwAccel, TranscodeLimits, TranscodeManager};
 use serde_json::json;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::error::ApiError;
 use crate::syncplay::SyncPlayManager;
 use crate::tasks::TaskManager;
 use crate::ws::WsHub;
+
+/// The data dir's folders of artwork the server downloads. Only these: the data dir also holds
+/// the database, which artwork symlinked out of the media dir must not reach.
+const SERVER_IMAGE_DIRS: [&str; 3] = ["posters", "backdrops", "people"];
 
 #[derive(Clone)]
 pub struct AppState {
@@ -35,6 +41,9 @@ pub struct AppState {
     pub image_fetcher: Arc<dyn crate::net::ImageFetcher>,
     /// Image URLs recently offered to admins in the image picker, the only ones it downloads.
     pub offered_images: Arc<crate::routes::remote::OfferedImages>,
+    /// Signs and verifies stream tokens (see `jf_auth::stream_token`). Random per process
+    /// unless set with [`Self::with_stream_token_secret`].
+    pub stream_token_secret: Arc<[u8]>,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -84,6 +93,7 @@ impl AppState {
             login_limiter: Arc::new(jf_auth::LoginLimiter::default()),
             trusted_proxies: Default::default(),
             setup_token: None,
+            stream_token_secret: Arc::from(jf_auth::stream_token::generate_secret()),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -130,9 +140,20 @@ impl AppState {
         self
     }
 
+    /// Uses the server's stored secret, so stream tokens outlive a restart.
+    pub fn with_stream_token_secret(mut self, secret: [u8; 32]) -> Self {
+        self.stream_token_secret = Arc::from(secret);
+        self
+    }
+
     pub fn with_media_dir(mut self, media_dir: PathBuf) -> Self {
         self.media_dir = media_dir;
         self
+    }
+
+    /// A stream token for `user_id` and `scope` that lasts `ttl`.
+    pub fn mint_stream_token(&self, user_id: &str, scope: &StreamScope, ttl: Duration) -> String {
+        jf_auth::stream_token::mint(&self.stream_token_secret, user_id, scope, ttl)
     }
 
     /// The item if `user` may see it. A hidden item is `NotFound`, the same as a
@@ -197,12 +218,62 @@ impl AppState {
             if !canon_anc.starts_with(&media_root) {
                 return Err(crate::error::ApiError::Forbidden);
             }
-            candidate.to_path_buf()
+            // Stored canonical too: the ancestor resolved, then the components still missing.
+            let missing = candidate
+                .strip_prefix(cur)
+                .map_err(|_| crate::error::ApiError::Forbidden)?;
+            canon_anc.join(missing)
         };
         if !resolved.starts_with(&media_root) {
             return Err(crate::error::ApiError::Forbidden);
         }
         Ok(resolved)
+    }
+
+    /// The canonical path of the media file `raw` names (an item's file, or a subtitle or
+    /// artwork next to it), which the caller opens instead of `raw`. A file that resolves
+    /// outside the media dir or into the server's data dir, such as one swapped for a symlink
+    /// pointing there, is logged and `NotFound`, the same as a missing one.
+    ///
+    /// A component of the returned path can still be swapped for a symlink between this check
+    /// and the caller's open. That window is accepted: closing it would take opening every
+    /// component without following symlinks.
+    pub fn resolve_media_file(&self, raw: &str) -> Result<PathBuf, ApiError> {
+        self.resolve_inside(raw, &[])
+    }
+
+    /// [`Self::resolve_media_file`] for an image the server serves, which may also be artwork
+    /// the server downloaded into one of its image dirs.
+    pub fn resolve_image_file(&self, raw: &str) -> Result<PathBuf, ApiError> {
+        self.resolve_inside(raw, &SERVER_IMAGE_DIRS.map(|dir| self.data_dir.join(dir)))
+    }
+
+    /// `raw` canonicalized, if it lies in the media dir but not in a data dir the media dir
+    /// holds (as $HOME can), or in one of `data_subdirs`. A media dir inside the data dir needs
+    /// no such exclusion: the rest of the data dir is outside it. The dirs are canonicalized on
+    /// each call; one that doesn't exist contains nothing, so a missing media dir allows nothing.
+    fn resolve_inside(&self, raw: &str, data_subdirs: &[PathBuf]) -> Result<PathBuf, ApiError> {
+        let not_found = || ApiError::NotFound("Media file not found".to_string());
+        let canonical = std::fs::canonicalize(raw).map_err(|_| not_found())?;
+        let media = std::fs::canonicalize(&self.media_dir).ok();
+        let data = std::fs::canonicalize(&self.data_dir).ok();
+        let in_media = media.as_ref().is_some_and(|m| canonical.starts_with(m));
+        let in_held_data = data.as_ref().is_some_and(|d| {
+            canonical.starts_with(d) && !media.as_ref().is_some_and(|m| m.starts_with(d))
+        });
+        let within =
+            |dir: &Path| std::fs::canonicalize(dir).is_ok_and(|d| canonical.starts_with(d));
+        let allowed =
+            (in_media && !in_held_data) || data_subdirs.iter().any(|dir| within(dir));
+        if !allowed {
+            warn!(
+                path = raw,
+                resolved = %canonical.display(),
+                "refused to open a file that resolves outside the media dir or into the data dir"
+            );
+            return Err(not_found());
+        }
+        Ok(canonical)
     }
 
     pub fn trigger_library_scan(&self) -> bool {
@@ -217,7 +288,7 @@ impl AppState {
         let flag = self.scan_in_progress.clone();
         tokio::spawn(async move {
             info!("starting background library scan");
-            match jf_library::scan_all_libraries(&state.db).await {
+            match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                 Ok(summary) => {
                     let thumbs =
                         crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
@@ -269,11 +340,14 @@ impl AppState {
             if let Some(ref lid) = library_id {
                 if let Ok(libs) = state.db.list_libraries().await
                     && let Some(lib) = libs.into_iter().find(|l| l.id == *lid)
-                    && let Err(e) = jf_library::scan_library(&state.db, &lib).await
+                    && let Err(e) =
+                        jf_library::scan_library(&state.db, &lib, &state.media_dir).await
                 {
                     error!(error = %e, library = %lib.name, "library scan before metadata refresh failed");
                 }
-            } else if let Err(e) = jf_library::scan_all_libraries(&state.db).await {
+            } else if let Err(e) =
+                jf_library::scan_all_libraries(&state.db, &state.media_dir).await
+            {
                 error!(error = %e, "library scan before metadata refresh failed");
             }
 
@@ -365,13 +439,16 @@ impl AppState {
             }
             let started = Utc::now().to_rfc3339();
             let err = match id.as_str() {
-                "RefreshLibrary" => match jf_library::scan_all_libraries(&state.db).await {
-                    Ok(_) => {
-                        crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
-                        None
+                "RefreshLibrary" => {
+                    match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
+                        Ok(_) => {
+                            crate::routes::metadata::pregenerate_missing_thumbnails(&state, None)
+                                .await;
+                            None
+                        }
+                        Err(e) => Some(e.to_string()),
                     }
-                    Err(e) => Some(e.to_string()),
-                },
+                }
                 "CleanTranscodeDirectory" => {
                     state.transcode.cleanup_all().await;
                     None

@@ -6,7 +6,7 @@ use jf_api::{build_router, AppState};
 use serde_json::json;
 use tower::ServiceExt;
 
-use common::{ffmpeg_bin, generate_mkv_fixture, mk_item_row, write_test_bmp, TestHarness};
+use common::{ffmpeg_bin, generate_mkv_fixture, mk_item_row, write_test_bmp, ScratchDir, TestHarness};
 
 #[tokio::test]
 async fn startup_wizard_branding_and_system_endpoints() {
@@ -143,8 +143,8 @@ async fn users_auth_api_keys_devices_and_display_prefs() {
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // API Keys CRUD + auth using API key
-    let (st, _) = h
+    // API Keys CRUD + auth using API key (the full key is only in the create response)
+    let (st, created) = h
         .json_req(
             Method::POST,
             "/Auth/Keys?app=IntegrationTest",
@@ -152,13 +152,14 @@ async fn users_auth_api_keys_devices_and_display_prefs() {
             None,
         )
         .await;
-    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(st, StatusCode::OK);
+    let api_key = created["AccessToken"].as_str().unwrap().to_string();
 
     let (st, keys) = h
         .json_req(Method::GET, "/Auth/Keys", Some(&admin_token), None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    let api_key = keys["Items"][0]["AccessToken"].as_str().unwrap().to_string();
+    assert_eq!(keys["Items"][0]["AppName"], "IntegrationTest");
 
     // Authenticate an admin endpoint with the generated API key
     let (st, _) = h
@@ -226,11 +227,12 @@ async fn users_auth_api_keys_devices_and_display_prefs() {
 
 #[tokio::test]
 async fn library_scan_metadata_thumbnails_subtitles_and_native_transcode_e2e() {
-    let h = TestHarness::new("media_e2e").await;
+    let media = ScratchDir::new("media_e2e");
+    let h = TestHarness::new_with_media("media_e2e", media.path().to_path_buf()).await;
     let (token, user_id) = h.complete_setup_and_login().await;
 
     // Build media directory: TV Show + Season + Episode MKV (H.264 + EAC3 5.1 + SubRip)
-    let media_root = h.tmp_dir.join("media");
+    let media_root = media.path();
     let ep_dir = media_root.join("The Boys").join("Season 05");
     std::fs::create_dir_all(&ep_dir).unwrap();
     let ep_path = ep_dir.join("The Boys S05E05 One-Shots.mkv");
@@ -270,7 +272,9 @@ async fn library_scan_metadata_thumbnails_subtitles_and_native_transcode_e2e() {
     assert_eq!(st, StatusCode::NO_CONTENT);
 
     // Run scanner synchronously for deterministic test assertions
-    let summary = jf_library::scan_all_libraries(&h.state.db).await.unwrap();
+    let summary = jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+        .await
+        .unwrap();
     assert_eq!(summary.libraries_scanned, 1);
     assert_eq!(summary.items_upserted, 1); // 1 Episode (+ parent Series & Season containers)
 
@@ -607,7 +611,8 @@ async fn playlists_collections_syncplay_livetv_dlna_plugins_and_tasks() {
     assert_eq!(st, StatusCode::NO_CONTENT);
 
     // Live TV (M3U tuner + channels + timers)
-    let m3u_path = h.tmp_dir.join("channels.m3u");
+    let media = ScratchDir::new("extended");
+    let m3u_path = media.path().join("channels.m3u");
     std::fs::write(
         &m3u_path,
         "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch1\" tvg-chno=\"101\",News HD\nhttp://example.invalid/live/ch1.m3u8\n",
@@ -1050,7 +1055,8 @@ async fn image_etag_304_and_invalidation_on_change_e2e() {
     let movie = mk_item_row("movie1", &lib.id, "Movie", "ETag Movie");
     h.state.db.upsert_item(&movie).await.unwrap();
 
-    let img_path = h.tmp_dir.join("poster.jpg");
+    let media = ScratchDir::new("image_etag");
+    let img_path = media.path().join("poster.jpg");
     std::fs::write(&img_path, b"fake-jpeg-v1").unwrap();
     h.state
         .db
@@ -1266,7 +1272,8 @@ async fn image_resize_and_disk_cache_e2e() {
     h.state.db.upsert_item(&movie).await.unwrap();
 
     // Create a large 1200x800 BMP poster
-    let src_path = h.tmp_dir.join("big_poster.bmp");
+    let media = ScratchDir::new("img_resize");
+    let src_path = media.path().join("big_poster.bmp");
     write_test_bmp(&src_path, 1200, 800);
     let orig_len = std::fs::metadata(&src_path).unwrap().len() as usize;
     h.state
@@ -1535,11 +1542,11 @@ async fn security_hardening_e2e() {
 
 #[tokio::test]
 async fn safari_and_ios_hls_api_key_chain_and_byte_ranges_e2e() {
-    let h = TestHarness::new("safari_hls_chain").await;
+    let media = ScratchDir::new("safari_hls_chain");
+    let h = TestHarness::new_with_media("safari_hls_chain", media.path().to_path_buf()).await;
     let (token, _) = h.complete_setup_and_login().await;
 
-    let media_dir = h.tmp_dir.join("media");
-    std::fs::create_dir_all(&media_dir).unwrap();
+    let media_dir = media.path();
     let mkv_path = media_dir.join("Safari Test (2024).mkv");
     let st = std::process::Command::new(ffmpeg_bin())
         .args([
@@ -1593,8 +1600,8 @@ async fn safari_and_ios_hls_api_key_chain_and_byte_ranges_e2e() {
         .expect("child playlist URI missing")
         .to_string();
     assert!(
-        child_url.contains(&format!("api_key={token}")),
-        "master.m3u8 must forward api_key to main.m3u8, got: {child_url}"
+        child_url.contains("stream_token=") && !child_url.contains(&token),
+        "master.m3u8 must pass a stream token, not the session, to main.m3u8, got: {child_url}"
     );
 
     // 2. AVPlayer follows child playlist URI with NO Authorization header
@@ -1613,8 +1620,8 @@ async fn safari_and_ios_hls_api_key_chain_and_byte_ranges_e2e() {
         .expect("segment URI missing")
         .to_string();
     assert!(
-        seg_uri.contains(&format!("?api_key={token}")),
-        "main.m3u8 must append api_key to every .ts segment, got: {seg_uri}"
+        seg_uri.contains("?stream_token=") && !seg_uri.contains(&token),
+        "main.m3u8 must append a stream token to every .ts segment, got: {seg_uri}"
     );
 
     // 3. AVPlayer fetches .ts segment with Range header and NO Authorization header

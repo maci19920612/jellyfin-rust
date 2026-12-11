@@ -151,7 +151,7 @@ pub fn remote_image_picker(props: &ImagePickerProps) -> Html {
                                                         saving.set(false);
                                                     });
                                                 })}>
-                                                <img src={api::remote_image_src(&props.auth.token, &image.url)} alt="" loading="lazy" />
+                                                <img src={api::remote_image_src(props.auth.image_token.as_deref(), &image.url)} alt="" loading="lazy" />
                                                 <span class="jf-picker-meta">{caption}</span>
                                             </button>
                                         }

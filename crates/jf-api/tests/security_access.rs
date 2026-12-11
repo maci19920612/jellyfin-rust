@@ -4,7 +4,7 @@ use axum::body::Body;
 use http::{Method, Request, StatusCode};
 use serde_json::{json, Value};
 
-use common::{mk_item_row, TestHarness};
+use common::{mk_item_row, ScratchDir, TestHarness};
 
 async fn make_user(h: &TestHarness, tok: &str, name: &str) -> String {
     let (st, user) = h
@@ -293,6 +293,8 @@ struct Fixture {
     admin_id: String,
     movies: String,
     kids: String,
+    /// The R movie's file, sidecars and poster, outside the server's data dir.
+    _media: ScratchDir,
 }
 
 fn rated(mut row: jf_db::ItemRow, rating: &str) -> jf_db::ItemRow {
@@ -315,8 +317,8 @@ async fn setup_fixture(h: &TestHarness) -> Fixture {
         .await
         .unwrap();
 
-    let media = h.tmp_dir.join("media");
-    std::fs::create_dir_all(&media).unwrap();
+    let media_dir = ScratchDir::new("access_media");
+    let media = media_dir.path();
     let movie_file = media.join("movie.mkv");
     std::fs::write(&movie_file, b"not-really-a-video").unwrap();
     std::fs::write(
@@ -325,7 +327,7 @@ async fn setup_fixture(h: &TestHarness) -> Fixture {
     )
     .unwrap();
     std::fs::write(media.join("movie.lrc"), "[00:01.00]Secret lyric\n").unwrap();
-    let poster = h.tmp_dir.join("poster.jpg");
+    let poster = media.join("poster.jpg");
     std::fs::write(&poster, b"fake-jpeg").unwrap();
 
     let mut movie = rated(mk_item_row(MOVIE, &movies.id, "Movie", "Rated R Movie"), "R");
@@ -367,6 +369,7 @@ async fn setup_fixture(h: &TestHarness) -> Fixture {
         admin_id,
         movies: movies.id,
         kids: kids.id,
+        _media: media_dir,
     }
 }
 

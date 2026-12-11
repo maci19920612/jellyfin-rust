@@ -6,16 +6,18 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::Router;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use http::{header, HeaderMap, StatusCode};
+use jf_auth::stream_token::{StreamScope, IMAGES_TOKEN_TTL};
 use jf_db::{ItemQuery, ItemRow, UserRow};
 use jf_metadata::{TmdbProvider, TvMazeProvider};
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
+use crate::dto::StreamTokenDto;
 use crate::error::ApiError;
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, MediaAuth};
 use crate::state::AppState;
 
 #[derive(Debug, Default, Deserialize)]
@@ -56,6 +58,19 @@ pub fn routes() -> Router<AppState> {
             "/Items/{item_id}/Cast/{person_index}/Image",
             get(get_cast_image),
         )
+        .route("/Auth/ImageToken", post(create_image_token))
+}
+
+/// A token for fetching any image the user may see by URL.
+async fn create_image_token(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Json<StreamTokenDto> {
+    let token = state.mint_stream_token(&auth.user.id, &StreamScope::Images, IMAGES_TOKEN_TTL);
+    Json(StreamTokenDto {
+        stream_token: token,
+        expires_in_seconds: IMAGES_TOKEN_TTL.as_secs(),
+    })
 }
 
 /// Validates that a remote person portrait URL belongs strictly to TMDB or TVMaze image CDNs.
@@ -116,13 +131,14 @@ async fn serve_person_image(
 }
 
 async fn get_cast_image(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path((item_id, person_index)): Path<(String, usize)>,
     headers: HeaderMap,
     Query(q): Query<ImageQuery>,
 ) -> Result<Response, ApiError> {
-    let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    let user = auth.authorize_image(&state, &item_id).await?;
+    let item = state.get_accessible_item(&user, &item_id).await?;
     let people: Vec<jf_metadata::TvMazeCastMember> =
         serde_json::from_str(&item.people_json).unwrap_or_default();
     let person = people
@@ -153,7 +169,8 @@ async fn get_cast_image(
 /// Who wrote an image file the server serves.
 #[derive(Clone, Copy)]
 enum ImageOrigin {
-    /// Library artwork, or a download of the server's own: symlinks are followed.
+    /// Library artwork, or a download of the server's own: opened at its canonical path, which
+    /// must lie in the media dir or the server's image dirs (see `AppState::resolve_image_file`).
     Trusted,
     /// A thumbnail or resized image a media worker wrote: served only as a regular file (see
     /// `jf_media::open_worker_output`).
@@ -284,6 +301,11 @@ async fn serve_file_with_resize_cache(
     req_headers: &HeaderMap,
     q: &ImageQuery,
 ) -> Option<Response> {
+    let src_path = match src_origin {
+        ImageOrigin::Trusted => state.resolve_image_file(&src_path.to_string_lossy()).ok()?,
+        ImageOrigin::Worker => src_path.to_path_buf(),
+    };
+    let src_path = src_path.as_path();
     let (_, src_meta_hash) = file_meta_tag(src_path, src_origin).await?;
     let eff_w = bucket_dimension(q.max_width);
     let eff_h = bucket_dimension(q.max_height);
@@ -343,7 +365,7 @@ async fn serve_file_with_resize_cache(
 
 async fn serve_image(
     state: &AppState,
-    user: &UserRow,
+    auth: &MediaAuth,
     item_id: &str,
     image_type: &str,
     req_headers: &HeaderMap,
@@ -362,9 +384,10 @@ async fn serve_image(
     ) {
         return Err(ApiError::BadRequest("Invalid image type".to_string()));
     }
-    let item = match state.get_accessible_item(user, &norm_id).await {
+    let user = auth.image_user(state, &norm_id).await?;
+    let item = match state.get_accessible_item(&user, &norm_id).await {
         Ok(item) => item,
-        Err(ApiError::NotFound(msg)) => return serve_person_image(state, user, &norm_id, image_type, req_headers, q, msg).await,
+        Err(ApiError::NotFound(msg)) => return serve_person_image(state, &user, &norm_id, image_type, req_headers, q, msg).await,
         Err(e) => return Err(e),
     };
 
@@ -409,8 +432,9 @@ async fn serve_image(
         let thumb_path = state.data_dir.join("thumbs").join(format!("{norm_id}.jpg"));
         if !thumb_path.is_file()
             && let Some(video_path) = resolve_video_path_for_thumb(state, &item).await?
+            && let Ok(video_path) = state.resolve_media_file(&video_path)
         {
-            let _ = jf_media::extract_thumbnail_jpeg(FsPath::new(&video_path), &thumb_path).await;
+            let _ = jf_media::extract_thumbnail_jpeg(&video_path, &thumb_path).await;
         }
         if thumb_path.is_file()
             && let Some(resp) = serve_file_with_resize_cache(
@@ -726,21 +750,21 @@ async fn resolve_video_path_for_thumb(
 }
 
 async fn get_image(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path((item_id, image_type)): Path<(String, String)>,
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &auth.user, &item_id, &image_type, &headers, &q).await
+    serve_image(&state, &auth, &item_id, &image_type, &headers, &q).await
 }
 
 async fn get_image_indexed(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path((item_id, image_type, _index)): Path<(String, String, usize)>,
     Query(q): Query<ImageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    serve_image(&state, &auth.user, &item_id, &image_type, &headers, &q).await
+    serve_image(&state, &auth, &item_id, &image_type, &headers, &q).await
 }

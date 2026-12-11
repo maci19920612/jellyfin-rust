@@ -14,6 +14,5 @@ mod router;
 mod settings;
 
 fn main() {
-    cast::init_cast_framework();
     yew::Renderer::<app::App>::new().render();
 }

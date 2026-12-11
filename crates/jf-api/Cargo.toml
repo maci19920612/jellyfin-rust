@@ -35,4 +35,5 @@ walkdir.workspace = true
 
 [dev-dependencies]
 jf-plugins = { workspace = true, features = ["test-support"] }
+tokio-tungstenite = "0.29"
 tower.workspace = true

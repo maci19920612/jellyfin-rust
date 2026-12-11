@@ -92,12 +92,26 @@ async fn import_jellyfin(cfg: &ServerConfig, import: &ImportArgs) -> anyhow::Res
 
 async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(&cfg.data_dir)?;
+    config::check_media_and_data_dirs(&cfg.media_dir, &cfg.data_dir)?;
     let db_path = cfg.data_dir.join("jellyfin.db");
     let db = jf_db::connect(&db_path).await?;
     let server_id = db
         .get_config("server_id")
         .await?
         .unwrap_or_else(jf_db::new_id);
+
+    // Keys from earlier versions are in plain text and authenticate only once hashed. A failure
+    // stops startup rather than leaving them in the database.
+    let hashed = jf_auth::ensure_api_keys_hashed(&db).await?;
+    if hashed > 0 {
+        info!(count = hashed, "hashed API keys stored in plain text");
+        // The old values stay in freed pages of the file until it is rewritten.
+        if let Err(e) = db.vacuum().await {
+            warn!(error = %e, "could not compact the database; old API keys may remain on disk");
+        }
+    }
+
+    let stream_token_secret = jf_auth::stream_token::load_or_create_secret(&db).await?;
 
     let user_plugins = cfg.data_dir.join("plugins");
     let bundled_plugins = cfg.bundled_plugins_dir();
@@ -171,7 +185,8 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_dlna_enabled(cfg.enable_dlna)
     .with_trusted_proxies(cfg.parsed_trusted_proxies()?)
     .with_transcode_limits(cfg.transcode_limits())
-    .with_setup_token(setup_token);
+    .with_setup_token(setup_token)
+    .with_stream_token_secret(stream_token_secret);
 
     // Stops idle HLS sessions and keeps the transcode directory under its cap until exit.
     state.transcode.spawn_background_reaper();

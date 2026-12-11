@@ -209,8 +209,10 @@ pub(crate) async fn store_person_photo(state: &AppState, person_id: &str, bytes:
 /// Local data: the NFO next to the file, a probe of the file, local images and a thumbnail.
 async fn refresh_local(state: &AppState, item: &mut ItemRow, full_refresh: bool, replace_images: bool) {
     // Re-read local NFO, local artwork, and native FFmpeg probe if item has a file path
-    if let Some(ref path_str) = item.path {
-        let path = FsPath::new(path_str);
+    if let Some(ref path_str) = item.path
+        && let Ok(path) = state.resolve_media_file(path_str)
+    {
+        let path = path.as_path();
         if path.is_file() {
             if let Some(nfo) = path
                 .with_extension("nfo")

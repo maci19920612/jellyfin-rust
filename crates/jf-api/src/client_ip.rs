@@ -364,3 +364,25 @@ mod tests {
         assert!(TrustedProxies::parse("10.0.0.0/x").is_err());
     }
 }
+
+/// The IPv4 address an IPv6 address stands for, if it embeds one: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) and 6to4 (`2002::/16`).
+/// Address guards judge such forms by the IPv4 address inside, since a gateway may deliver them
+/// to it.
+pub(crate) fn embedded_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    use std::net::Ipv4Addr;
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = v6.segments();
+    let octets =
+        |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    let nat64 = s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0);
+    let nat64_local = s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1;
+    let compat = s[..6].iter().all(|&x| x == 0);
+    if nat64 || nat64_local || compat {
+        return Some(octets(s[6], s[7]));
+    }
+    // 6to4 embeds the address in bits 16-47.
+    (s[0] == 0x2002).then(|| octets(s[1], s[2]))
+}

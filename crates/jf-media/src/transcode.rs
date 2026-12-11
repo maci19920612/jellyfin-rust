@@ -43,6 +43,27 @@ pub enum TranscodeError {
     Busy,
     #[error("transcode job failed, start a new play session")]
     JobFailed,
+    #[error("the play session belongs to another item or user")]
+    Denied(SessionDenied),
+}
+
+/// Who asks to use an HLS play session, and for which item.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionRequester<'a> {
+    pub user_id: &'a str,
+    /// The item's canonical (normalized) id. A session only serves the item it was started for.
+    pub item_id: &'a str,
+    /// May use a session another user started, for the same item.
+    pub any_owner: bool,
+}
+
+/// Why a request may not use an existing play session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDenied {
+    /// The session was started for another item.
+    OtherItem,
+    /// The session belongs to another user.
+    OtherUser,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +101,8 @@ struct ActiveTranscode {
     cancel: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     owner_user_id: String,
+    /// The item the session plays, by canonical id.
+    item_id: String,
     /// Session start or last segment request; playlist requests don't count, as a paused
     /// player may keep polling the playlist. The background reaper stops idle sessions.
     last_accessed: Instant,
@@ -95,18 +118,32 @@ struct ActiveTranscode {
 }
 
 impl ActiveTranscode {
-    fn new(dir: PathBuf, owner_user_id: &str) -> Self {
+    fn new(dir: PathBuf, owner_user_id: &str, item_id: &str) -> Self {
         Self {
             dir,
             cancel: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             owner_user_id: owner_user_id.to_string(),
+            item_id: item_id.to_string(),
             last_accessed: Instant::now(),
             client_segment: Arc::new(AtomicU64::new(0)),
             segment_requested: Arc::new(Notify::new()),
             slot: SharedSlot::default(),
             worker: None,
         }
+    }
+
+    /// Whether `who` may use this session: only for its item, and only as its owner unless
+    /// `who.any_owner`. A session without an owner is open to every user.
+    fn admits(&self, who: &SessionRequester<'_>) -> Result<(), SessionDenied> {
+        if self.item_id != who.item_id {
+            return Err(SessionDenied::OtherItem);
+        }
+        if !who.any_owner && !self.owner_user_id.is_empty() && self.owner_user_id != who.user_id
+        {
+            return Err(SessionDenied::OtherUser);
+        }
+        Ok(())
     }
 }
 
@@ -373,6 +410,8 @@ impl TranscodeManager {
         }
     }
 
+    /// [`Self::ensure_hls_session_for`] for a session that is not tied to an item, which
+    /// reuses a running session whoever started it.
     pub async fn ensure_hls_session_for_user(
         &self,
         play_session_id: &str,
@@ -380,6 +419,26 @@ impl TranscodeManager {
         input_path: &Path,
         params: &HlsParams,
     ) -> Result<PathBuf, TranscodeError> {
+        let who = SessionRequester {
+            user_id: owner_user_id,
+            item_id: "",
+            any_owner: true,
+        };
+        self.ensure_hls_session_for(play_session_id, &who, input_path, params)
+            .await
+    }
+
+    /// Starts play session `play_session_id` of `input_path` for `who`, owned by `who.user_id`
+    /// and tied to `who.item_id`, or reuses it if it runs. Reusing a session that `who` may not
+    /// use is [`TranscodeError::Denied`].
+    pub async fn ensure_hls_session_for(
+        &self,
+        play_session_id: &str,
+        who: &SessionRequester<'_>,
+        input_path: &Path,
+        params: &HlsParams,
+    ) -> Result<PathBuf, TranscodeError> {
+        let owner_user_id = who.user_id;
         if !is_valid_session_id(play_session_id) {
             return Err(TranscodeError::SessionNotFound);
         }
@@ -395,6 +454,7 @@ impl TranscodeManager {
             // A playlist request for a running session doesn't refresh `last_accessed`.
             let reuse = match sessions.get(play_session_id) {
                 Some(existing) => {
+                    existing.admits(who).map_err(TranscodeError::Denied)?;
                     if playlist_has_segment(&playlist_path) {
                         return Ok(session_dir);
                     }
@@ -417,7 +477,7 @@ impl TranscodeManager {
                 // Inserted before the slot is taken, so concurrent requests for this
                 // session wait for this job instead of starting their own.
                 std::fs::create_dir_all(&session_dir)?;
-                let active = ActiveTranscode::new(session_dir.clone(), owner_user_id);
+                let active = ActiveTranscode::new(session_dir.clone(), owner_user_id, who.item_id);
                 let handles = (
                     active.cancel.clone(),
                     active.failed.clone(),
@@ -593,19 +653,16 @@ impl TranscodeManager {
         Ok(rx)
     }
 
-    pub async fn is_session_accessible(
+    /// Whether `who` may use play session `play_session_id` (see [`SessionRequester`]). A
+    /// session that doesn't exist yet is allowed: the request may start it.
+    pub async fn check_session_access(
         &self,
         play_session_id: &str,
-        user_id: &str,
-        is_admin: bool,
-    ) -> bool {
-        if is_admin {
-            return true;
-        }
-        let sessions = self.sessions.lock().await;
-        match sessions.get(play_session_id) {
-            Some(active) => active.owner_user_id.is_empty() || active.owner_user_id == user_id,
-            None => true,
+        who: &SessionRequester<'_>,
+    ) -> Result<(), SessionDenied> {
+        match self.sessions.lock().await.get(play_session_id) {
+            Some(active) => active.admits(who),
+            None => Ok(()),
         }
     }
 
@@ -2858,8 +2915,10 @@ mod tests {
         assert!(!dir.join("hls").join("s1").exists());
         for sid in ["s2", "s3"] {
             assert!(has_session(&mgr, sid).await, "{sid} should still run");
-            assert!(mgr.is_session_accessible(sid, "userA", false).await);
-            assert!(!mgr.is_session_accessible(sid, "userB", false).await);
+            let user = |user_id| SessionRequester { user_id, item_id: "", any_owner: false };
+            assert_eq!(mgr.check_session_access(sid, &user("userA")).await, Ok(()));
+            let denied = mgr.check_session_access(sid, &user("userB")).await;
+            assert_eq!(denied, Err(SessionDenied::OtherUser));
         }
 
         // Fetching a running session's playlist again starts nothing and evicts nothing.
@@ -3066,7 +3125,7 @@ mod tests {
     async fn note_segment_request_only_moves_forward() {
         let dir = limits_test_dir("note");
         let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
-        let active = ActiveTranscode::new(dir.join("hls").join("s1"), "userA");
+        let active = ActiveTranscode::new(dir.join("hls").join("s1"), "userA", "");
         let client_segment = active.client_segment.clone();
         let created = active.last_accessed;
         mgr.sessions.lock().await.insert("s1".to_string(), active);
@@ -3080,6 +3139,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_serves_only_its_item_and_owner() {
+        let dir = limits_test_dir("bound");
+        let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+        let session = dir.join("hls").join("s1");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("main.m3u8"), "#EXTM3U\n#EXTINF:4.0,\nseg_00000.ts\n")
+            .unwrap();
+        let active = ActiveTranscode::new(session.clone(), "userA", "itemA");
+        mgr.sessions.lock().await.insert("s1".to_string(), active);
+
+        let who = |user_id, item_id, any_owner| SessionRequester { user_id, item_id, any_owner };
+        for (requester, want) in [
+            (who("userA", "itemA", false), Ok(())),
+            (who("userB", "itemA", true), Ok(())),
+            (who("userA", "itemB", false), Err(SessionDenied::OtherItem)),
+            (who("userA", "itemB", true), Err(SessionDenied::OtherItem)),
+            (who("userB", "itemA", false), Err(SessionDenied::OtherUser)),
+        ] {
+            assert_eq!(mgr.check_session_access("s1", &requester).await, want, "{requester:?}");
+        }
+        // A session that doesn't exist yet may be started by anyone.
+        let res = mgr.check_session_access("s2", &who("userB", "itemB", false)).await;
+        assert_eq!(res, Ok(()));
+
+        // Reusing the session for another item or user is refused as well.
+        let clip = Path::new("/nonexistent/clip.mkv");
+        let params = HlsParams::default();
+        for (requester, want) in [
+            (who("userA", "itemB", true), SessionDenied::OtherItem),
+            (who("userB", "itemA", false), SessionDenied::OtherUser),
+        ] {
+            let res = mgr.ensure_hls_session_for("s1", &requester, clip, &params).await;
+            assert!(matches!(res, Err(TranscodeError::Denied(d)) if d == want), "got {res:?}");
+        }
+        let owner = who("userA", "itemA", false);
+        let res = mgr.ensure_hls_session_for("s1", &owner, clip, &params).await;
+        assert_eq!(res.unwrap(), session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn failed_session_is_removed_on_its_next_request() {
         let dir = limits_test_dir("failed");
         let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
@@ -3089,7 +3189,7 @@ mod tests {
             // A job that wrote a segment and then failed: its playlist never gets an end.
             std::fs::write(session.join("main.m3u8"), "#EXTM3U\n#EXTINF:4.0,\nseg_00000.ts\n")
                 .unwrap();
-            let active = ActiveTranscode::new(session, "userA");
+            let active = ActiveTranscode::new(session, "userA", "");
             active.failed.store(true, Ordering::SeqCst);
             mgr.sessions.lock().await.insert(sid.to_string(), active);
         }

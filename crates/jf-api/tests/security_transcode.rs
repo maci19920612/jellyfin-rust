@@ -11,7 +11,7 @@ use jf_media::TranscodeLimits;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use common::{ffmpeg_bin, mk_item_row, TestHarness};
+use common::{ffmpeg_bin, mk_item_row, ScratchDir, TestHarness};
 
 /// Writes a 4 s H.264 + AAC clip with a keyframe on every frame. Remuxed to fMP4 that is one
 /// fragment per frame, more than the stream channel buffers, so a stream nobody reads keeps
@@ -89,8 +89,8 @@ async fn busy_returns_503_with_retry_after() {
     assert_eq!(st, StatusCode::OK);
     let bob_tok = auth["AccessToken"].as_str().unwrap().to_string();
 
-    let media = h.tmp_dir.join("media");
-    std::fs::create_dir_all(&media).unwrap();
+    let media_dir = ScratchDir::new("transcode_busy");
+    let media = media_dir.path();
     let clip = media.join("clip.mkv");
     make_blocking_clip(&clip);
     let lib = h

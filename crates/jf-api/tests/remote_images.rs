@@ -129,6 +129,27 @@ async fn image_proxy_serves_only_offered_urls() {
     let viewer = login_as_viewer(&h, &token).await;
     let (st, _, _) = h.send(get(OFFERED, &viewer)).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // The web client loads previews with its image token, not its session token.
+    let with_image_token = |session: &str| {
+        let session = session.to_owned();
+        let h = &h;
+        async move {
+            let (st, body) = h.json_req(Method::POST, "/Auth/ImageToken", Some(&session), None).await;
+            assert_eq!(st, StatusCode::OK);
+            let image_token = body["StreamToken"].as_str().expect("StreamToken").to_owned();
+            let req = http::Request::builder()
+                .uri(format!("/Items/RemoteSearch/Image?imageUrl={}&stream_token={image_token}", enc(OFFERED)))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            h.send(req).await
+        }
+    };
+    let (st, _, bytes) = with_image_token(&token).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bytes, JPEG);
+    let (st, _, _) = with_image_token(&viewer).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
     h.state.plugins.shutdown_all().await;
 }
 

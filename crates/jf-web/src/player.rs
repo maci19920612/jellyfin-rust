@@ -328,9 +328,11 @@ fn browser_supports_native_hls() -> bool {
     false
 }
 
+/// The stream URL for the player. `stream_token` is an item token for `item_id`; the server
+/// writes its own tokens into HLS playlists.
 fn build_stream_url_for_platform(
     item_id: &str,
-    token: &str,
+    stream_token: &str,
     is_direct: bool,
     quality: QualityPreset,
     start_secs: f64,
@@ -339,12 +341,15 @@ fn build_stream_url_for_platform(
     play_session_id: &str,
 ) -> String {
     if is_direct && quality == QualityPreset::Auto {
-        return format!("/Videos/{item_id}/stream?static=true&api_key={token}");
+        return format!("/Videos/{item_id}/stream?static=true&stream_token={stream_token}");
     }
     let mut url = if use_hls {
-        format!("/Videos/{item_id}/master.m3u8?api_key={token}&playSessionId={play_session_id}")
+        format!(
+            "/Videos/{item_id}/master.m3u8?stream_token={stream_token}\
+             &playSessionId={play_session_id}"
+        )
     } else {
-        let mut u = format!("/Videos/{item_id}/transcode.mp4?api_key={token}");
+        let mut u = format!("/Videos/{item_id}/transcode.mp4?stream_token={stream_token}");
         if browser_supports_hevc() {
             u.push_str("&allowHevc=true");
         }
@@ -364,6 +369,99 @@ fn build_stream_url_for_platform(
         url.push_str(&format!("&videoBitrate={bitrate}"));
     }
     url
+}
+
+/// WebVTT subtitles of `item_id`, from `start_ticks` on for a transcode that starts there.
+fn subtitle_url(
+    item_id: &str,
+    sub_index: i32,
+    stream_token: &str,
+    start_ticks: Option<i64>,
+) -> String {
+    let mut url = format!(
+        "/Videos/{item_id}/{item_id}/Subtitles/{sub_index}/Stream.vtt?stream_token={stream_token}"
+    );
+    if let Some(ticks) = start_ticks {
+        url.push_str(&format!("&startTimeTicks={ticks}"));
+    }
+    url
+}
+
+/// The fMP4 transcode a Cast receiver plays, capped by the Chromecast quality setting.
+fn cast_stream_url(
+    item_id: &str,
+    stream_token: &str,
+    audio_idx: Option<i32>,
+    quality: Option<(Option<u32>, u32)>,
+) -> String {
+    let mut url = format!("/Videos/{item_id}/transcode.mp4?stream_token={stream_token}");
+    if let Some(a) = audio_idx {
+        url.push_str(&format!("&audioStreamIndex={a}"));
+    }
+    if let Some((max_h, bitrate)) = quality {
+        if let Some(h) = max_h {
+            url.push_str(&format!("&maxHeight={h}"));
+        }
+        url.push_str(&format!("&videoBitrate={bitrate}"));
+    }
+    url
+}
+
+/// How long the item token of a stream URL must live. Direct play and native HLS keep using the
+/// URL (or tokens derived from it, which the server caps at its expiry) until the end of the
+/// item; only a progressive fMP4 transcode is one response authorized when it starts.
+fn stream_token_need(
+    is_direct: bool,
+    native_hls: bool,
+    duration_secs: f64,
+    start_secs: f64,
+) -> api::TokenNeed {
+    if !is_direct && !native_hls {
+        return api::TokenNeed::Short;
+    }
+    let remaining_secs = if duration_secs > 0.0 {
+        duration_secs - start_secs
+    } else {
+        f64::INFINITY
+    };
+    api::TokenNeed::Covering { remaining_secs }
+}
+
+/// Mints (or reuses) an item token and loads the item on the connected Cast receiver, which
+/// fetches the stream, poster and subtitles itself.
+async fn load_item_on_cast(
+    auth: &SessionAuth,
+    item: &BaseItemDto,
+    audio_idx: Option<i32>,
+    quality: Option<(Option<u32>, u32)>,
+    subtitle: Option<&MediaStreamDto>,
+    start_secs: f64,
+) -> Result<(), String> {
+    // The receiver plays the whole item from `start_secs` with this one token.
+    let runtime_secs = item.run_time_ticks.map_or(0.0, |t| t as f64 / 10_000_000.0);
+    let need = stream_token_need(true, false, runtime_secs, start_secs);
+    let token = api::item_stream_token(auth, &item.id, need).await?;
+    let to_absolute = crate::cast::to_absolute_url;
+    let stream = to_absolute(&cast_stream_url(&item.id, &token, audio_idx, quality));
+    let poster = to_absolute(&api::item_image_url(item, "Primary", Some(&token)));
+    let vtt = subtitle.map(|sub| to_absolute(&subtitle_url(&item.id, sub.index, &token, None)));
+    crate::cast::load_media_on_cast(
+        &stream,
+        "video/mp4",
+        &item.name,
+        item.series_name.as_deref(),
+        Some(&poster),
+        vtt.as_deref(),
+        start_secs,
+    )
+    .await
+}
+
+/// An item token, and the stream URL (item, seek generation, direct play) it was fetched for.
+#[derive(Debug, Clone, PartialEq)]
+struct UrlToken {
+    for_url: (String, u64, bool),
+    token: String,
 }
 
 #[cfg(test)]
@@ -512,12 +610,16 @@ fn center_overlay(
     }
 }
 
-/// Whether a stream that failed with `MediaError` `code` may restart by itself. Only transcoded
-/// streams do: the server stops idle HLS sessions, after which their segments answer 404. Such
-/// a failed load or a dropped connection can surface as a network (2) or a decode (3) error.
+/// Whether a stream that failed with `MediaError` `code` may restart by itself (at the current
+/// position, with a new URL and so a fresh item token if needed).
+/// - Transcodes: the server stops idle HLS sessions, after which their segments answer 404. Such
+///   a failed load or a dropped connection can surface as a network (2) or a decode (3) error.
+/// - Direct play: a network error (2), such as the 401 of a Range request after the URL's item
+///   token expired during a long pause. A decode error would recur with the same file.
+///
 /// An unsupported source (4), such as a busy server's 503, would fail the same way again.
 fn is_restartable_stream_error(code: u16, is_direct: bool) -> bool {
-    !is_direct && matches!(code, 2 | 3)
+    code == 2 || (!is_direct && code == 3)
 }
 
 /// Least wall time between two automatic restarts of a failed stream.
@@ -823,6 +925,46 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
+    // Every new stream URL (start, seek, quality or audio change, restart, retry: each bumps the
+    // seek generation; or a switch between direct play and transcoding) waits for an item token
+    // fetched for it. `item_stream_token` reuses the cached token only while it lives long enough
+    // for this URL (direct play: the rest of the item plus 30 minutes), so a token never changes
+    // under a playing URL.
+    let url_token = use_state(|| Option::<UrlToken>::None);
+    let wanted_url = use_mut_ref(|| (String::new(), 0u64, false));
+    let for_url = (props.item.id.clone(), *seek_generation, is_direct);
+    {
+        let auth = props.auth.clone();
+        let url_token = url_token.clone();
+        let wanted_url = wanted_url.clone();
+        let playback_error = playback_error.clone();
+        let is_buffering = is_buffering.clone();
+        let need = stream_token_need(is_direct, use_native_hls, *duration_secs, *base_offset);
+        use_effect_with(for_url.clone(), move |for_url| {
+            let for_url = for_url.clone();
+            *wanted_url.borrow_mut() = for_url.clone();
+            spawn_local(async move {
+                let result = api::item_stream_token(&auth, &for_url.0, need).await;
+                // A later seek has asked for its own token meanwhile.
+                if *wanted_url.borrow() != for_url {
+                    return;
+                }
+                match result {
+                    Ok(token) => url_token.set(Some(UrlToken { for_url, token })),
+                    Err(err) => {
+                        is_buffering.set(false);
+                        playback_error.set(Some(format!("Could not authorize the stream ({err})")));
+                    }
+                }
+            });
+            || ()
+        });
+    }
+    let stream_token = url_token
+        .as_ref()
+        .filter(|t| t.for_url == for_url)
+        .map(|t| t.token.clone());
+
     let hls_session_id = format!(
         "hls-{}-{}-{}-{}-{}",
         props.item.id.chars().take(10).collect::<String>(),
@@ -831,16 +973,18 @@ pub fn video_player(props: &PlayerProps) -> Html {
         (*audio_idx).unwrap_or(0),
         quality.id_tag()
     );
-    let stream_url = build_stream_url_for_platform(
-        &props.item.id,
-        &props.auth.token,
-        is_direct,
-        *quality,
-        *base_offset,
-        *audio_idx,
-        use_native_hls,
-        &hls_session_id,
-    );
+    let stream_url = stream_token.as_deref().map(|token| {
+        build_stream_url_for_platform(
+            &props.item.id,
+            token,
+            is_direct,
+            *quality,
+            *base_offset,
+            *audio_idx,
+            use_native_hls,
+            &hls_session_id,
+        )
+    });
 
     // Stop superseded or abandoned HLS transcode sessions on seek, quality change, or unmount
     {
@@ -909,20 +1053,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
             .cloned()
     });
 
-    let sub_fetch_url = active_subtitle.as_ref().map(|sub| {
+    let sub_fetch_url = active_subtitle.as_ref().zip(stream_token.as_deref()).map(|(sub, token)| {
         let start_ticks = if !is_direct && *base_offset > 1.0 {
             Some((*base_offset * 10_000_000.0) as i64)
         } else {
             None
         };
-        let mut url = format!(
-            "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={}",
-            props.item.id, props.item.id, sub.index, props.auth.token
-        );
-        if let Some(ticks) = start_ticks {
-            url.push_str(&format!("&startTimeTicks={ticks}"));
-        }
-        url
+        subtitle_url(&props.item.id, sub.index, token, start_ticks)
     });
 
     {
@@ -991,32 +1128,45 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
-    let seek_to = {
+    // Loads a new stream URL (a new seek generation, so its item token is checked again) that
+    // starts at `position`: transcode seeks, and restarts of a failed stream of either kind.
+    // Direct play resumes there in `onloadedmetadata`.
+    let restart_at = {
         let video_ref = video_ref.clone();
         let base_offset = base_offset.clone();
         let seek_generation = seek_generation.clone();
         let current_time = current_time.clone();
-        let scrubbing_time = scrubbing_time.clone();
         let is_buffering = is_buffering.clone();
+        Callback::from(move |position: f64| {
+            // Immediately abort the previous HTTP stream before remounting <video>
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                let _ = v.pause();
+                let _ = v.remove_attribute("src");
+                v.load();
+            }
+            current_time.set(position);
+            is_buffering.set(true);
+            base_offset.set(position);
+            seek_generation.set(*seek_generation + 1);
+        })
+    };
+
+    let seek_to = {
+        let video_ref = video_ref.clone();
+        let current_time = current_time.clone();
+        let scrubbing_time = scrubbing_time.clone();
+        let restart_at = restart_at.clone();
         let max_dur = *duration_secs;
         Callback::from(move |target: f64| {
             let clamped = target.clamp(0.0, if max_dur > 0.0 { max_dur } else { target });
             scrubbing_time.set(None);
-            current_time.set(clamped);
             if is_direct {
+                current_time.set(clamped);
                 if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                     v.set_current_time(clamped);
                 }
             } else {
-                // Immediately abort the previous HTTP transcode stream before remounting <video>
-                if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
-                    let _ = v.pause();
-                    let _ = v.remove_attribute("src");
-                    v.load();
-                }
-                is_buffering.set(true);
-                base_offset.set(clamped);
-                seek_generation.set(*seek_generation + 1);
+                restart_at.emit(clamped);
             }
         })
     };
@@ -1027,16 +1177,16 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let autoplay_blocked = autoplay_blocked.clone();
         let playback_error = playback_error.clone();
         let auto_restart = auto_restart.clone();
-        let seek_to = seek_to.clone();
+        let restart_at = restart_at.clone();
         let position = *current_time;
         Callback::from(move |_| {
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 if v.paused() {
                     if auto_restart.borrow_mut().on_play(js_sys::Date::now()) {
                         // The stream failed while paused: resume at the current position with
-                        // a new play session.
+                        // a new URL (a new play session, or a fresh token for direct play).
                         is_paused.set(false);
-                        seek_to.emit(position);
+                        restart_at.emit(position);
                         return;
                     }
                     autoplay_blocked.set(false);
@@ -1256,7 +1406,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let cast_notice = cast_notice.clone();
         let is_paused = is_paused.clone();
         let item = props.item.clone();
-        let token = props.auth.token.clone();
+        let auth = props.auth.clone();
         let cur_time = *current_time;
         let audio_sel = *audio_idx;
         let active_sub = active_subtitle.clone();
@@ -1267,7 +1417,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             let cast_notice = cast_notice.clone();
             let is_paused = is_paused.clone();
             let item = item.clone();
-            let token = token.clone();
+            let auth = auth.clone();
             let active_sub = active_sub.clone();
             let cc_quality = cc_quality.clone();
 
@@ -1279,35 +1429,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
             }
 
             spawn_local(async move {
-                if crate::cast::is_cast_sdk_available() {
-                    match crate::cast::request_cast_session().await {
+                if crate::cast::cast_button_visible() {
+                    match crate::cast::request_cast_session_on_demand().await {
                         Ok(dev) => {
-                            let mut path = format!("/Videos/{}/transcode.mp4?api_key={token}", item.id);
-                            if let Some(a) = audio_sel {
-                                path.push_str(&format!("&audioStreamIndex={a}"));
-                            }
-                            if let Some((max_h, bitrate)) = crate::cast::chromecast_quality_params(&cc_quality) {
-                                if let Some(h) = max_h {
-                                    path.push_str(&format!("&maxHeight={h}"));
-                                }
-                                path.push_str(&format!("&videoBitrate={bitrate}"));
-                            }
-                            let abs_stream = crate::cast::to_absolute_url(&path);
-                            let poster = crate::cast::to_absolute_url(&api::item_image_url(&item, "Primary", &token));
-                            let vtt_url = active_sub.as_ref().map(|sub| {
-                                crate::cast::to_absolute_url(&format!(
-                                    "/Videos/{}/{}/Subtitles/{}/Stream.vtt?api_key={token}",
-                                    item.id, item.id, sub.index
-                                ))
-                            });
-                            let sub_title = item.series_name.as_deref();
-                            match crate::cast::load_media_on_cast(
-                                &abs_stream,
-                                "video/mp4",
-                                &item.name,
-                                sub_title,
-                                Some(&poster),
-                                vtt_url.as_deref(),
+                            match load_item_on_cast(
+                                &auth,
+                                &item,
+                                audio_sel,
+                                crate::cast::chromecast_quality_params(&cc_quality),
+                                active_sub.as_ref(),
                                 cur_time,
                             )
                             .await
@@ -1325,11 +1455,16 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(crate::cast::CastSessionError::Unavailable) => {
                             if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                                 && crate::cast::prompt_remote_playback(&v).await.is_ok()
                             {
                                 cast_notice.set(Some("Casting via browser Remote Playback".to_string()));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(msg) = crate::cast::session_error_message(&err) {
+                                cast_notice.set(Some(msg));
                             }
                         }
                     }
@@ -1614,7 +1749,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let ends_at = format_ends_at(remaining);
-    let video_key = format!("{}:{}", stream_url, *seek_generation);
+    let video_key = format!("{}:{}", stream_url.as_deref().unwrap_or(""), *seek_generation);
     let osd_cls = if *osd_visible { "" } else { "jf-osd-hidden" };
     let root_osd_cls = if *osd_visible {
         "jf-osd-active"
@@ -1836,7 +1971,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let playback_error = playback_error.clone();
                     let video_ref = video_ref.clone();
                     let auto_restart = auto_restart.clone();
-                    let seek_to = seek_to.clone();
+                    let restart_at = restart_at.clone();
                     let position = *current_time;
                     // The user's pause, not the element's: an element that has not started
                     // yet is paused too.
@@ -1852,10 +1987,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             js_sys::Date::now(),
                         );
                         match action {
-                            // The server may have stopped this transcode session: resume at the
-                            // current position with a new one.
+                            // The server may have stopped this transcode session, or the
+                            // direct-play URL's token expired: resume at the current position
+                            // with a new URL.
                             ErrorAction::Restart => {
-                                seek_to.emit(position);
+                                restart_at.emit(position);
                                 return;
                             }
                             // Stay paused, without an error card; Play restarts the stream.
@@ -2077,9 +2213,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 ) {
                     CenterOverlay::Error => {
                         let err_msg = (*playback_error).clone().unwrap_or_default();
-                        let seek_generation = seek_generation.clone();
                         let playback_error = playback_error.clone();
-                        let is_buffering = is_buffering.clone();
+                        let restart_at = restart_at.clone();
+                        let position = *current_time;
                         html! {
                             <div class="jf-player-error-wrap" role="alert">
                                 <div class="jf-player-error-card">
@@ -2091,8 +2227,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                         onclick={Callback::from(move |e: MouseEvent| {
                                             e.stop_propagation();
                                             playback_error.set(None);
-                                            is_buffering.set(true);
-                                            seek_generation.set(*seek_generation + 1);
+                                            // At the current position, not where playback began.
+                                            restart_at.emit(position);
                                         })}
                                     >{"Retry"}</button>
                                 </div>
@@ -2741,6 +2877,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_progressive_transcodes_use_short_tokens() {
+        use api::TokenNeed;
+        assert_eq!(stream_token_need(false, false, 7200.0, 0.0), TokenNeed::Short);
+        let covering = TokenNeed::Covering { remaining_secs: 4500.0 };
+        assert_eq!(stream_token_need(false, true, 7200.0, 2700.0), covering);
+        assert_eq!(stream_token_need(true, false, 7200.0, 2700.0), covering);
+        assert_eq!(stream_token_need(true, true, 7200.0, 2700.0), covering);
+        let unknown = stream_token_need(false, true, 0.0, 0.0);
+        let TokenNeed::Covering { remaining_secs } = unknown else { panic!() };
+        assert!(remaining_secs.is_infinite());
+    }
+
+    #[test]
     fn native_hls_only_on_webkit_browsers() {
         const CHROME_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
         const EDGE_WIN: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
@@ -2833,15 +2982,86 @@ mod tests {
         assert_eq!(format_speed(4.0), "4.0x");
 
         let direct_url = build_stream_url("abc", "tok", true, QualityPreset::Auto, 0.0, None);
-        assert_eq!(direct_url, "/Videos/abc/stream?static=true&api_key=tok");
+        assert_eq!(direct_url, "/Videos/abc/stream?static=true&stream_token=tok");
 
         let transcode_url =
             build_stream_url("abc", "tok", false, QualityPreset::Mbps4, 30.0, Some(2));
-        assert!(transcode_url.contains("/Videos/abc/transcode.mp4?api_key=tok"));
+        assert!(transcode_url.contains("/Videos/abc/transcode.mp4?stream_token=tok"));
         assert!(transcode_url.contains("&startTimeTicks=300000000"));
         assert!(transcode_url.contains("&audioStreamIndex=2"));
         assert!(transcode_url.contains("&maxHeight=720"));
         assert!(transcode_url.contains("&videoBitrate=4000000"));
+    }
+
+    #[test]
+    fn subtitle_and_cast_urls_carry_the_item_token() {
+        assert_eq!(
+            subtitle_url("vid1", 3, "st1.item", None),
+            "/Videos/vid1/vid1/Subtitles/3/Stream.vtt?stream_token=st1.item"
+        );
+        assert_eq!(
+            subtitle_url("vid1", 3, "st1.item", Some(50_000_000)),
+            "/Videos/vid1/vid1/Subtitles/3/Stream.vtt?stream_token=st1.item&startTimeTicks=50000000"
+        );
+        assert_eq!(
+            cast_stream_url("vid1", "st1.item", None, None),
+            "/Videos/vid1/transcode.mp4?stream_token=st1.item"
+        );
+        assert_eq!(
+            cast_stream_url("vid1", "st1.item", Some(2), Some((Some(720), 4_000_000))),
+            "/Videos/vid1/transcode.mp4?stream_token=st1.item&audioStreamIndex=2&maxHeight=720\
+             &videoBitrate=4000000"
+        );
+        assert_eq!(
+            api::download_url("vid1", "st1.item"),
+            "/Videos/vid1/stream?static=true&stream_token=st1.item"
+        );
+        assert_eq!(
+            api::person_image_url("vid1", 4, Some("st1.images")),
+            "/Items/vid1/Cast/4/Image?stream_token=st1.images&maxWidth=240&quality=90"
+        );
+    }
+
+    /// Every media URL builder of the web client carries a stream token, never `api_key=`.
+    #[test]
+    fn no_session_token_in_media_urls() {
+        let token = "st1.token";
+        let item = BaseItemDto {
+            id: "vid1".to_string(),
+            image_tags: [("Primary".to_string(), "tag1".to_string())].into(),
+            backdrop_image_tags: vec!["bd1".to_string()],
+            ..Default::default()
+        };
+        let mut urls = Vec::new();
+        for (is_direct, quality, use_hls) in [
+            (true, QualityPreset::Auto, false),
+            (true, QualityPreset::Auto, true),
+            (false, QualityPreset::Auto, false),
+            (false, QualityPreset::Mbps4, false),
+            (false, QualityPreset::Auto, true),
+            (false, QualityPreset::Kbps420, true),
+        ] {
+            urls.push(build_stream_url_for_platform(
+                "vid1", token, is_direct, quality, 42.0, Some(1), use_hls, "hls-vid1",
+            ));
+        }
+        urls.push(subtitle_url("vid1", 2, token, None));
+        urls.push(subtitle_url("vid1", 2, token, Some(10_000_000)));
+        urls.push(cast_stream_url("vid1", token, None, None));
+        urls.push(cast_stream_url("vid1", token, Some(1), Some((None, 40_000_000))));
+        urls.push(api::download_url("vid1", token));
+        urls.push(api::image_url_sized("vid1", "Primary", Some(token), None, None, None));
+        urls.push(api::image_url_sized("vid1", "Primary", Some(token), Some("t"), Some(300), None));
+        urls.push(api::item_image_url(&item, "Primary", Some(token)));
+        urls.push(api::item_image_url(&item, "Backdrop", Some(token)));
+        urls.push(api::item_image_url_sized(&item, "Primary", Some(token), None, Some(400)));
+        urls.push(api::person_image_url("vid1", 0, Some(token)));
+        urls.push(api::plugin_image_url("plugin1", Some(token)));
+        urls.push(api::remote_image_src(Some(token), "https://images.example/a.jpg"));
+        for url in &urls {
+            assert!(!url.contains("api_key="), "{url}");
+            assert!(url.contains(&format!("stream_token={token}")), "{url}");
+        }
     }
 
     #[test]
@@ -2896,7 +3116,8 @@ mod tests {
         assert!(needs_remux_for_platform(&item, &vp9_opus, true));
         assert!(!needs_remux_for_platform(&item, &vp9_opus, false));
 
-        // HLS URL builder emits master.m3u8 with api_key, playSessionId, and seek/quality params
+        // HLS URL builder emits master.m3u8 with stream_token, playSessionId, and seek and
+        // quality params
         let hls_url = build_stream_url_for_platform(
             "vid1",
             "tok123",
@@ -2909,7 +3130,8 @@ mod tests {
         );
         assert_eq!(
             hls_url,
-            "/Videos/vid1/master.m3u8?api_key=tok123&playSessionId=hls-vid1-123-0-1-4m&startTimeTicks=120000000&audioStreamIndex=1&maxHeight=720&videoBitrate=4000000"
+            "/Videos/vid1/master.m3u8?stream_token=tok123&playSessionId=hls-vid1-123-0-1-4m\
+             &startTimeTicks=120000000&audioStreamIndex=1&maxHeight=720&videoBitrate=4000000"
         );
     }
 
@@ -2950,13 +3172,11 @@ mod tests {
 
     #[test]
     fn failed_transcode_restarts_at_most_once_per_ten_seconds() {
-        // Network and decode errors of transcoded streams restart; other errors and direct
-        // play show the error.
+        // Network and decode errors of transcoded streams restart; other errors show the error.
         assert!(is_restartable_stream_error(2, false));
         assert!(is_restartable_stream_error(3, false));
         assert!(!is_restartable_stream_error(1, false));
         assert!(!is_restartable_stream_error(4, false));
-        assert!(!is_restartable_stream_error(2, true));
 
         // Playing: restart at once.
         let mut restarts = AutoRestart::default();
@@ -2971,6 +3191,18 @@ mod tests {
         restarts.played();
         // Errors a restart would not fix.
         assert_eq!(restarts.on_error(false, false, 60_000.0), ErrorAction::ShowError);
+    }
+
+    #[test]
+    fn direct_play_network_error_restarts() {
+        // A direct-play URL whose item token expired (a long pause, a replay late in the
+        // token's life) fails its next Range request with a network error: restart it at the
+        // current position with a new URL, which gets a fresh token.
+        assert!(is_restartable_stream_error(2, true));
+        // A decode error or an unsupported source would fail the same way again.
+        assert!(!is_restartable_stream_error(3, true));
+        assert!(!is_restartable_stream_error(4, true));
+        assert!(!is_restartable_stream_error(1, true));
     }
 
     #[test]

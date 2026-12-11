@@ -26,6 +26,6 @@ pub use subtitles::{
 };
 pub use transcode::{
     build_master_playlist, build_master_playlist_with_codecs, compute_image_resize_dimensions,
-    extract_thumbnail_jpeg, resize_image_jpeg, HlsParams, TranscodeError,
-    TranscodeManager,
+    extract_thumbnail_jpeg, resize_image_jpeg, HlsParams, SessionDenied, SessionRequester,
+    TranscodeError, TranscodeManager,
 };

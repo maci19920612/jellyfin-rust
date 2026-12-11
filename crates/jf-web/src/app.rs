@@ -1,4 +1,5 @@
 use gloo_events::EventListener;
+use gloo_timers::callback::Interval;
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
@@ -28,6 +29,26 @@ fn format_item_ends_at(runtime_ticks: Option<i64>) -> Option<String> {
         n => n,
     };
     Some(format!("Ends at {h12}:{m:02} {suffix}"))
+}
+
+/// How often the app checks whether the image token is due for renewal.
+const IMAGE_TOKEN_CHECK_INTERVAL_MS: u32 = 5 * 60 * 1000;
+
+/// Fetches a new image token when the saved session has none or one older than 12 hours. The
+/// updated session re-renders every image URL with it. On failure, images stay without a token
+/// until the next check retries.
+fn refresh_image_token_if_stale(session: UseStateHandle<Option<SessionAuth>>) {
+    let Some(auth) = api::load_session() else {
+        return;
+    };
+    if !api::image_token_needs_refresh(&auth, js_sys::Date::now()) {
+        return;
+    }
+    spawn_local(async move {
+        if let Ok(Some(updated)) = api::refresh_image_token(&auth).await {
+            session.set(Some(updated));
+        }
+    });
 }
 
 #[function_component(App)]
@@ -127,6 +148,22 @@ pub fn app() -> Html {
                 || ()
             },
         );
+    }
+
+    // Image token: fetched after sign-in and at startup when missing or older than 12 hours,
+    // and re-checked every few minutes while the app stays open (it lasts 24 hours).
+    {
+        let session = session.clone();
+        let session_token = (*session).as_ref().map(|a| a.token.clone());
+        use_effect_with(session_token, move |session_token| {
+            let interval = session_token.as_ref().map(|_| {
+                refresh_image_token_if_stale(session.clone());
+                Interval::new(IMAGE_TOKEN_CHECK_INTERVAL_MS, move || {
+                    refresh_image_token_if_stale(session.clone())
+                })
+            });
+            move || drop(interval)
+        });
     }
 
     let Some(info) = (*public_info).clone() else {
@@ -314,6 +351,7 @@ pub fn app() -> Html {
                 </div>
 
                 <div class="jf-header-right">
+                    if crate::cast::cast_button_visible() {
                     <button
                         class={classes!("jf-icon-btn", crate::cast::connected_device_name().is_some().then_some("active"))}
                         title={crate::cast::connected_device_name().map(|d| format!("Casting to {d} (click to disconnect)")).unwrap_or_else(|| "Cast to device".to_string())}
@@ -326,17 +364,20 @@ pub fn app() -> Html {
                                     show_toast.emit(format!("Disconnected from {dev}"));
                                 } else {
                                     spawn_local(async move {
-                                        match crate::cast::request_cast_session().await {
+                                        match crate::cast::request_cast_session_on_demand().await {
                                             Ok(dev) => show_toast.emit(format!("Connected to {dev}")),
-                                            Err(_) => show_toast.emit(
-                                                "Open a video and click Cast in the player (or use Chrome/Edge on HTTPS for global Cast)".to_string(),
-                                            ),
+                                            Err(err) => {
+                                                if let Some(msg) = crate::cast::session_error_message(&err) {
+                                                    show_toast.emit(msg);
+                                                }
+                                            }
                                         }
                                     });
                                 }
                             }
                         })}
                     >{if crate::cast::connected_device_name().is_some() { icons::cast_connected(20) } else { icons::cast(20) }}</button>
+                    }
                     <button
                         class={classes!("jf-icon-btn", (*route == Route::SyncPlay).then_some("active"))}
                         title="SyncPlay"
@@ -874,6 +915,7 @@ fn scroll_row(node: &NodeRef, delta_x: f64) {
 
 #[function_component(HomeView)]
 fn home_view(props: &HomeProps) -> Html {
+    let image_token = props.auth.image_token.as_deref();
     let loading = use_state(|| true);
     let views = use_state(Vec::<BaseItemDto>::new);
     let resume = use_state(Vec::<BaseItemDto>::new);
@@ -962,7 +1004,14 @@ fn home_view(props: &HomeProps) -> Html {
                                     <div class={classes!("jf-media-thumb", (!has_cover).then_some("jf-lib-card-teal"))}>
                                         {
                                             if let Some(cid) = cover_id {
-                                                let img = api::image_url_sized(&cid, "Primary", &props.auth.token, None, Some(480), None);
+                                                let img = api::image_url_sized(
+                                                    &cid,
+                                                    "Primary",
+                                                    image_token,
+                                                    None,
+                                                    Some(480),
+                                                    None,
+                                                );
                                                 html! {
                                                     <>
                                                         <img src={img} alt={v.name.clone()} loading="lazy" />
@@ -1003,7 +1052,7 @@ fn home_view(props: &HomeProps) -> Html {
                                 {
                                     for resume.iter().map(|item| render_landscape_card(
                                         item,
-                                        &props.auth.token,
+                                        image_token,
                                         props.on_navigate.clone(),
                                         props.on_play.clone(),
                                     ))
@@ -1040,7 +1089,7 @@ fn home_view(props: &HomeProps) -> Html {
                                 {
                                     for next_up.iter().map(|item| render_landscape_card(
                                         item,
-                                        &props.auth.token,
+                                        image_token,
                                         props.on_navigate.clone(),
                                         props.on_play.clone(),
                                     ))
@@ -1077,7 +1126,7 @@ fn home_view(props: &HomeProps) -> Html {
                                 {
                                     for latest_movies.iter().map(|item| render_shelf_poster_card(
                                         item,
-                                        &props.auth.token,
+                                        image_token,
                                         props.on_navigate.clone(),
                                         props.on_play.clone(),
                                     ))
@@ -1114,7 +1163,7 @@ fn home_view(props: &HomeProps) -> Html {
                                 {
                                     for latest_shows.iter().map(|item| render_shelf_poster_card(
                                         item,
-                                        &props.auth.token,
+                                        image_token,
                                         props.on_navigate.clone(),
                                         props.on_play.clone(),
                                     ))
@@ -1132,13 +1181,13 @@ fn home_view(props: &HomeProps) -> Html {
 
 pub(crate) fn render_shelf_poster_card(
     item: &BaseItemDto,
-    token: &str,
+    image_token: Option<&str>,
     on_navigate: Callback<Route>,
     on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
 ) -> Html {
     let id = item.id.clone();
     let play_id = item.id.clone();
-    let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
+    let img = api::item_image_url_sized(item, "Primary", image_token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
     let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
@@ -1211,13 +1260,13 @@ pub(crate) fn render_shelf_poster_card(
 
 fn render_landscape_card(
     item: &BaseItemDto,
-    token: &str,
+    image_token: Option<&str>,
     on_navigate: Callback<Route>,
     on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
 ) -> Html {
     let id = item.id.clone();
     let play_id = item.id.clone();
-    let img = api::item_image_url_sized(item, "Primary", token, Some(480), None);
+    let img = api::item_image_url_sized(item, "Primary", image_token, Some(480), None);
     let pct = item.progress_pct();
     let played = item.user_data.as_ref().map(|u| u.played).unwrap_or(false);
     let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
@@ -1307,6 +1356,7 @@ struct LibraryGridProps {
 
 #[function_component(LibraryGridView)]
 fn library_grid_view(props: &LibraryGridProps) -> Html {
+    let image_token = props.auth.image_token.as_deref();
     let loading = use_state(|| true);
     let items = use_state(Vec::<BaseItemDto>::new);
     let filter = use_state(|| LibFilter::All);
@@ -1542,7 +1592,9 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                     {
                                         for filtered.iter().map(|item| {
                                             let id = item.id.clone();
-                                            let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
+                                            let img = api::item_image_url_sized(
+                                                item, "Primary", image_token, Some(300), None,
+                                            );
                                             let on_navigate = props.on_navigate.clone();
                                             html! {
                                                 <div
@@ -1572,7 +1624,9 @@ fn library_grid_view(props: &LibraryGridProps) -> Html {
                                         for filtered.iter().map(|item| {
                                             let id = item.id.clone();
                                             let play_id = item.id.clone();
-                                            let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
+                                            let img = api::item_image_url_sized(
+                                                item, "Primary", image_token, Some(300), None,
+                                            );
                                             let on_navigate = props.on_navigate.clone();
                                             let on_play = props.on_play.clone();
                                             let playable = matches!(item.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(item);
@@ -1679,6 +1733,7 @@ struct ItemDetailProps {
 
 #[function_component(ItemDetailView)]
 fn item_detail_view(props: &ItemDetailProps) -> Html {
+    let image_token = props.auth.image_token.as_deref();
     let item = use_state(|| Option::<BaseItemDto>::None);
     let not_found = use_state(|| false);
     let seasons = use_state(Vec::<BaseItemDto>::new);
@@ -1696,6 +1751,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     let reload_tick = use_state(|| 0u32);
     let img_bust = use_state(|| 0u32);
     let more_open = use_state(|| false);
+    // (item id, item token) for the Download link, minted when the More menu opens.
+    let download_token = use_state(|| Option::<(String, String)>::None);
     let modal = use_state(|| DetailModal::None);
 
     // Refresh metadata dialog state
@@ -1873,7 +1930,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
         api::image_url_sized(
             poster_owner_id,
             "Primary",
-            &props.auth.token,
+            image_token,
             poster_tag,
             Some(440),
             None,
@@ -1882,11 +1939,12 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     );
     let backdrop_img = format!(
         "{}&v={}",
-        api::item_image_url_sized(&cur, "Backdrop", &props.auth.token, Some(1280), None),
+        api::item_image_url_sized(&cur, "Backdrop", image_token, Some(1280), None),
         *img_bust
     );
     let is_fav = cur.user_data.as_ref().map(|u| u.is_favorite).unwrap_or(false);
     let is_played = cur.user_data.as_ref().map(|u| u.played).unwrap_or(false);
+    let is_playable_file = matches!(cur.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(&cur);
 
     let video_stream = cur.media_streams.iter().find(|s| s.stream_type == "Video");
     let audio_streams: Vec<&MediaStreamDto> = cur
@@ -1946,6 +2004,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
             cur.series_id.as_deref().unwrap_or(cur.id.as_str()),
         )
     };
+    let person_image = |idx: usize| api::person_image_url(people_owner_id, idx, image_token);
     let genres_to_show: &[String] = if !cur.genres.is_empty() {
         &cur.genres
     } else {
@@ -2095,20 +2154,47 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 aria-label="More"
                                 onclick={Callback::from({
                                     let more_open = more_open.clone();
-                                    move |_| more_open.set(!*more_open)
+                                    let download_token = download_token.clone();
+                                    let auth = props.auth.clone();
+                                    let on_toast = props.on_toast.clone();
+                                    let item_id = cur.id.clone();
+                                    let downloadable = is_playable_file;
+                                    move |_| {
+                                        let opening = !*more_open;
+                                        more_open.set(opening);
+                                        if !(opening && downloadable) {
+                                            return;
+                                        }
+                                        let download_token = download_token.clone();
+                                        let auth = auth.clone();
+                                        let on_toast = on_toast.clone();
+                                        let item_id = item_id.clone();
+                                        spawn_local(async move {
+                                            let need = api::TokenNeed::Short;
+                                            match api::item_stream_token(&auth, &item_id, need)
+                                                .await
+                                            {
+                                                Ok(t) => download_token.set(Some((item_id, t))),
+                                                Err(e) => on_toast
+                                                    .emit(format!("Download unavailable: {e}")),
+                                            }
+                                        });
+                                    }
                                 })}
                             >{icons::more_vert(20)}</button>
 
                             {
                                 if *more_open {
-                                    let is_playable_file = matches!(cur.item_type.as_str(), "Movie" | "Episode" | "Audio") && crate::models::is_playable(&cur);
-                                    let dl_url = format!("/Videos/{}/stream?static=true&api_key={}", cur.id, props.auth.token);
+                                    let dl_url = download_token
+                                        .as_ref()
+                                        .filter(|(id, _)| is_playable_file && *id == cur.id)
+                                        .map(|(_, token)| api::download_url(&cur.id, token));
                                     let is_admin = props.auth.user.policy.is_administrator;
                                     let cur_for_edit = cur.clone();
                                     html! {
                                         <div class="jf-more-menu">
                                             {
-                                                if is_playable_file {
+                                                if let Some(dl_url) = dl_url {
                                                     html! {
                                                         <a class="jf-menu-item" href={dl_url} download={cur.name.clone()}>
                                                             {icons::download_icon(18)}<span>{"Download"}</span>
@@ -2856,7 +2942,9 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                         {
                                             for seasons.iter().map(|s| {
                                                 let id = s.id.clone();
-                                                let img = api::item_image_url_sized(s, "Primary", &props.auth.token, Some(300), None);
+                                                let img = api::item_image_url_sized(
+                                                    s, "Primary", image_token, Some(300), None,
+                                                );
                                                 let on_navigate = props.on_navigate.clone();
                                                 html! {
                                                     <div
@@ -2893,7 +2981,9 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 let id_played = ep.id.clone();
                                                 let id_fav = ep.id.clone();
                                                 let play_id = ep.id.clone();
-                                                let img = api::item_image_url_sized(ep, "Primary", &props.auth.token, Some(400), None);
+                                                let img = api::item_image_url_sized(
+                                                    ep, "Primary", image_token, Some(400), None,
+                                                );
                                                 let on_navigate = props.on_navigate.clone();
                                                 let on_nav_info = props.on_navigate.clone();
                                                 let on_nav_more = props.on_navigate.clone();
@@ -3070,7 +3160,13 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     for more_from_season.iter().map(|ep| {
                                                         let id = ep.id.clone();
                                                         let play_id = ep.id.clone();
-                                                        let img = api::item_image_url_sized(ep, "Primary", &props.auth.token, Some(400), None);
+                                                        let img = api::item_image_url_sized(
+                                                            ep,
+                                                            "Primary",
+                                                            image_token,
+                                                            Some(400),
+                                                            None,
+                                                        );
                                                         let pct = ep.progress_pct();
                                                         let played = ep.user_data.as_ref().map(|u| u.played).unwrap_or(false);
                                                         let on_navigate = props.on_navigate.clone();
@@ -3149,14 +3245,15 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                         let on_person = props.on_navigate.clone();
                                                         // The person's stored photo, else the cast list's portrait.
                                                         let photo = match (&p.id, &p.primary_image_tag) {
-                                                            (Some(id), Some(tag)) => Some(format!(
-                                                                "/Items/{id}/Images/Primary?maxWidth=240&quality=90&tag={tag}&api_key={}",
-                                                                props.auth.token
+                                                            (Some(id), Some(tag)) => Some(api::image_url_sized(
+                                                                id,
+                                                                "Primary",
+                                                                image_token,
+                                                                Some(tag),
+                                                                Some(240),
+                                                                None,
                                                             )),
-                                                            _ => p.image_url.is_some().then(|| format!(
-                                                                "/Items/{}/Cast/{}/Image?maxWidth=240&quality=90&api_key={}",
-                                                                people_owner_id, idx, props.auth.token
-                                                            )),
+                                                            _ => p.image_url.is_some().then(|| person_image(idx)),
                                                         };
                                                         html! {
                                                             <button
@@ -3202,7 +3299,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 {
                                                     for similar.iter().map(|s| render_shelf_poster_card(
                                                         s,
-                                                        &props.auth.token,
+                                                        image_token,
                                                         props.on_navigate.clone(),
                                                         props.on_play.clone(),
                                                     ))
@@ -3232,6 +3329,7 @@ struct SearchProps {
 
 #[function_component(SearchView)]
 fn search_view(props: &SearchProps) -> Html {
+    let image_token = props.auth.image_token.as_deref();
     let term = use_state(String::new);
     let results = use_state(Vec::<BaseItemDto>::new);
     let loading = use_state(|| false);
@@ -3299,7 +3397,9 @@ fn search_view(props: &SearchProps) -> Html {
                 {
                     for results.iter().map(|item| {
                         let id = item.id.clone();
-                        let img = api::item_image_url_sized(item, "Primary", &props.auth.token, Some(300), None);
+                        let img = api::item_image_url_sized(
+                            item, "Primary", image_token, Some(300), None,
+                        );
                         let on_navigate = props.on_navigate.clone();
                         html! {
                             <div
@@ -3523,7 +3623,7 @@ fn syncplay_view(props: &AuthOnlyProps) -> Html {
                                             <tr>
                                                 <td>{&g.group_name}</td>
                                                 <td>{&g.state}</td>
-                                                <td>{g.participants.len()}</td>
+                                                <td>{g.participant_total()}</td>
                                             </tr>
                                         })
                                     }

@@ -17,7 +17,7 @@ use reqwest::redirect::Policy;
 use reqwest::Url;
 
 use crate::error::ApiError;
-use crate::extractors::AuthUser;
+use crate::extractors::MediaAuth;
 use crate::state::AppState;
 
 const MAX_REDIRECTS: usize = 5;
@@ -28,7 +28,7 @@ fn v4_refused(ip: Ipv4Addr) -> bool {
 }
 
 fn v6_refused(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    if let Some(v4) = crate::client_ip::embedded_ipv4(ip) {
         return v4_refused(v4);
     }
     ip.is_unspecified() || ip.is_multicast() || (ip.segments()[0] & 0xffc0) == 0xfe80
@@ -104,10 +104,11 @@ async fn validate_upstream(raw: &str) -> Result<(Url, Option<(String, Vec<Socket
 }
 
 pub async fn stream_channel(
-    _auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path(channel_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    auth.authorize_channel(&state, &channel_id).await?;
     let ch = state
         .db
         .get_live_tv_channel(&channel_id)
@@ -155,4 +156,30 @@ pub async fn stream_channel(
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ip_refused;
+
+    #[test]
+    fn metadata_address_is_refused_in_every_ipv6_spelling() {
+        for addr in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "::169.254.169.254",
+            "::",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(ip_refused(addr.parse().unwrap()), "{addr}");
+        }
+        // Loopback and LAN tuners, and public addresses in the embedded forms, stay allowed.
+        for addr in ["127.0.0.1", "::1", "192.168.1.5", "64:ff9b::5db8:d822", "2002:5db8:d822::1"] {
+            assert!(!ip_refused(addr.parse().unwrap()), "{addr}");
+        }
+    }
 }

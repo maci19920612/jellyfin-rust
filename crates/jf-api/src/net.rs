@@ -11,19 +11,24 @@ pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
+                || v4.octets()[0] == 0 // 0.0.0.0/8 ("this network")
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                // Benchmarking 198.18.0.0/15
+                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+                // Reserved 240.0.0.0/4 (includes 255.255.255.255)
+                || v4.octets()[0] >= 240
                 // CGNAT 100.64.0.0/10
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
         }
         std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = crate::client_ip::embedded_ipv4(v6) {
                 return is_forbidden_ip(std::net::IpAddr::V4(v4));
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
+            v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
                 || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
         }
@@ -97,6 +102,30 @@ mod tests {
             assert!(is_forbidden_ip(ip.parse().unwrap()), "{ip}");
         }
         assert!(!is_forbidden_ip("93.184.216.34".parse().unwrap()));
+    }
+
+    fn forbidden(s: &str) -> bool {
+        is_forbidden_ip(s.parse().expect("valid test address"))
+    }
+
+    #[test]
+    fn forbidden_ip_ranges() {
+        // IPv4 reserved ranges
+        assert!(forbidden("0.1.2.3")); // 0.0.0.0/8
+        assert!(forbidden("198.18.0.1")); // 198.18.0.0/15
+        assert!(forbidden("198.19.255.254"));
+        assert!(forbidden("240.0.0.1")); // 240.0.0.0/4
+        assert!(forbidden("255.255.255.255"));
+        // IPv6 forms embedding a forbidden IPv4
+        assert!(forbidden("64:ff9b::7f00:1")); // NAT64 64:ff9b::/96
+        assert!(forbidden("64:ff9b:1::7f00:1")); // NAT64 local-use 64:ff9b:1::/48
+        assert!(forbidden("2002:c0a8:0101::1")); // 6to4 2002::/16
+        assert!(forbidden("::127.0.0.1")); // IPv4-compatible ::/96
+        // Public controls, including IPv6 forms embedding a public IPv4
+        assert!(!forbidden("93.184.216.34"));
+        assert!(!forbidden("2606:4700::1"));
+        assert!(!forbidden("64:ff9b::5db8:d822"));
+        assert!(!forbidden("2002:5db8:d822::1"));
     }
 
     #[tokio::test]

@@ -144,7 +144,7 @@ pub fn identify_dialog(props: &IdentifyProps) -> Html {
                                     let (auth, id, result) = (props.auth.clone(), props.item_id.clone(), r.clone());
                                     let (busy, replace, on_applied, on_toast) =
                                         (busy.clone(), *replace_images, props.on_applied.clone(), props.on_toast.clone());
-                                    let poster = r.image_url.as_deref().map(|u| api::remote_image_src(&props.auth.token, u));
+                                    let poster = r.image_url.as_deref().map(|u| api::remote_image_src(props.auth.image_token.as_deref(), u));
                                     let title = match r.production_year {
                                         Some(y) => format!("{} ({y})", r.name),
                                         None => r.name.clone(),

@@ -299,7 +299,7 @@ fn render_card(
         })
     };
     let logo = if p.has_image {
-        html! { <img class="jf-plugin-logo" src={format!("/Plugins/{}/Image?api_key={}", p.id, auth.token)} alt="" /> }
+        html! { <img class="jf-plugin-logo" src={api::plugin_image_url(&p.id, auth.image_token.as_deref())} alt="" /> }
     } else {
         html! { <span class="jf-plugin-logo jf-plugin-logo-empty">{icons::settings(22)}</span> }
     };

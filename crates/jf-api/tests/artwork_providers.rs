@@ -70,7 +70,7 @@ async fn posters_ask_only_the_providers_the_library_uses() {
     std::fs::write(dir.join("Control Movie (2001).mkv"), b"not really a video").unwrap();
     let root = h.tmp_dir.join("movies").to_string_lossy().to_string();
     let lib = h.state.db.create_library("Movies", "movies", &[root]).await.unwrap();
-    jf_library::scan_library(&h.state.db, &lib).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir).await.unwrap();
     let movie = item_of(&h, "Movie").await;
     poster(&h, &token, &movie.id).await;
     let asked = seen.lock().unwrap().clone();

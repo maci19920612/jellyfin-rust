@@ -17,7 +17,7 @@ async fn movie_library(h: &TestHarness, name: &str, title: &str, people: Value) 
     let lib = h.state.db.create_library(name, "movies", &[dir.to_string_lossy().to_string()]).await.unwrap();
     let options = json!({ "DisabledMetadataFetchers": OFFLINE, "DisabledImageFetchers": OFFLINE });
     h.state.db.set_library_options(&lib.id, &options.to_string()).await.unwrap();
-    jf_library::scan_library(&h.state.db, &lib).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir).await.unwrap();
     let (rows, _) = h
         .state
         .db
@@ -190,7 +190,9 @@ async fn person_image_is_served() {
     let (st, _) = h.json_req(Method::GET, &uri, Some(&token), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND, "no photo yet");
 
-    let photo = h.tmp_dir.join("ada.png");
+    // Where the server keeps people's photos; it serves images from no other part of its data dir.
+    std::fs::create_dir_all(h.tmp_dir.join("people")).unwrap();
+    let photo = h.tmp_dir.join("people").join("ada.png");
     // A 1x1 PNG.
     let png: [u8; 67] = [
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
@@ -212,6 +214,18 @@ async fn person_image_is_served() {
     assert_eq!(&bytes[..], &png[..]);
     let (_, dto) = h.json_req(Method::GET, "/Persons/Ada%20Example", Some(&token), None).await;
     assert!(dto["ImageTags"]["Primary"].as_str().is_some_and(|t| !t.is_empty()));
+
+    // The web client fetches images with an image token instead of its session token.
+    let (st, body) = h.json_req(Method::POST, "/Auth/ImageToken", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let image_token = body["StreamToken"].as_str().expect("StreamToken");
+    let req = http::Request::builder()
+        .uri(format!("{uri}?stream_token={image_token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (st, _, bytes) = h.send(req).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&bytes[..], &png[..]);
 }
 
 #[tokio::test]

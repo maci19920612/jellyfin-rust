@@ -198,7 +198,7 @@ async fn add_tuner(
         .await?;
 
     if let Some(p) = local_m3u
-        && p.is_file()
+        && let Ok(p) = state.resolve_media_file(&p.to_string_lossy())
         && let Ok(content) = tokio::fs::read_to_string(&p).await
     {
         let channels = parse_m3u_playlist(&tuner.id, &content);

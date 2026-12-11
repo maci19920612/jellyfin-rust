@@ -122,7 +122,7 @@ pub fn person_page(props: &PersonPageProps) -> Html {
     };
 
     let photo = p.image_tags.get("Primary").map(|tag| {
-        format!("/Items/{}/Images/Primary?maxWidth=480&quality=90&tag={tag}&api_key={}", p.id, props.auth.token)
+        api::image_url_sized(&p.id, "Primary", props.auth.image_token.as_deref(), Some(tag), Some(480), None)
     });
     html! {
         <main class="jf-main">
@@ -219,7 +219,7 @@ pub fn person_page(props: &PersonPageProps) -> Html {
                             <div class="jf-person-items">
                                 {
                                     for items.iter().map(|item| {
-                                        render_shelf_poster_card(item, &props.auth.token, props.on_navigate.clone(), props.on_play.clone())
+                                        render_shelf_poster_card(item, props.auth.image_token.as_deref(), props.on_navigate.clone(), props.on_play.clone())
                                     })
                                 }
                             </div>

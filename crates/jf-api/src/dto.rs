@@ -639,6 +639,7 @@ fn build_media_source_with_streams(
             .max()
             .map(|m| m + 1)
             .unwrap_or(0);
+        // Only lists the sidecars' names; `get_subtitle` resolves the one it opens.
         for (offset, ext_sub) in
             jf_media::discover_external_subtitles(std::path::Path::new(path_str))
                 .into_iter()
@@ -696,6 +697,15 @@ pub struct QueryResult<T> {
     pub items: Vec<T>,
     pub total_record_count: i64,
     pub start_index: i64,
+}
+
+/// A stream token and its lifetime, from `POST /Items/{id}/StreamToken` or
+/// `POST /Auth/ImageToken`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct StreamTokenDto {
+    pub stream_token: String,
+    pub expires_in_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

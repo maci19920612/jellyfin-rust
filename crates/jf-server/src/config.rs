@@ -307,6 +307,21 @@ impl ServerConfig {
     }
 }
 
+/// Refuses a media dir that is the data dir: media files are served from the one, and the other
+/// holds the database. Run once the data dir exists. Either may lie inside the other.
+pub fn check_media_and_data_dirs(media_dir: &Path, data_dir: &Path) -> anyhow::Result<()> {
+    let (media, data) = (std::fs::canonicalize(media_dir), std::fs::canonicalize(data_dir));
+    if let (Ok(media), Ok(data)) = (media, data)
+        && media == data
+    {
+        anyhow::bail!(
+            "--media-dir and --data-dir must be different directories, but both are {}",
+            media.display()
+        );
+    }
+    Ok(())
+}
+
 fn load_toml(path: &Path) -> anyhow::Result<ServerConfig> {
     let raw = std::fs::read_to_string(path)?;
     Ok(toml::from_str(&raw)?)
@@ -419,5 +434,25 @@ mod tests {
         let args = CliArgs::try_parse_from(["jf-server", "--port", "8097"]).unwrap();
         assert!(args.command.is_none());
         assert_eq!(args.port, Some(8097));
+    }
+
+    #[test]
+    fn media_dir_must_not_be_the_data_dir() {
+        let base = std::env::temp_dir().join(format!("jf-dirs-{}", jf_db::new_id()));
+        let data = base.join("app_data");
+        std::fs::create_dir_all(data.join("media")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&data, base.join("data-link")).unwrap();
+
+        let err = check_media_and_data_dirs(&data, &data).unwrap_err().to_string();
+        assert!(err.contains("--media-dir") && err.contains("--data-dir"), "{err}");
+        #[cfg(unix)]
+        assert!(check_media_and_data_dirs(&base.join("data-link"), &data).is_err());
+        // Either may lie inside the other, and a media dir that doesn't exist yet is fine.
+        assert!(check_media_and_data_dirs(&data.join("media"), &data).is_ok());
+        assert!(check_media_and_data_dirs(&base, &data).is_ok());
+        assert!(check_media_and_data_dirs(&base.join("missing"), &data).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -30,7 +30,10 @@ impl TestHarness {
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db = jf_db::connect_in_memory().await.expect("in-memory db");
-        let state = AppState::new(db, tmp_dir.clone());
+        let secret = jf_auth::stream_token::load_or_create_secret(&db)
+            .await
+            .expect("stream token secret");
+        let state = AppState::new(db, tmp_dir.clone()).with_stream_token_secret(secret);
         let app = build_router(state.clone());
         Self {
             app,
@@ -56,7 +59,12 @@ impl TestHarness {
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let db = jf_db::connect_in_memory().await.expect("in-memory db");
-        let state = AppState::new(db, tmp_dir.clone()).with_media_dir(media_dir);
+        let secret = jf_auth::stream_token::load_or_create_secret(&db)
+            .await
+            .expect("stream token secret");
+        let state = AppState::new(db, tmp_dir.clone())
+            .with_media_dir(media_dir)
+            .with_stream_token_secret(secret);
         let app = build_router(state.clone());
         Self {
             app,
@@ -191,6 +199,32 @@ impl TestHarness {
 impl Drop for TestHarness {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
+/// A new directory under the system temp dir, removed with its contents when dropped. Holds
+/// what a test keeps outside the harness's data dir, such as a media dir.
+pub struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "jf_scratch_{}_{}",
+            name,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

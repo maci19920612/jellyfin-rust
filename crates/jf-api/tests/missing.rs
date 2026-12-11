@@ -128,7 +128,7 @@ async fn scan_keeps_virtual_episodes_and_replaces_them_with_files() {
     let (h, _, _, series) = setup("missing_scan").await;
     reconcile_missing(&h.state, &series, &list(vec![ep(1, 1), ep(1, 2), ep(2, 1)])).await.unwrap();
     let lib = h.state.db.get_library(&series.library_id).await.unwrap().unwrap();
-    jf_library::scan_library(&h.state.db, &lib).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir).await.unwrap();
     assert_eq!(children(&h).await.len(), 5, "a scan keeps virtual items");
     let virtual_season = h
         .state
@@ -143,7 +143,7 @@ async fn scan_keeps_virtual_episodes_and_replaces_them_with_files() {
     std::fs::write(show.join("Season 01").join("Show - S01E02.mkv"), b"not really a video").unwrap();
     std::fs::create_dir_all(show.join("Season 02")).unwrap();
     std::fs::write(show.join("Season 02").join("Show - S02E01.mkv"), b"not really a video").unwrap();
-    jf_library::scan_library(&h.state.db, &lib).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir).await.unwrap();
     assert_eq!(
         children(&h).await,
         [

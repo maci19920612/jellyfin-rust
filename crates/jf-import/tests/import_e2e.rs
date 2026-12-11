@@ -439,7 +439,7 @@ async fn rescan_after_import_keeps_imported_metadata() {
     let db = jf_db::connect_in_memory().await.unwrap();
     run_import(&db, &fx.options()).await.unwrap();
     for lib in db.list_libraries().await.unwrap() {
-        jf_library::scan_library(&db, &lib).await.unwrap();
+        jf_library::scan_library(&db, &lib, &fx.options().media_dir).await.unwrap();
     }
     let alpha = item_at(&db, &fx.alpha_file()).await;
     assert_eq!(alpha.name, "Alpha Edited");

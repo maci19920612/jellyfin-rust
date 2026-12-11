@@ -189,4 +189,20 @@ async fn manifest_and_image_are_served() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/png");
     assert!(bytes.starts_with(b"\x89PNG"));
+
+    // The web client loads the logo with its image token, not its session token.
+    let (st, body) = h.json_req(Method::POST, "/Auth/ImageToken", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let image_token = body["StreamToken"].as_str().expect("StreamToken");
+    let req = Request::builder()
+        .uri(format!("/Plugins/{NID}/Image?stream_token={image_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, bytes) = h.send(req).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(bytes.starts_with(b"\x89PNG"));
+    let (st, _, _) = h
+        .send(Request::builder().uri(format!("/Plugins/{NID}/Image")).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 }

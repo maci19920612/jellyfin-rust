@@ -56,29 +56,196 @@ fn configure_cast_context() {
     let _ = call_method(&ctx, "setOptions", &args);
 }
 
-/// Registers Google Cast Web Sender SDK initialization callback and configures
-/// `CastContext` with the Default Media Receiver as soon as the SDK loads.
-pub fn init_cast_framework() {
+const CAST_SDK_URL: &str =
+    "https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1";
+
+/// How long `ensure_cast_sdk` waits for the SDK before giving up.
+#[cfg(target_arch = "wasm32")]
+const CAST_SDK_TIMEOUT_MS: i32 = 10_000;
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// Promise (resolving to a bool) of the in-flight or finished SDK load.
+    static SDK_LOAD: std::cell::RefCell<Option<Promise>> = const { std::cell::RefCell::new(None) };
+}
+
+/// True for desktop Chromium browsers (Chrome, Edge, Opera, Brave, ...) on
+/// Windows, macOS, Linux or ChromeOS: the only browsers with a Cast sender.
+pub fn cast_button_visible_for_ua(ua: &str) -> bool {
+    let chromium = ua.contains("Chrome/") || ua.contains("Chromium/");
+    let mobile = ["Android", "iPhone", "iPad", "iPod", "CriOS", "EdgiOS", "FxiOS", "Mobile"]
+        .iter()
+        .any(|m| ua.contains(m));
+    let firefox = ua.contains("Firefox/");
+    chromium && !mobile && !firefox
+}
+
+/// Whether the cast button should be shown in this browser.
+pub fn cast_button_visible() -> bool {
+    web_sys::window()
+        .and_then(|w| w.navigator().user_agent().ok())
+        .is_some_and(|ua| cast_button_visible_for_ua(&ua))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_sdk_load() -> Promise {
+    Promise::new(&mut |resolve, _reject| {
+        let Some(win) = web_sys::window() else {
+            let _ = resolve.call1(&JsValue::NULL, &JsValue::FALSE);
+            return;
+        };
+        let on_available = {
+            let resolve = resolve.clone();
+            Closure::<dyn FnMut(bool)>::new(move |available: bool| {
+                if available {
+                    configure_cast_context();
+                }
+                let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(available));
+            })
+        };
+        let _ = Reflect::set(
+            &win,
+            &JsValue::from_str("__onGCastApiAvailable"),
+            on_available.as_ref().unchecked_ref(),
+        );
+        on_available.forget();
+
+        let on_error = {
+            let resolve = resolve.clone();
+            Closure::<dyn FnMut()>::new(move || {
+                let _ = resolve.call1(&JsValue::NULL, &JsValue::FALSE);
+            })
+        };
+        let on_timeout = Closure::<dyn FnMut()>::new(move || {
+            let _ = resolve.call1(&JsValue::NULL, &JsValue::FALSE);
+        });
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+            on_timeout.as_ref().unchecked_ref(),
+            CAST_SDK_TIMEOUT_MS,
+        );
+        on_timeout.forget();
+
+        let doc = gloo_utils::document();
+        if let Ok(script) = doc.create_element("script") {
+            let _ = script.set_attribute("src", CAST_SDK_URL);
+            let _ = script.set_attribute("async", "");
+            let _ = script.set_attribute("data-cast-sdk", "");
+            let _ = script
+                .add_event_listener_with_callback("error", on_error.as_ref().unchecked_ref());
+            if let Some(root) = doc.document_element() {
+                let _ = root.append_child(&script);
+            }
+        }
+        on_error.forget();
+    })
+}
+
+/// Loads the Google Cast Web Sender SDK on demand and resolves `true` once it
+/// is initialised (`CastContext` configured with the Default Media Receiver).
+///
+/// The script tag is injected once; concurrent and later calls share the same
+/// load and resolve immediately when the SDK is already available. Resolves
+/// `false` on a load error or after 10 seconds, and removes the failed script
+/// so that a later call can retry. Nothing is loaded until this is called.
+pub async fn ensure_cast_sdk() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         if cast_context().is_some() {
             configure_cast_context();
-            return;
+            return true;
         }
-        let Some(win) = web_sys::window() else {
-            return;
-        };
-        let cb = Closure::<dyn FnMut(bool)>::new(|available: bool| {
-            if available {
-                configure_cast_context();
-            }
+        let promise = SDK_LOAD.with(|slot| {
+            slot.borrow_mut()
+                .get_or_insert_with(start_sdk_load)
+                .clone()
         });
-        let _ = Reflect::set(
-            &win,
-            &JsValue::from_str("__onGCastApiAvailable"),
-            cb.as_ref().unchecked_ref(),
-        );
-        cb.forget();
+        let ok = JsFuture::from(promise)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok {
+            SDK_LOAD.with(|slot| slot.borrow_mut().take());
+            if let Ok(Some(script)) = gloo_utils::document().query_selector("script[data-cast-sdk]")
+            {
+                script.remove();
+            }
+        }
+        ok
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Why `request_cast_session_on_demand` did not connect.
+#[derive(Debug, PartialEq)]
+pub enum CastSessionError {
+    /// The click that loaded the SDK no longer has a user activation, so the
+    /// browser would refuse the dialog: the user should click again.
+    ClickAgain,
+    /// The Cast SDK could not be loaded or initialised.
+    Unavailable,
+    /// The user dismissed the dialog.
+    Cancelled,
+    /// No Cast receivers were found.
+    NoDevices,
+    /// Any other Cast error code.
+    Failed(String),
+}
+
+/// Reduces what `requestSession()` produced (the error code from a resolved
+/// string or a rejection; `None` for a resolved null/undefined) to an outcome.
+pub fn classify_session_result(code: Option<&str>) -> Result<(), CastSessionError> {
+    match code {
+        None => Ok(()),
+        Some("cancel") => Err(CastSessionError::Cancelled),
+        Some("receiver_unavailable") => Err(CastSessionError::NoDevices),
+        Some(other) => Err(CastSessionError::Failed(other.to_string())),
+    }
+}
+
+/// Toast text for a failed session request; `None` when nothing should be shown.
+pub fn session_error_message(err: &CastSessionError) -> Option<String> {
+    match err {
+        CastSessionError::ClickAgain => Some("Click cast again".to_string()),
+        CastSessionError::NoDevices => Some("No cast devices found".to_string()),
+        CastSessionError::Failed(code) => Some(format!("Cast failed ({code})")),
+        CastSessionError::Unavailable => Some("Cast SDK unavailable".to_string()),
+        CastSessionError::Cancelled => None,
+    }
+}
+
+/// `navigator.userActivation.isActive`; treated as active when unsupported.
+#[cfg(target_arch = "wasm32")]
+fn user_activation_active() -> bool {
+    let Some(win) = web_sys::window() else {
+        return true;
+    };
+    let nav: JsValue = win.navigator().into();
+    get_prop(&nav, "userActivation")
+        .and_then(|ua| get_prop(&ua, "isActive"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// Loads the SDK if needed, then opens the Cast session dialog.
+pub async fn request_cast_session_on_demand() -> Result<String, CastSessionError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let was_loaded = is_cast_sdk_available();
+        if !ensure_cast_sdk().await {
+            return Err(CastSessionError::Unavailable);
+        }
+        if !was_loaded && !user_activation_active() {
+            return Err(CastSessionError::ClickAgain);
+        }
+        request_cast_session().await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(CastSessionError::Unavailable)
     }
 }
 
@@ -114,24 +281,38 @@ pub fn connected_device_name() -> Option<String> {
 
 /// Opens the browser's Chromecast device picker via CastContext and returns the
 /// connected device name on success.
-pub async fn request_cast_session() -> Result<String, String> {
+pub async fn request_cast_session() -> Result<String, CastSessionError> {
     #[cfg(target_arch = "wasm32")]
     {
         configure_cast_context();
-        let ctx = cast_context().ok_or_else(|| "Cast SDK not available".to_string())?;
-        let prom_val = call_method(&ctx, "requestSession", &Array::new())?;
+        let ctx = cast_context().ok_or(CastSessionError::Unavailable)?;
+        let prom_val = call_method(&ctx, "requestSession", &Array::new())
+            .map_err(|_| CastSessionError::Unavailable)?;
         let promise: Promise = prom_val
             .dyn_into()
-            .map_err(|_| "requestSession did not return a Promise".to_string())?;
-        JsFuture::from(promise)
-            .await
-            .map_err(|e| format!("Cast session cancelled or failed: {e:?}"))?;
+            .map_err(|_| CastSessionError::Failed("no_promise".to_string()))?;
+        // The SDK may resolve with an error-code string or reject; handle both.
+        let code = match JsFuture::from(promise).await {
+            Ok(v) if v.is_null() || v.is_undefined() => None,
+            Ok(v) => Some(error_code(&v)),
+            Err(e) => Some(error_code(&e)),
+        };
+        classify_session_result(code.as_deref())?;
         Ok(connected_device_name().unwrap_or_else(|| "Chromecast".to_string()))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Err("Cast SDK unavailable outside wasm32".into())
+        Err(CastSessionError::Unavailable)
     }
+}
+
+/// Extracts a string error code from a string or an object with `code`/`message`.
+#[cfg(target_arch = "wasm32")]
+fn error_code(v: &JsValue) -> String {
+    v.as_string()
+        .or_else(|| get_prop(v, "code").and_then(|c| c.as_string()))
+        .or_else(|| get_prop(v, "message").and_then(|c| c.as_string()))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Disconnects the active Chromecast session (if any).
@@ -368,6 +549,50 @@ pub fn to_absolute_url(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_result_classification() {
+        assert_eq!(classify_session_result(None), Ok(()));
+        assert_eq!(classify_session_result(Some("cancel")), Err(CastSessionError::Cancelled));
+        assert_eq!(
+            classify_session_result(Some("receiver_unavailable")),
+            Err(CastSessionError::NoDevices)
+        );
+        assert_eq!(
+            classify_session_result(Some("session_error")),
+            Err(CastSessionError::Failed("session_error".to_string()))
+        );
+        assert_eq!(session_error_message(&CastSessionError::Cancelled), None);
+        assert_eq!(
+            session_error_message(&CastSessionError::NoDevices).as_deref(),
+            Some("No cast devices found")
+        );
+        assert_eq!(
+            session_error_message(&CastSessionError::Failed("x".into())).as_deref(),
+            Some("Cast failed (x)")
+        );
+    }
+
+    #[test]
+    fn cast_button_visible_only_on_desktop_chromium() {
+        let cases = [
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", true),
+            ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0", true),
+            ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", true),
+            ("Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", true),
+            ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 OPR/112.0.0.0", true),
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Brave/126", true),
+            ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36", false),
+            ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/126.0.0.0 Mobile/15E148 Safari/604.1", false),
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:127.0) Gecko/20100101 Firefox/127.0", false),
+            ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15", false),
+            ("Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", false),
+            ("", false),
+        ];
+        for (ua, expected) in cases {
+            assert_eq!(cast_button_visible_for_ua(ua), expected, "{ua}");
+        }
+    }
 
     #[test]
     fn chromecast_quality_mapping_and_url_helpers() {
