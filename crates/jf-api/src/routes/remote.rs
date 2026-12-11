@@ -15,7 +15,7 @@ use jf_plugin_sdk::{ImageType, ItemKind, SearchParams};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, MediaAuth};
 use crate::providers::{self, Builtin, Source, SourceId};
 use crate::refresh::RefreshOptions;
 use crate::state::AppState;
@@ -290,12 +290,12 @@ fn image_content_type(bytes: &[u8]) -> Option<&'static str> {
 /// A remote image the server offered in the last hour (a search result's poster, an image in
 /// the picker), served from the server so the page needs no outside image sources.
 async fn remote_image_proxy(
-    auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Query(q): Query<ProxyQuery>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
-    if !auth.user.is_admin {
+    if !auth.images_user(&state).await?.is_admin {
         return Err(ApiError::Forbidden);
     }
     let url = q.image_url.trim();

@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::error::ApiError;
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, MediaAuth};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -242,10 +242,11 @@ async fn update_plugin_config(
 }
 
 async fn plugin_image(
-    _auth: AuthUser,
+    auth: MediaAuth,
     State(state): State<AppState>,
     Path(plugin_id): Path<String>,
 ) -> Result<Response, ApiError> {
+    auth.images_user(&state).await?;
     let row = plugin_row(&state, &plugin_id).await?;
     let path = image_path(&row, manifest_of(&row).as_ref())
         .ok_or_else(|| ApiError::NotFound("the plugin has no image".into()))?;

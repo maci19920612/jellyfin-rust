@@ -160,6 +160,12 @@ impl MediaAuth {
             .await
     }
 
+    /// The user fetching an image that belongs to no item, such as a plugin's logo: the
+    /// session's, or the stream token's if the token is for images.
+    pub async fn images_user(&self, state: &AppState) -> Result<UserRow, ApiError> {
+        self.user_if(state, |scope| *scope == StreamScope::Images).await
+    }
+
     /// The user watching Live TV channel `channel_id`, which every signed-in user may: the
     /// session's, or the stream token's if the token is for that channel.
     pub async fn authorize_channel(
