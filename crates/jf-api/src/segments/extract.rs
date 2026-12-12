@@ -110,7 +110,7 @@ impl<'a> Run<'a> {
         };
         // A library that does not use chapter names keeps no chapter segments.
         let chapter_segments = chapters.unwrap_or_default();
-        changed += usize::from(self.store(item, CHAPTERS_PROVIDER, &chapter_segments).await);
+        changed += usize::from(self.store(item, CHAPTERS_PROVIDER, &chapter_segments).await.unwrap_or(false));
 
         let Some(kind) = ItemKind::parse(&item.item_type).filter(|k| matches!(k, ItemKind::Episode | ItemKind::Movie))
         else {
@@ -135,7 +135,11 @@ impl<'a> Run<'a> {
             match self.state.plugins.get_segments(&plugin.id, params).await {
                 Ok(found) => {
                     let segments = from_plugin(item, &provider, found);
-                    changed += usize::from(self.store(item, &provider, &segments).await);
+                    // Only an answer that was stored counts as answered: the next scan asks again.
+                    let Some(stored) = self.store(item, &provider, &segments).await else {
+                        continue;
+                    };
+                    changed += usize::from(stored);
                     if let Err(e) = self.state.db.record_segment_run(&item.id, &provider).await {
                         warn!(item = %item.id, error = %e, "could not record a segment provider run");
                     }
@@ -149,12 +153,13 @@ impl<'a> Run<'a> {
         changed
     }
 
-    async fn store(&self, item: &ItemRow, provider: &str, segments: &[MediaSegmentDto]) -> bool {
+    /// Stores what `provider` found: whether that changed anything, or `None` when it failed.
+    async fn store(&self, item: &ItemRow, provider: &str, segments: &[MediaSegmentDto]) -> Option<bool> {
         match self.state.db.replace_provider_segments(&item.id, provider, segments).await {
-            Ok(changed) => changed,
+            Ok(changed) => Some(changed),
             Err(e) => {
                 warn!(item = %item.id, provider, error = %e, "could not store segments");
-                false
+                None
             }
         }
     }

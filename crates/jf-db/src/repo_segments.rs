@@ -57,19 +57,22 @@ impl Db {
         segments: &[MediaSegmentDto],
     ) -> Result<bool, sqlx::Error> {
         let item_id = normalize_id(item_id);
-        let mut tx = self.pool().begin().await?;
+        // Read outside the transaction: a transaction that reads and then writes can fail with
+        // SQLITE_BUSY in WAL mode when another connection wrote in between; one that starts
+        // with a write waits for the lock instead (busy_timeout).
         let existing: Vec<SegmentColumns> = sqlx::query_as(
             "SELECT id, item_id, segment_type, start_ticks, end_ticks, provider_id FROM media_segments
              WHERE item_id = ? AND provider_id = ?",
         )
         .bind(&item_id)
         .bind(provider_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(self.pool())
         .await?;
         let existing: Vec<MediaSegmentRow> = existing.into_iter().map(to_row).collect();
         if spans(existing.iter().map(|r| &r.segment)) == spans(segments.iter()) {
             return Ok(false);
         }
+        let mut tx = self.pool().begin().await?;
         sqlx::query("DELETE FROM media_segments WHERE item_id = ? AND provider_id = ?")
             .bind(&item_id)
             .bind(provider_id)
@@ -288,5 +291,38 @@ mod tests {
         assert_eq!(page.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [item.as_str()]);
         assert!(db.list_segment_items(1, 100).await.unwrap().is_empty());
         assert_eq!(db.count_segment_items().await.unwrap(), 1);
+    }
+
+    /// Writers on other connections between a replacement's read and its write must not make
+    /// it fail (a read transaction upgraded to a write gets SQLITE_BUSY in WAL mode).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_replacements_do_not_fail() {
+        let dir = std::env::temp_dir().join(format!("jf-segments-{}", uuid::Uuid::new_v4().simple()));
+        let db = crate::connect(&dir.join("jellyfin.db")).await.unwrap();
+        let lib = db.create_library("Shows", "tvshows", &[]).await.unwrap();
+        let item = ItemRow {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            library_id: lib.id.clone(),
+            item_type: "Episode".into(),
+            path: Some("/media/e.mkv".into()),
+            ..Default::default()
+        };
+        db.upsert_item(&item).await.unwrap();
+        let mut writers = Vec::new();
+        for t in 0..8i64 {
+            let (db, item) = (db.clone(), item.id.clone());
+            writers.push(tokio::spawn(async move {
+                for i in 0..40i64 {
+                    let segs = vec![seg("", &item, "Intro", t * 1000 + i, t * 1000 + i + 10)];
+                    db.replace_provider_segments(&item, &format!("plugin:{}", t % 2), &segs).await?;
+                    db.record_segment_run(&item, &format!("plugin:{t}")).await?;
+                }
+                Ok::<_, sqlx::Error>(())
+            }));
+        }
+        for w in writers {
+            w.await.unwrap().expect("no writer fails");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
