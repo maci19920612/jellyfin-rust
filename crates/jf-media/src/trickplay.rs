@@ -132,12 +132,20 @@ pub(crate) fn set_priority(nice: i32) {
     let _ = nice;
 }
 
-/// The size of a frame `width` px wide of a `src_w`x`src_h` picture with sample aspect ratio
-/// `sar`: no wider than the picture is displayed, both sides even.
+/// The width of the frames made for requested width `width` of a video `video_width` px wide
+/// (stored, not displayed): no wider than the video, and even. Upstream's rule, which the server
+/// also uses to tell which widths a video has.
+pub fn capped_width(width: u32, video_width: Option<u32>) -> u32 {
+    (width.min(video_width.unwrap_or(u32::MAX)) & !1).max(2)
+}
+
+/// The size of the frames made for requested width `width` of a `src_w`x`src_h` picture with
+/// sample aspect ratio `sar`: [`capped_width`] wide, as tall as the displayed aspect ratio
+/// makes it, both sides even.
 pub fn frame_size(src_w: u32, src_h: u32, sar: (i32, i32), width: u32) -> (u32, u32) {
     let (num, den) = if sar.0 > 0 && sar.1 > 0 { sar } else { (1, 1) };
     let display_w = (f64::from(src_w.max(2)) * f64::from(num) / f64::from(den)).max(2.0);
-    let w = ((f64::from(width).min(display_w).floor() as u32) & !1).max(2);
+    let w = capped_width(width, Some(src_w));
     let h = f64::from(w) * f64::from(src_h.max(2)) / display_w;
     let h = (((h / 2.0).round() as u32) * 2).max(2);
     (w, h)
@@ -488,8 +496,11 @@ mod tests {
         assert_eq!(frame_size(1920, 1080, (1, 1), 320), (320, 180));
         // Anamorphic NTSC widescreen.
         assert_eq!(frame_size(720, 480, (32, 27), 320), (320, 180));
-        // Never wider than the video is shown.
+        // Never wider than the video is stored, as upstream (an anamorphic one too).
         assert_eq!(frame_size(640, 360, (0, 1), 1280), (640, 360));
+        assert_eq!(frame_size(720, 480, (32, 27), 1280), (720, 406));
+        assert_eq!(capped_width(1280, Some(721)), 720);
+        assert_eq!(capped_width(321, None), 320);
         assert_eq!(frame_size(1440, 1080, (4, 3), 320), (320, 180));
         // Portrait, odd results rounded to even.
         assert_eq!(frame_size(1080, 1920, (1, 1), 320), (320, 568));
