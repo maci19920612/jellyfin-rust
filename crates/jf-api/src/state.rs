@@ -290,7 +290,7 @@ impl AppState {
             info!("starting background library scan");
             match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                 Ok(summary) => {
-                    crate::segments::extract::after_scan(&state).await;
+                    crate::segments::extract::spawn_after_scan(&state);
                     let thumbs =
                         crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
                     info!(
@@ -443,7 +443,7 @@ impl AppState {
                 "RefreshLibrary" => {
                     match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                         Ok(_) => {
-                            crate::segments::extract::after_scan(&state).await;
+                            crate::segments::extract::spawn_after_scan(&state);
                             crate::routes::metadata::pregenerate_missing_thumbnails(&state, None)
                                 .await;
                             None

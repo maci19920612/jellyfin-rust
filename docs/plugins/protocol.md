@@ -369,8 +369,9 @@ person, for `"kind": "Person"`) whose provider ids match an entry of `refresh`.
 Server → plugin, request. The media segments (intro, credits, recap, preview, commercial) of an
 episode or movie. The server never sends the file: it sends what it knows about the item, its
 runtime and its chapters, so a plugin can look the item up in an online database or a list of
-its own. Asked when a library scan finds an item the plugin has not answered for yet, when an
-item is refreshed, and by the *Media Segment Scan* task (Dashboard → Scheduled Tasks), for the
+its own. Asked after a library scan (in the background) about items the plugin has not answered
+for yet, when an item is refreshed, and by the *Media Segment Scan* task (Dashboard → Scheduled
+Tasks), for the
 `kinds` the plugin declares (`Episode` and `Movie`). A library can turn the plugin off in its
 `DisabledMediaSegmentProviders` (by `providerName`).
 
@@ -398,12 +399,16 @@ item is refreshed, and by the *Media Segment Scan* task (Dashboard → Scheduled
 ```
 
 - `type` is one of the [segment types](#segment-types); times are in ticks (100 ns; one second
-  is 10000000). Answer `{"segments": []}` when the plugin knows nothing about the item.
+  is 10000000). Answer `{"segments": []}` when the plugin knows nothing about the item: the
+  server remembers the answer, and later scans do not ask about the item again (a refresh or
+  the task does). When the plugin cannot look the item up right now (its service is down, an
+  API key is missing), answer an error instead: the next scan asks again.
 - Segments must start at 0 or later and end after they start; others are dropped, as is
   everything after the first 100.
 - The answer replaces what the plugin answered for the item before. Segments from other
   providers (chapter names, other plugins, imports) are kept; clients get them all.
-- A failed request keeps the plugin's earlier segments and is asked again at the next scan.
+- A failed request keeps the plugin's earlier segments and is asked again at the next scan. After
+  three failures in a row the server stops asking the plugin until the next scan or task run.
 
 ### `$/cancelRequest`
 

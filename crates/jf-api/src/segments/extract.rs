@@ -1,9 +1,12 @@
 //! The segment step: each library's segment providers (chapter names, then plugins with the
 //! `segments` capability) are asked about an item, and what each finds replaces what it stored
-//! before. Runs after library scans (plugins only for items they have not answered for yet),
-//! when an item is refreshed, and as the "Media Segment Scan" task.
+//! before. Runs in the background after library scans, as a run of the "Media Segment Scan"
+//! task that asks plugins only about items they have not answered for yet; when an item is
+//! refreshed; and when an admin runs that task, which asks every provider again.
 
 use std::collections::{HashMap, HashSet};
+
+use chrono::Utc;
 
 use jf_db::{ItemRow, MediaSegmentDto};
 use jf_plugin_sdk::{Capability, ChapterMarker, ItemKind, SegmentsParams};
@@ -18,6 +21,34 @@ const PAGE: i64 = 200;
 
 /// Most segments kept from one provider for one item.
 const MAX_SEGMENTS: usize = 100;
+
+/// A plugin that fails this many times in a row is not asked again during the same run, so a
+/// plugin whose service is down does not hold a run up for 30 s per item.
+const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// The Media Segment Scan task's key (upstream's).
+pub const TASK_ID: &str = "TaskExtractMediaSegments";
+
+/// Consecutive failures of each plugin during one run.
+#[derive(Debug, Default)]
+struct Failures(HashMap<String, u32>);
+
+impl Failures {
+    fn gave_up(&self, plugin: &str) -> bool {
+        self.0.get(plugin).is_some_and(|n| *n >= MAX_CONSECUTIVE_FAILURES)
+    }
+
+    /// Counts a failure; true when the run now gives up on the plugin.
+    fn failed(&mut self, plugin: &str) -> bool {
+        let n = self.0.entry(plugin.to_owned()).or_insert(0);
+        *n += 1;
+        *n == MAX_CONSECUTIVE_FAILURES
+    }
+
+    fn succeeded(&mut self, plugin: &str) {
+        self.0.remove(plugin);
+    }
+}
 
 /// Which plugins a run asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +90,7 @@ struct Run<'a> {
     libraries: HashMap<String, Providers>,
     series: HashMap<String, Option<ItemRow>>,
     answered: HashMap<String, HashSet<String>>,
+    failures: Failures,
 }
 
 impl<'a> Run<'a> {
@@ -70,6 +102,7 @@ impl<'a> Run<'a> {
             libraries: HashMap::new(),
             series: HashMap::new(),
             answered: HashMap::new(),
+            failures: Failures::default(),
         }
     }
 
@@ -118,6 +151,9 @@ impl<'a> Run<'a> {
         };
         for plugin in plugins.iter().filter(|p| p.manifest.kinds.contains(&kind)) {
             let provider = plugin_provider(&plugin.id);
+            if self.failures.gave_up(&plugin.id) {
+                continue;
+            }
             if self.ask == AskPlugins::IfNew && self.has_answered(&provider, &item.id).await {
                 continue;
             }
@@ -134,6 +170,7 @@ impl<'a> Run<'a> {
             };
             match self.state.plugins.get_segments(&plugin.id, params).await {
                 Ok(found) => {
+                    self.failures.succeeded(&plugin.id);
                     let segments = from_plugin(item, &provider, found);
                     // Only an answer that was stored counts as answered: the next scan asks again.
                     let Some(stored) = self.store(item, &provider, &segments).await else {
@@ -147,7 +184,12 @@ impl<'a> Run<'a> {
                         ids.insert(item.id.clone());
                     }
                 }
-                Err(e) => warn!(plugin = %plugin.name, item = %item.id, error = %e, "segment provider failed"),
+                Err(e) => {
+                    warn!(plugin = %plugin.name, item = %item.id, error = %e, "segment provider failed");
+                    if self.failures.failed(&plugin.id) {
+                        warn!(plugin = %plugin.name, "segment provider failed {MAX_CONSECUTIVE_FAILURES} times in a row, not asked again in this run");
+                    }
+                }
             }
         }
         changed
@@ -230,9 +272,51 @@ pub async fn run_all(state: &AppState, ask: AskPlugins, progress: impl Fn(f64)) 
     Ok(changed)
 }
 
-/// The segment step after a library scan.
+/// The segment step after a library scan: chapter names for every item, plugins for the items
+/// they have not answered for.
 pub async fn after_scan(state: &AppState) {
     if let Err(e) = run_all(state, AskPlugins::IfNew, |_| {}).await {
         warn!(error = %e, "media segment step after the scan failed");
+    }
+}
+
+/// Starts [`after_scan`] in the background as a run of the Media Segment Scan task, so the scan
+/// does not wait for plugins and the dashboard shows the progress. Does nothing when the task
+/// is already running.
+pub fn spawn_after_scan(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if !state.tasks.mark_running(TASK_ID).await {
+            return;
+        }
+        let started = Utc::now().to_rfc3339();
+        let (tasks, id) = (state.tasks.clone(), TASK_ID);
+        let progress = move |percent: f64| {
+            let tasks = tasks.clone();
+            tokio::spawn(async move { tasks.set_progress(id, percent).await });
+        };
+        let err = run_all(&state, AskPlugins::IfNew, progress).await.err().map(|e| e.to_string());
+        state.tasks.mark_finished(TASK_ID, started, err).await;
+        let list = state.tasks.list().await;
+        state.ws_hub.broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_gives_up_on_a_plugin_after_three_failures_in_a_row() {
+        let mut f = Failures::default();
+        assert!(!f.gave_up("p"));
+        assert!(!f.failed("p"));
+        f.succeeded("p");
+        assert!(!f.failed("p"));
+        assert!(!f.failed("p"));
+        assert!(!f.gave_up("p"), "a success started the count again");
+        assert!(f.failed("p"), "the third failure in a row gives up");
+        assert!(f.gave_up("p"));
+        assert!(!f.gave_up("q"), "other plugins are still asked");
     }
 }

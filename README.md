@@ -320,9 +320,10 @@ Playback → Media Segment Actions) and other Jellyfin clients get them from
 - `POST /MediaSegments/{itemId}` (administrators; not an upstream endpoint), which replaces the
   segments set through it.
 
-Segments are stored when a library scan finds a file (plugins are asked only about files they
-have not answered for), when an item is refreshed, and by the **Media Segment Scan** task in
-Dashboard → Scheduled Tasks, which asks every provider about every episode and movie again.
+Segments are stored after each library scan, in the background as a run of the **Media Segment
+Scan** task (plugins are asked only about files they have not answered for), when an item is
+refreshed, and when you run that task in Dashboard → Scheduled Tasks, which asks every provider
+about every episode and movie again.
 Chapter segments always follow the library's current patterns. jellyfin-rust does not analyse
 audio or video itself, so files without chapters get segments only from plugins or an import.
 
