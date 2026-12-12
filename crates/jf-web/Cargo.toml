@@ -37,6 +37,7 @@ web-sys = { version = "0.3", features = [
     "TextTrack",
     "TextTrackList",
     "TextTrackMode",
+    "TimeRanges",
     "Window",
 ] }
 yew = { version = "0.21", features = ["csr"] }

@@ -10,7 +10,10 @@ use crate::icons;
 use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
 
 mod loaded;
-use loaded::element_time_offset;
+use loaded::{
+    LoadedBar, buffered_ranges, element_time_offset, loaded_for, loaded_fractions,
+    loaded_gradient_css,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectRatio {
@@ -754,6 +757,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     };
     let base_offset = use_state(|| if resume_secs > 5.0 { resume_secs } else { 0.0 });
     let seek_generation = use_state(|| 0u64);
+    let loaded = use_state_eq(LoadedBar::default);
     let current_time = use_state(|| *base_offset);
     let scrubbing_time = use_state(|| Option::<f64>::None);
     let duration_secs = use_state(|| {
@@ -1086,8 +1090,34 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
+    // Reads what the element has loaded onto the seek bar: on `progress` (data arrived, the only
+    // signal while paused), on `timeupdate` (Chrome grows `buffered` during a transcode without
+    // `progress` events), and on `seeked`, `loadeddata` and `loadedmetadata`. No timers:
+    // `use_state_eq` and the rounding render only changes the bar can show.
+    let refresh_loaded = {
+        let video_ref = video_ref.clone();
+        let loaded = loaded.clone();
+        let offset = element_time_offset(is_direct, *base_offset);
+        let item_duration = *duration_secs;
+        let generation = *seek_generation;
+        Callback::from(move |()| {
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                // Direct play takes the file's own duration, as `on_timeupdate` does.
+                let file_duration = v.duration();
+                let duration = if is_direct && file_duration.is_finite() && file_duration > 0.0 {
+                    file_duration
+                } else {
+                    item_duration
+                };
+                let fracs = loaded_fractions(&buffered_ranges(&v), offset, duration);
+                loaded.set(LoadedBar { generation, fracs });
+            }
+        })
+    };
+
     let on_timeupdate = {
         let video_ref = video_ref.clone();
+        let refresh_loaded = refresh_loaded.clone();
         let current_time = current_time.clone();
         let duration_secs = duration_secs.clone();
         let is_buffering = is_buffering.clone();
@@ -1111,6 +1141,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     autoplay_blocked.set(false);
                 }
                 *last_video_time.borrow_mut() = t;
+                refresh_loaded.emit(());
                 if scrubbing_active {
                     return;
                 }
@@ -1813,6 +1844,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 onloadedmetadata={Callback::from({
                     let video_ref = video_ref.clone();
                     let duration_secs = duration_secs.clone();
+                    let refresh_loaded = refresh_loaded.clone();
                     let base = *base_offset;
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
@@ -1826,6 +1858,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 v.set_current_time(base);
                             }
                         }
+                        refresh_loaded.emit(());
                     }
                 })}
                 onplay={Callback::from({
@@ -1872,13 +1905,19 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 onloadeddata={Callback::from({
                     let is_buffering = is_buffering.clone();
                     let video_ref = video_ref.clone();
+                    let refresh_loaded = refresh_loaded.clone();
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.ready_state() >= 2
                         {
                             is_buffering.set(false);
                         }
+                        refresh_loaded.emit(());
                     }
+                })}
+                onprogress={Callback::from({
+                    let refresh_loaded = refresh_loaded.clone();
+                    move |_| refresh_loaded.emit(())
                 })}
                 onwaiting={Callback::from({
                     let is_buffering = is_buffering.clone();
@@ -1956,12 +1995,14 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 onseeked={Callback::from({
                     let is_buffering = is_buffering.clone();
                     let video_ref = video_ref.clone();
+                    let refresh_loaded = refresh_loaded.clone();
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.ready_state() >= 3
                         {
                             is_buffering.set(false);
                         }
+                        refresh_loaded.emit(());
                     }
                 })}
                 onerror={Callback::from({
@@ -2688,8 +2729,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         step="any"
                         value={displayed_time.to_string()}
                         style={format!(
-                            "--jf-range-frac:{:.5};",
-                            (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0)
+                            "--jf-range-frac:{:.5};--jf-range-loaded:{};",
+                            (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0),
+                            loaded_gradient_css(loaded_for(&loaded, *seek_generation))
                         )}
                         oninput={on_scrubber_input}
                         onchange={on_scrubber_change}
