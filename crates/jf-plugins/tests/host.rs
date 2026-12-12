@@ -30,7 +30,7 @@ fn manifest() -> String {
         "version": "1.0.0",
         "entry": "jf-test-plugin",
         "providerName": "Test provider",
-        "capabilities": ["metadata", "images", "episodeList", "tasks"],
+        "capabilities": ["metadata", "images", "episodeList", "tasks", "segments"],
         "kinds": ["Series", "Season", "Episode", "Movie", "Person"],
         "providerIds": [{ "key": "Test", "name": "Test", "kinds": ["Series", "Episode"] }],
         "displayOrders": [{ "id": "official", "name": "Aired" }, { "id": "dvd", "name": "DVD" }],
@@ -336,4 +336,24 @@ async fn disabled_plugins_are_not_started() {
     let host = host(&db, &root, fast());
     host.start_all().await;
     assert!(matches!(host.runtime_status(ID).await, RuntimeStatus::Stopped));
+}
+
+#[tokio::test]
+async fn answers_segments() {
+    let intro = json!([{ "type": "Intro", "startTicks": 200_000_000i64, "endTicks": 500_000_000i64 }]);
+    let (db, root) = setup("segments", json!({ "mode": "ok", "segments": { "Show - S01E03.mkv": intro } })).await;
+    let host = host(&db, &root, fast());
+    host.start_all().await;
+    assert!(host.active().await[0].capabilities.contains(&Capability::Segments));
+    let params = SegmentsParams {
+        kind: ItemKind::Episode,
+        lookup: Lookup { name: "Show - S01E03".into(), path: Some("Show - S01E03.mkv".into()), ..Default::default() },
+        runtime_ticks: Some(1_800_000_000),
+        chapters: vec![],
+    };
+    let segs = host.get_segments(ID, params.clone()).await.unwrap();
+    assert_eq!(segs, [SegmentInfo { segment_type: SegmentType::Intro, start_ticks: 200_000_000, end_ticks: 500_000_000 }]);
+    let other = SegmentsParams { lookup: Lookup { path: Some("Other.mkv".into()), ..Default::default() }, ..params };
+    assert!(host.get_segments(ID, other).await.unwrap().is_empty());
+    host.shutdown_all().await;
 }

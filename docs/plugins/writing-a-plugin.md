@@ -299,6 +299,7 @@ plugin host, including the sandbox (`cargo test -p jf-plugins --test examples`).
 
 - Answer `metadata.search` so the Identify dialog finds items by name.
 - Add `images` (`images.list`), `episodeList` (`episodes.list`, for episode orders and missing
-  episodes) or `tasks` (`tasks.run`). The [protocol reference](protocol.md) has an example of each.
+  episodes), `tasks` (`tasks.run`) or `segments` (`segments.get`, intros and credits for the
+  Skip button). The [protocol reference](protocol.md) has an example of each.
 - Declare `providerIds` and `externalUrls` so items get your ids and links.
 - [`plugins/tvdb`](../../plugins/tvdb) is a complete plugin using all of them.

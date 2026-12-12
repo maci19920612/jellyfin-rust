@@ -24,7 +24,7 @@ use crate::supervisor::{PluginProcess, ProgressFn, ProgressMap, StderrTail};
 #[derive(Debug, Clone)]
 pub struct Timings {
     pub init_timeout: Duration,
-    /// For `metadata.*`, `images.list` and `episodes.list`.
+    /// For `metadata.*`, `images.list`, `episodes.list` and `segments.get`.
     pub call_timeout: Duration,
     pub max_in_flight: usize,
     /// Delays before restarts after a crash; the last one repeats.
@@ -445,6 +445,12 @@ impl PluginHost {
 
     pub async fn list_episodes(&self, id: &str, params: EpisodesParams) -> Result<EpisodeListResult, HostError> {
         self.call(id, methods::EPISODES_LIST, params, Some(self.inner.timings.call_timeout)).await
+    }
+
+    pub async fn get_segments(&self, id: &str, params: SegmentsParams) -> Result<Vec<SegmentInfo>, HostError> {
+        let r: SegmentsResult =
+            self.call(id, methods::SEGMENTS_GET, params, Some(self.inner.timings.call_timeout)).await?;
+        Ok(r.segments)
     }
 
     /// Runs a task with no time limit, reporting its progress (0 to 100).

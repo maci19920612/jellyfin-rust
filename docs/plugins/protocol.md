@@ -38,8 +38,8 @@ Protocol version **1**, manifest version **1**. For a guided introduction, read
 2. **`initialize`** is the first request. Answer within **10 seconds**. Answer `ready: false` with a
    `message` when the plugin cannot work yet (for example without an API key): the dashboard shows
    it as *Not configured* with your message, and the server sends it no metadata requests.
-3. **Requests.** `metadata.search`, `metadata.get`, `images.list` and `episodes.list` must be
-   answered within **30 seconds**; `tasks.run` has no limit. When the server stops waiting, it sends
+3. **Requests.** `metadata.search`, `metadata.get`, `images.list`, `episodes.list` and
+   `segments.get` must be answered within **30 seconds**; `tasks.run` has no limit. When the server stops waiting, it sends
    `$/cancelRequest` for that request.
 4. **Settings change.** When an admin saves settings, the running plugin gets `configure` with the
    complete new settings. Reject them with error `-32602` to keep the old ones; accept them with
@@ -109,7 +109,7 @@ The manifest lives in the plugin's folder. The server reads it when it starts.
 | `entry` | **required** | The program to start, relative to the plugin's folder. It must stay inside the folder and be executable; scripts need a `#!` line. |
 | `protocol` | optional | `1`, the only version. |
 | `image` | optional | A `png`, `jpg`, `svg` or `webp` file in the folder, shown as the plugin's logo. |
-| `capabilities` | optional | What the plugin implements: `metadata` (`metadata.search` and `metadata.get`), `images` (`images.list`), `episodeList` (`episodes.list`), `tasks` (`tasks.run`). |
+| `capabilities` | optional | What the plugin implements: `metadata` (`metadata.search` and `metadata.get`), `images` (`images.list`), `episodeList` (`episodes.list`), `tasks` (`tasks.run`), `segments` (`segments.get`; see [Versions](#versions)). |
 | `providerName` | optional | The name in provider lists (library options, Identify results). Defaults to `name`. |
 | `kinds` | optional | The item kinds the plugin provides for: `Series`, `Season`, `Episode`, `Movie`, `Person`, `BoxSet`. |
 | `providerIds` | optional | Provider id keys the plugin understands, with a display name and the kinds they apply to. They are shown in the metadata editor and Identify dialog. |
@@ -364,6 +364,47 @@ While it runs, report progress (0 to 100) with the token:
 The server shows the progress as 0–90 % of the task, then fully refreshes every library item (or
 person, for `"kind": "Person"`) whose provider ids match an entry of `refresh`.
 
+### `segments.get`
+
+Server → plugin, request. The media segments (intro, credits, recap, preview, commercial) of an
+episode or movie. The server never sends the file: it sends what it knows about the item, its
+runtime and its chapters, so a plugin can look the item up in an online database or a list of
+its own. Asked when a library scan finds an item the plugin has not answered for yet, when an
+item is refreshed, and by the *Media Segment Scan* task (Dashboard → Scheduled Tasks), for the
+`kinds` the plugin declares (`Episode` and `Movie`). A library can turn the plugin off in its
+`DisabledMediaSegmentProviders` (by `providerName`).
+
+```json
+{"jsonrpc": "2.0", "id": 8, "method": "segments.get", "params": {
+  "kind": "Episode",
+  "lookup": {
+    "name": "Example Show - S01E03",
+    "path": "Example Show - S01E03.mkv",
+    "indexNumber": 3,
+    "parentIndexNumber": 1,
+    "providerIds": {"Tvdb": "654322"},
+    "series": {"name": "Example Show", "year": 2001, "providerIds": {"Tvdb": "123456"}}
+  },
+  "runtimeTicks": 26400000000,
+  "chapters": [{"startTicks": 0, "name": "Chapter 01"}, {"startTicks": 1200000000, "name": "Chapter 02"}]
+}}
+```
+
+```json
+{"jsonrpc": "2.0", "id": 8, "result": {"segments": [
+  {"type": "Intro", "startTicks": 200000000, "endTicks": 500000000},
+  {"type": "Outro", "startTicks": 25200000000, "endTicks": 26400000000}
+]}}
+```
+
+- `type` is one of the [segment types](#segment-types); times are in ticks (100 ns; one second
+  is 10000000). Answer `{"segments": []}` when the plugin knows nothing about the item.
+- Segments must start at 0 or later and end after they start; others are dropped, as is
+  everything after the first 100.
+- The answer replaces what the plugin answered for the item before. Segments from other
+  providers (chapter names, other plugins, imports) are kept; clients get them all.
+- A failed request keeps the plugin's earlier segments and is asked again at the next scan.
+
 ### `$/cancelRequest`
 
 Server → plugin, notification. The server no longer waits for the request with this `id`. Stop
@@ -442,6 +483,12 @@ Every field is optional; send only what you know.
 
 `Primary`, `Backdrop`, `Banner`, `Logo`, `Art`, `Thumb`.
 
+### Segment types
+
+`Intro`, `Outro` (credits), `Recap`, `Preview`, `Commercial`, `Unknown`: upstream Jellyfin's
+`MediaSegmentType` names. Clients offer to skip them; what they do with each type is the user's
+choice.
+
 ## Errors
 
 | Code | Meaning | When |
@@ -455,11 +502,17 @@ Every field is optional; send only what you know.
 | `-32002` | Rate limited | The web service the plugin uses refused because of too many requests. |
 | `-32800` | Request cancelled | The answer to a cancelled request. |
 
-A failed `metadata.get` or `images.list` does not stop a refresh: the server goes on with the next
-provider.
+A failed `metadata.get`, `images.list` or `segments.get` does not stop a refresh: the server goes
+on with the next provider.
 
 ## Versions
 
 The server rejects a manifest whose `manifestVersion` or `protocol` it does not support, and stops
 a plugin whose `initialize` answer has another `protocolVersion`. New optional fields may be added
 to version 1 at any time, which is why unknown fields must be ignored.
+
+New capabilities and their methods are added to version 1 too; a plugin without them keeps
+working unchanged, and the server never sends a method of a capability the plugin does not
+declare. `segments` (`segments.get`) is newer than the first servers with plugins: a server
+older than it rejects a manifest that lists it (the plugin shows as *Malfunctioned*), so a plugin
+that must also run on such servers should ship a manifest without it.

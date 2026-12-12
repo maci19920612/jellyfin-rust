@@ -25,6 +25,10 @@ With protocol version 1 a plugin can:
   absolute order) and show missing episodes;
 - declare **provider ids** (such as `Tvdb`) and **external links** shown on item pages;
 - run **scheduled tasks** that ask the server to refresh items;
+- provide **media segments** (intros, credits, recaps, previews, commercials) for episodes and
+  movies from what the server knows about them (names, numbers, provider ids, runtime, chapter
+  names), for example from an online database or a list of their own. The web player and other
+  clients show *Skip Intro* for them;
 - declare **settings**, which an admin edits in Dashboard → Plugins.
 
 A plugin cannot change the web client, add API endpoints, react to playback, or read your media
@@ -41,7 +45,7 @@ jellyfin-rust is not a .NET program and cannot load them. Copying a Jellyfin plu
 | TheTVDB | Rewritten as a jellyfin-rust plugin ([`plugins/tvdb`](../../plugins/tvdb)); not installed by default. It needs your own TheTVDB API key. |
 | TMDb | Built into the server (`--tmdb-api-key`); not a plugin. |
 | Jellyfin Enhanced | Not available. It changes the web client and adds server endpoints, which plugins cannot do. |
-| Intro Skipper | Not available. It analyses the audio and video of media files, which plugins cannot read. |
+| Intro Skipper | Not available. It analyses the audio and video of media files, which plugins cannot read. A plugin with the `segments` capability can provide intros and credits from other sources, the server finds them in chapter names, and `import-jellyfin` copies the segments Intro Skipper found. |
 | Trakt | Not available. It needs playback events and per-user accounts, which protocol 1 does not provide. |
 | Any other | Not available unless someone writes it as a jellyfin-rust plugin. |
 

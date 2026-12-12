@@ -10,6 +10,10 @@
 //! - `reject-config`: rejects `configure` with an error on `apiKey`;
 //! - `not-ready`: initializes with `ready: false`;
 //! - `env`, `probe-fs`: report the environment, or what the sandbox allows, in `initialize`.
+//!
+//! `segments.get` answers from settings: `segments` maps a file name to its segments;
+//! `segmentsCounter: true` answers an Intro from 0 to n seconds on the n-th call;
+//! `segmentsFail: true` fails.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +30,7 @@ struct TestPlugin {
     calls: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    segment_calls: AtomicUsize,
 }
 
 impl TestPlugin {
@@ -81,6 +86,7 @@ impl Plugin for TestPlugin {
                 Capability::Images,
                 Capability::EpisodeList,
                 Capability::Tasks,
+                Capability::Segments,
             ],
             ready,
             message,
@@ -196,6 +202,25 @@ impl Plugin for TestPlugin {
         seasons.sort();
         seasons.dedup();
         Ok(EpisodeListResult { seasons, episodes, remove_all_missing: false })
+    }
+
+    async fn get_segments(&self, params: SegmentsParams, _ctx: Context) -> Result<SegmentsResult, RpcError> {
+        let call = self.segment_calls.fetch_add(1, Ordering::SeqCst) as i64 + 1;
+        let flag = |key: &str| self.setting(key).and_then(|v| v.as_bool()).unwrap_or(false);
+        if flag("segmentsFail") {
+            return Err(RpcError::internal("segments failed on purpose".into()));
+        }
+        if flag("segmentsCounter") {
+            let intro = SegmentInfo { segment_type: SegmentType::Intro, start_ticks: 0, end_ticks: call * TICKS_PER_SECOND };
+            return Ok(SegmentsResult { segments: vec![intro] });
+        }
+        let file = params.lookup.path.unwrap_or_default();
+        let segments = self
+            .setting("segments")
+            .and_then(|by_file| by_file.get(&file).cloned())
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok(SegmentsResult { segments })
     }
 
     async fn run_task(&self, params: TaskRunParams, ctx: Context) -> Result<TaskRunResult, RpcError> {
