@@ -116,28 +116,36 @@ pub async fn pregenerate(state: &AppState, library_id: Option<&str>) -> usize {
     made
 }
 
-/// Once: deletes the grabs made before they were taken at 10 % of the runtime (the keyframe at or
-/// before 15 s, often an intro or a black frame). Returns whether it ran; the caller then makes
-/// them again with [`pregenerate`].
-pub async fn migrate(state: &AppState) -> bool {
+/// Once: takes again the grabs made before they were taken at 10 % of the runtime (the keyframe
+/// at or before 15 s, often an intro or a black frame), one at a time, each replacing its file
+/// in place, so the old one is served until then. Meant to run in the background after start; a
+/// restart before it ends starts it over. Returns how many it took again, or None when it had
+/// run before.
+pub async fn migrate(state: &AppState) -> Option<usize> {
     if state.db.get_config(VERSION_KEY).await.ok().flatten().as_deref() == Some(VERSION) {
-        return false;
+        return None;
     }
-    let dir = state.data_dir.join("thumbs");
-    let mut removed = 0usize;
-    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+    let mut redone = 0usize;
+    if let Ok(mut entries) = tokio::fs::read_dir(state.data_dir.join("thumbs")).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
-            let is_jpeg = entry.path().extension().is_some_and(|e| e == "jpg");
-            if is_jpeg && tokio::fs::remove_file(entry.path()).await.is_ok() {
-                removed += 1;
+            let path = entry.path();
+            let Some(id) = path.file_stem().filter(|_| path.extension().is_some_and(|e| e == "jpg")) else {
+                continue;
+            };
+            let Ok(Some(item)) = state.db.get_item_by_id(&id.to_string_lossy()).await else {
+                continue;
+            };
+            let video = item.path.as_deref().and_then(|p| state.resolve_media_file(p).ok());
+            if let Some(video) = video.filter(|v| v.is_file()) {
+                if jf_media::extract_thumbnail_jpeg(&video, &path).await {
+                    redone += 1;
+                }
             }
         }
     }
-    if state.db.set_config(VERSION_KEY, VERSION).await.is_err() {
-        return false;
+    let _ = state.db.set_config(VERSION_KEY, VERSION).await;
+    if redone > 0 {
+        info!(redone, "took video thumbnails again, at 10 % of the runtime");
     }
-    if removed > 0 {
-        info!(removed, "grabbing video thumbnails again, at 10 % of the runtime");
-    }
-    true
+    Some(redone)
 }

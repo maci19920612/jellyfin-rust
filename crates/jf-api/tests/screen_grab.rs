@@ -145,21 +145,25 @@ async fn a_refresh_lists_the_grab_when_no_provider_has_an_image() {
 }
 
 #[tokio::test]
-async fn grabs_from_before_are_taken_again_once() {
+async fn grabs_from_before_are_taken_again_once_in_place() {
     let fx = fixture("grab_migrate", &[]).await;
     let id = fx.episode_id().await;
     let old = jf_api::screen_grab::grab_path(&fx.h.state.data_dir, &id);
     std::fs::create_dir_all(old.parent().unwrap()).unwrap();
     std::fs::write(&old, b"an old frame").unwrap();
+    // One no frame can be taken for again stays, rather than leaving nothing to show.
+    let orphan = jf_api::screen_grab::grab_path(&fx.h.state.data_dir, "ffff0000000000000000000000000000");
+    std::fs::write(&orphan, b"another old frame").unwrap();
 
-    assert!(jf_api::screen_grab::migrate(&fx.h.state).await);
-    assert!(!old.exists());
-    assert_eq!(jf_api::screen_grab::pregenerate(&fx.h.state, None).await, 1);
+    assert_eq!(jf_api::screen_grab::migrate(&fx.h.state).await, Some(1));
     assert!(std::fs::read(&old).unwrap().starts_with(&[0xFF, 0xD8]));
+    assert_eq!(std::fs::read(&orphan).unwrap(), b"another old frame");
+    assert_eq!(jf_api::screen_grab::pregenerate(&fx.h.state, None).await, 0);
     assert!(fx.item(&id).await["ImageTags"].get("Primary").is_some());
     // Only once.
-    assert!(!jf_api::screen_grab::migrate(&fx.h.state).await);
-    assert!(old.exists());
+    std::fs::write(&old, b"an old frame").unwrap();
+    assert_eq!(jf_api::screen_grab::migrate(&fx.h.state).await, None);
+    assert_eq!(std::fs::read(&old).unwrap(), b"an old frame");
 }
 
 #[tokio::test]
