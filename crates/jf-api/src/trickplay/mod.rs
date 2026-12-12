@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use chrono::{Local, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use jf_db::{ItemQuery, ItemRow, TrickplayInfoRow};
 use jf_media::trickplay::{capped_width, generate_trickplay, sheet_dir_name, TrickplayParams};
 use tokio_util::sync::CancellationToken;
@@ -534,10 +534,12 @@ pub async fn run_task(state: &AppState) -> Result<(), String> {
     refresh_all(state, &options, videos, &cancel, Some(TASK_ID)).await
 }
 
-/// After a library scan: deletes the sheets of removed items, and makes those of new and
-/// changed videos in libraries that extract them during scans. With `ScanBehavior` `Blocking`
-/// this waits for them; otherwise they are made in the background.
-pub async fn after_scan(state: &AppState) {
+/// After a library scan that started at `since`: deletes the sheets of removed items, and makes
+/// those of videos the scan found or whose file changed, in libraries that extract them during
+/// scans, as upstream makes them while refreshing those items. With `ScanBehavior` `Blocking`
+/// this waits for them; otherwise they are made in the background. Other videos without sheets
+/// wait for the daily task.
+pub async fn after_scan(state: &AppState, since: DateTime<Utc>) {
     prune_orphans(state).await;
     let options = match settings::load(&state.db).await {
         Ok(options) => options,
@@ -551,13 +553,22 @@ pub async fn after_scan(state: &AppState) {
     })
     .await
     {
-        Ok(videos) if !videos.is_empty() => videos,
-        Ok(_) => return,
+        Ok(videos) => videos,
         Err(e) => {
             warn!(error = %e, "could not list the videos for trickplay images");
             return;
         }
     };
+    let mut found = Vec::new();
+    for (item, switches) in videos {
+        if new_or_changed(state, &item, since).await {
+            found.push((item, switches));
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let videos = found;
     let cancel = state.trickplay.token();
     let state = state.clone();
     let behavior = options.scan_behavior;
@@ -571,6 +582,25 @@ pub async fn after_scan(state: &AppState) {
         ScanBehavior::NonBlocking => {
             tokio::spawn(job);
         }
+    }
+}
+
+/// Whether `item` is new since `since` and has no sheets, or its file is not the one its sheets
+/// were made from.
+async fn new_or_changed(state: &AppState, item: &ItemRow, since: DateTime<Utc>) -> bool {
+    let rows = state.db.get_trickplay_infos(&item.id).await.unwrap_or_default();
+    if rows.is_empty() {
+        return DateTime::parse_from_rfc3339(&item.date_created).is_ok_and(|created| created >= since);
+    }
+    let Some(path) = item.path.as_deref() else {
+        return false;
+    };
+    match tokio::fs::metadata(path).await {
+        Ok(meta) => {
+            let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            rows.iter().any(|r| r.source_size != size || r.source_mtime != modified_ms(&meta))
+        }
+        Err(_) => false,
     }
 }
 

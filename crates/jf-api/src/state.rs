@@ -291,11 +291,12 @@ impl AppState {
         let flag = self.scan_in_progress.clone();
         tokio::spawn(async move {
             info!("starting background library scan");
+            let started = Utc::now();
             match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                 Ok(summary) => {
                     let thumbs =
                         crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
-                    crate::trickplay::after_scan(&state).await;
+                    crate::trickplay::after_scan(&state, started).await;
                     info!(
                         libraries = summary.libraries_scanned,
                         upserted = summary.items_upserted,
@@ -444,11 +445,12 @@ impl AppState {
             let started = Utc::now().to_rfc3339();
             let err = match id.as_str() {
                 "RefreshLibrary" => {
+                    let scan_started = Utc::now();
                     match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                         Ok(_) => {
                             crate::routes::metadata::pregenerate_missing_thumbnails(&state, None)
                                 .await;
-                            crate::trickplay::after_scan(&state).await;
+                            crate::trickplay::after_scan(&state, scan_started).await;
                             None
                         }
                         Err(e) => Some(e.to_string()),

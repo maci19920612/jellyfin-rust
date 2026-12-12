@@ -189,6 +189,7 @@ async fn a_linked_trickplay_folder_next_to_the_video_is_not_written_through() {
 
 #[tokio::test]
 async fn a_scan_makes_sheets_where_asked_and_drops_those_of_removed_files() {
+    let before = chrono::Utc::now();
     let fx = fixture("tp_scan").await;
     let mut options = settings::load(&fx.h.state.db).await.unwrap();
     options.scan_behavior = settings::ScanBehavior::Blocking;
@@ -196,11 +197,12 @@ async fn a_scan_makes_sheets_where_asked_and_drops_those_of_removed_files() {
 
     // Enabled, but not during scans: nothing.
     fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
-    trickplay::after_scan(&fx.h.state).await;
+    trickplay::after_scan(&fx.h.state, before).await;
     assert!(fx.rows().await.is_empty());
 
+    // The episode is new since `before`.
     fx.set_switches(json!({ "ExtractTrickplayImagesDuringLibraryScan": true })).await;
-    trickplay::after_scan(&fx.h.state).await;
+    trickplay::after_scan(&fx.h.state, before).await;
     assert_eq!(fx.rows().await.len(), 1);
 
     std::fs::remove_file(&fx.file).unwrap();
@@ -209,7 +211,7 @@ async fn a_scan_makes_sheets_where_asked_and_drops_those_of_removed_files() {
     // A folder of sheets nothing lists goes too.
     let stray = trickplay::data_root(&fx.h.state.data_dir, "ffff0000000000000000000000000000");
     std::fs::create_dir_all(stray.join("160 - 3x3")).unwrap();
-    trickplay::after_scan(&fx.h.state).await;
+    trickplay::after_scan(&fx.h.state, chrono::Utc::now()).await;
     assert!(fx.rows().await.is_empty());
     assert!(!fx.data_root().exists());
     assert!(!stray.exists());
@@ -562,4 +564,37 @@ async fn two_videos_of_one_name_do_not_share_a_trickplay_folder() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     assert!(other_dir.join("0.jpg").is_file());
     assert_eq!(db.get_trickplay_infos(other).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_scan_makes_sheets_of_new_and_changed_videos_only() {
+    let fx = fixture("tp_scan_new").await;
+    let db = &fx.h.state.db;
+    let mut options = settings::load(db).await.unwrap();
+    options.scan_behavior = settings::ScanBehavior::Blocking;
+    settings::save(db, &options).await.unwrap();
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": true }))
+        .await;
+
+    // A video found by the scan gets sheets; one that was there before waits for the task.
+    let scan = chrono::Utc::now();
+    let second = fx.file.with_file_name("Show - S01E02.mkv");
+    std::fs::copy(&fx.file, &second).unwrap();
+    jf_library::scan_library(db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    trickplay::after_scan(&fx.h.state, scan).await;
+    let new_id = db.get_item_by_path(&second.to_string_lossy()).await.unwrap().unwrap().id;
+    assert!(fx.rows().await.is_empty());
+    assert_eq!(db.get_trickplay_infos(&new_id).await.unwrap().len(), 1);
+
+    // A video whose file changed gets new ones; an unchanged one keeps its own.
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let made = fx.rows().await[0].created_at.clone();
+    let kept = db.get_trickplay_infos(&new_id).await.unwrap()[0].created_at.clone();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&fx.file).unwrap().set_modified(later).unwrap();
+    let scan = chrono::Utc::now();
+    jf_library::scan_library(db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    trickplay::after_scan(&fx.h.state, scan).await;
+    assert_ne!(fx.rows().await[0].created_at, made);
+    assert_eq!(db.get_trickplay_infos(&new_id).await.unwrap()[0].created_at, kept);
 }
