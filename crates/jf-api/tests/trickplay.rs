@@ -626,3 +626,38 @@ async fn a_metadata_refresh_scan_makes_sheets_of_new_videos() {
     }
     assert_eq!(rows.len(), 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trickplay_folder_that_cannot_be_deleted_does_not_stop_deleting_a_season() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture("tp_delete_locked").await;
+    let second = fx.file.with_file_name("Show - S01E02.mkv");
+    std::fs::copy(&fx.file, &second).unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    let db = &fx.h.state.db;
+    let second_id = db.get_item_by_path(&second.to_string_lossy()).await.unwrap().unwrap().id;
+    let season = db.get_item_by_id(&fx.episode_id).await.unwrap().unwrap().season_id.unwrap();
+    // Folders upstream Jellyfin left, as another user: their files cannot be deleted.
+    let mut locked = Vec::new();
+    for file in [&fx.file, &second] {
+        let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
+        let sheets = file.with_file_name(format!("{stem}.trickplay")).join("320 - 10x10");
+        std::fs::create_dir_all(&sheets).unwrap();
+        std::fs::write(sheets.join("0.jpg"), b"jpeg").unwrap();
+        std::fs::set_permissions(&sheets, std::fs::Permissions::from_mode(0o555)).unwrap();
+        locked.push(sheets);
+    }
+
+    let _ = fx.h.json_req(Method::DELETE, &format!("/Items/{season}"), Some(&fx.token), None).await;
+    // Both episodes went, whatever is left of the folders.
+    let gone = (!fx.file.exists(), !second.exists());
+    let rows = (
+        db.get_item_by_id(&fx.episode_id).await.unwrap().is_none(),
+        db.get_item_by_id(&second_id).await.unwrap().is_none(),
+    );
+    for sheets in &locked {
+        let _ = std::fs::set_permissions(sheets, std::fs::Permissions::from_mode(0o755));
+    }
+    assert_eq!((gone, rows), ((true, true), (true, true)));
+}

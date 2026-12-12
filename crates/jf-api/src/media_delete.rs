@@ -76,8 +76,11 @@ pub async fn delete_item_media(state: &AppState, item: &ItemRow) -> Result<(), A
             remove_file(&sidecar, item)?;
         }
         crate::trickplay::remove_item(state, &leaf.id).await;
-        if let Some(folder) = trickplay_folder(file) {
-            std::fs::remove_dir_all(&folder).or_else(not_found_ok).map_err(|e| storage(&folder, item, &e))?;
+        // Images made from the video: one that cannot be deleted stops nothing else.
+        if let Some(folder) = trickplay_folder(file)
+            && let Err(e) = std::fs::remove_dir_all(&folder).or_else(not_found_ok)
+        {
+            tracing::warn!(folder = %folder.display(), error = %e, "could not delete a trickplay folder");
         }
     }
 
