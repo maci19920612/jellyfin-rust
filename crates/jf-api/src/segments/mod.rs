@@ -29,13 +29,21 @@ pub const IMPORT_PROVIDER_PREFIX: &str = "import:";
 /// The built-in provider's name, as `DisabledMediaSegmentProviders` lists it.
 pub const CHAPTERS_PROVIDER_NAME: &str = "Chapter Names";
 
-/// The segment providers a library can turn off, in the order they run: chapter names, then the
-/// running plugins with the `segments` capability, by provider name.
+/// The segment providers a library can turn off, by provider name: chapter names, the running
+/// plugins with the `segments` capability, and imported segments when there are any.
 pub async fn provider_names(state: &AppState) -> Vec<String> {
     let plugins = state.plugins.active().await;
     let with_segments = plugins.into_iter().filter(|p| p.capabilities.contains(&jf_plugin_sdk::Capability::Segments));
-    std::iter::once(CHAPTERS_PROVIDER_NAME.to_owned()).chain(with_segments.map(|p| p.provider_name)).collect()
+    let mut names: Vec<String> =
+        std::iter::once(CHAPTERS_PROVIDER_NAME.to_owned()).chain(with_segments.map(|p| p.provider_name)).collect();
+    if state.db.has_imported_segments().await.unwrap_or(false) {
+        names.push(IMPORT_PROVIDER_NAME.to_owned());
+    }
+    names
 }
+
+/// The provider name that turns imported segments off in `DisabledMediaSegmentProviders`.
+pub const IMPORT_PROVIDER_NAME: &str = "Jellyfin Import";
 
 /// Provider id of a plugin's segments.
 pub fn plugin_provider(plugin_id: &str) -> String {
@@ -163,6 +171,9 @@ impl Visibility<'_> {
     pub fn counts(&self, provider_id: &str) -> bool {
         if provider_id == CHAPTERS_PROVIDER {
             return false;
+        }
+        if provider_id.starts_with(IMPORT_PROVIDER_PREFIX) {
+            return !self.options.is_disabled(IMPORT_PROVIDER_NAME);
         }
         match provider_id.strip_prefix("plugin:") {
             Some(id) => self.plugin_names.get(id).is_some_and(|name| !self.options.is_disabled(name)),
@@ -379,6 +390,18 @@ mod tests {
         let chapters = vec![row(CHAPTERS_PROVIDER, "Recap", 0, 5).segment];
         // An uninstalled plugin's segments are hidden too.
         assert!(merge(stored, chapters, &vis).is_empty());
+    }
+
+    #[test]
+    fn imported_segments_are_turned_off_by_their_provider_name() {
+        let names = HashMap::new();
+        let options = SegmentOptions {
+            disabled_media_segment_providers: Some(vec!["jellyfin import".into()]),
+            ..Default::default()
+        };
+        let vis = Visibility { options: &options, plugin_names: &names };
+        let stored = vec![row("import:abc", "Intro", 10, 20), row(API_PROVIDER, "Outro", 90, 100)];
+        assert_eq!(spans(&merge(stored, vec![], &vis)), [("Outro", 90)]);
     }
 
     #[test]

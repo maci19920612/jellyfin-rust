@@ -97,15 +97,23 @@ impl Db {
         Ok(true)
     }
 
-    /// Stores segments under their own ids and items (replacing rows with the same id), for
-    /// imports. Returns how many were written.
-    pub async fn insert_media_segments(
+    /// Replaces the imported segments (providers `import:…`, from `import-jellyfin`) of
+    /// `item_ids` with `segments`, in one transaction: importing again drops what upstream no
+    /// longer has. Segments keep upstream's ids. Returns how many were stored.
+    pub async fn replace_imported_segments(
         &self,
-        segments: &[MediaSegmentDto],
-        provider_id: &str,
+        item_ids: &[String],
+        segments: &[MediaSegmentRow],
     ) -> Result<usize, sqlx::Error> {
+        // The transaction starts with a write, so it never has to upgrade a read lock.
         let mut tx = self.pool().begin().await?;
-        for seg in segments {
+        for item in item_ids {
+            sqlx::query("DELETE FROM media_segments WHERE item_id = ? AND provider_id LIKE 'import:%'")
+                .bind(normalize_id(item))
+                .execute(&mut *tx)
+                .await?;
+        }
+        for MediaSegmentRow { segment: seg, provider_id } in segments {
             sqlx::query(
                 "INSERT OR REPLACE INTO media_segments
                  (id, item_id, segment_type, start_ticks, end_ticks, provider_id) VALUES (?, ?, ?, ?, ?, ?)",
@@ -121,6 +129,13 @@ impl Db {
         }
         tx.commit().await?;
         Ok(segments.len())
+    }
+
+    /// Whether any imported segments (providers `import:…`) are stored.
+    pub async fn has_imported_segments(&self) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM media_segments WHERE provider_id LIKE 'import:%')")
+            .fetch_one(self.pool())
+            .await
     }
 
     /// For each of `item_ids` that has stored segments, the providers that stored them.
@@ -196,7 +211,7 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use crate::{connect_in_memory, Db, ItemRow, MediaSegmentDto};
+    use crate::{connect_in_memory, Db, ItemRow, MediaSegmentDto, MediaSegmentRow};
 
     async fn db_with_item() -> (Db, String) {
         let db = connect_in_memory().await.unwrap();
@@ -267,12 +282,24 @@ mod tests {
     async fn imported_segments_keep_their_ids() {
         let (db, item) = db_with_item().await;
         let rows = vec![seg("d1", &item, "Intro", 1, 2)];
-        assert_eq!(db.insert_media_segments(&rows, "import:abc").await.unwrap(), 1);
+        let imported: Vec<MediaSegmentRow> =
+            rows.iter().map(|s| MediaSegmentRow { segment: s.clone(), provider_id: "import:abc".into() }).collect();
+        let items = [item.clone()];
+        assert_eq!(db.replace_imported_segments(&items, &imported).await.unwrap(), 1);
         // Importing the same rows again replaces them instead of adding copies.
-        assert_eq!(db.insert_media_segments(&rows, "import:abc").await.unwrap(), 1);
+        assert_eq!(db.replace_imported_segments(&items, &imported).await.unwrap(), 1);
         let stored = db.list_media_segment_rows(&item).await.unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].provider_id, "import:abc");
+        assert!(db.has_imported_segments().await.unwrap());
+
+        // Importing again drops what upstream no longer has, and only imported segments.
+        let api = MediaSegmentDto { id: "a".repeat(32), ..rows[0].clone() };
+        db.replace_provider_segments(&item, "api", &[api]).await.unwrap();
+        assert_eq!(db.replace_imported_segments(&items, &[]).await.unwrap(), 0);
+        let stored = db.list_media_segment_rows(&item).await.unwrap();
+        assert_eq!(stored.iter().map(|r| r.provider_id.as_str()).collect::<Vec<_>>(), ["api"]);
+        assert!(!db.has_imported_segments().await.unwrap());
     }
 
     #[tokio::test]

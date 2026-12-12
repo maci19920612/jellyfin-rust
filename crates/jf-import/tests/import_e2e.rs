@@ -552,6 +552,21 @@ async fn imports_media_segments_of_matched_items() {
     // Importing again replaces them instead of adding copies.
     run_import(&db, &fx.options()).await.unwrap();
     assert_eq!(db.list_media_segment_rows(&e01.id).await.unwrap().len(), 2);
+
+    // A segment upstream no longer has (here E01's Intro) goes at the next import.
+    {
+        use sqlx::{ConnectOptions, Connection};
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(fx.from.join("data/jellyfin.db"))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM MediaSegments WHERE Type = 5").execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+    run_import(&db, &fx.options()).await.unwrap();
+    let rows = db.list_media_segment_rows(&e01.id).await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.segment.segment_type.as_str()).collect::<Vec<_>>(), ["Outro"]);
 }
 
 #[tokio::test]

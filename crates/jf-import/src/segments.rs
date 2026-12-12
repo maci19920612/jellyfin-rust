@@ -1,9 +1,9 @@
 //! Upstream media segments (intros, credits and so on, from Intro Skipper or another segment
 //! provider), matched to jellyfin-rust items by path.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use jf_db::{Db, MediaSegmentDto};
+use jf_db::{Db, MediaSegmentDto, MediaSegmentRow};
 
 use crate::items::PathIndex;
 use crate::paths::normalize_guid;
@@ -20,8 +20,9 @@ const PROVIDER_PREFIX: &str = "import:";
 /// `MediaSegments` columns: Id, ItemId, Type, StartTicks, EndTicks, SegmentProviderId.
 type SegmentColumns = (String, String, i64, i64, i64, String);
 
-/// Copies upstream's segments of matched items. Segments keep their ids, so importing again
-/// replaces them instead of adding copies.
+/// Copies upstream's segments of matched items. Each matched item's imported segments are
+/// replaced with upstream's current ones, so importing again neither adds copies nor keeps
+/// segments upstream no longer has.
 pub(crate) async fn import_segments(
     db: &Db,
     up: &Upstream,
@@ -37,7 +38,7 @@ pub(crate) async fn import_segments(
     .fetch_all(&up.pool)
     .await?;
 
-    let mut by_provider: BTreeMap<String, Vec<MediaSegmentDto>> = BTreeMap::new();
+    let mut segments: Vec<MediaSegmentRow> = Vec::new();
     for (id, item_id, segment_type, start, end, provider) in rows {
         let Some(local) = index.local_id(&item_id) else {
             report.segments_skipped += 1;
@@ -57,16 +58,18 @@ pub(crate) async fn import_segments(
         }
         // Upstream's provider ids are 32 hex digits (an MD5 of the provider's name).
         let provider: String = provider.chars().filter(char::is_ascii_alphanumeric).collect();
-        by_provider.entry(provider.to_ascii_lowercase()).or_default().push(MediaSegmentDto {
-            id,
-            item_id: local.to_string(),
-            segment_type: segment_type.to_string(),
-            start_ticks: start,
-            end_ticks: end,
+        segments.push(MediaSegmentRow {
+            segment: MediaSegmentDto {
+                id,
+                item_id: local.to_string(),
+                segment_type: segment_type.to_string(),
+                start_ticks: start,
+                end_ticks: end,
+            },
+            provider_id: format!("{PROVIDER_PREFIX}{}", provider.to_ascii_lowercase()),
         });
     }
-    for (provider, segments) in by_provider {
-        report.segments_imported += db.insert_media_segments(&segments, &format!("{PROVIDER_PREFIX}{provider}")).await?;
-    }
+    let matched: Vec<String> = index.local_ids().map(str::to_owned).collect::<BTreeSet<_>>().into_iter().collect();
+    report.segments_imported += db.replace_imported_segments(&matched, &segments).await?;
     Ok(())
 }

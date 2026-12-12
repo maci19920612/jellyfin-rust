@@ -147,7 +147,7 @@ Open **http://127.0.0.1:8096/web/index.html** in your browser:
 - **Libraries**: each upstream library becomes a library with its folders that lie inside the `media` volume; folders outside it are skipped. A library with the same name gets the missing folders added.
 - **Playlists** (with their owner) and **collections**, in order.
 - **Metadata and artwork**: name, sort name, original title, overview, year, premiere date, ratings, genres, studios, cast, date added, and the Primary, Backdrop, Banner, Logo and Thumb images. Images stored inside upstream's own folders are copied into `appData/posters`, so the old install can be removed afterwards.
-- **Media segments**: the intros, credits, recaps, previews and commercials upstream's segment providers (Intro Skipper, the chapter segments plugin…) found, with their types and times, so **Skip Intro** keeps working. Importing again replaces them instead of adding copies.
+- **Media segments**: the intros, credits, recaps, previews and commercials upstream's segment providers (Intro Skipper, the chapter segments plugin…) found, with their types and times, so **Skip Intro** keeps working. Importing again replaces each matched item's imported segments with upstream's current ones (no copies, and segments upstream no longer has are dropped).
 - **Locks**: upstream's "lock this item" and locked fields. jellyfin-rust honours them: rescans and metadata refreshes leave a locked item alone and keep locked fields. Rescans also no longer clear values the file or NFO has none for, so imported and hand-edited metadata survive. The metadata editor has a **Lock this item** checkbox, and `POST /Items/{id}` accepts `LockData` and `LockedFields`.
 
 Not imported: passwords, tags, taglines, provider IDs, per-user ratings, remembered audio and subtitle tracks, collection, playlist and person images, display preferences, devices, API keys, Live TV, plugins and their settings. Jellyfin 10.10 and older keep their library in a different database; upgrade upstream to 10.11 first.
@@ -315,11 +315,13 @@ Playback → Media Segment Actions) and other Jellyfin clients get them from
   `/Libraries/AvailableOptions` lists the segment providers as `MediaSegmentProviders`.
 - **Plugins** with the `segments` capability (see [Plugins](#plugins) and
   [`plugins/example-segments`](plugins/example-segments)), for files without usable chapters. A
-  library can turn a plugin off by listing its provider name in `DisabledMediaSegmentProviders`.
+  library can turn a plugin off by listing its provider name in `DisabledMediaSegmentProviders`;
+  a plugin that is disabled or uninstalled no longer contributes its segments.
 - **`import-jellyfin`**, which copies the segments upstream's providers (such as Intro Skipper)
-  found.
+  found. A library turns them off with `DisabledMediaSegmentProviders: ["Jellyfin Import"]`.
 - `POST /MediaSegments/{itemId}` (administrators; not an upstream endpoint), which replaces the
-  segments set through it.
+  segments set through it. Other providers' segments stay; turn a provider off for the library
+  to hide its segments.
 
 Segments are stored after each library scan, in the background as a run of the **Media Segment
 Scan** task (plugins are asked only about files they have not answered for), when an item is

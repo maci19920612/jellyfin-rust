@@ -165,6 +165,34 @@ async fn set_options(h: &TestHarness, token: &str, lib: &LibraryRow, options: Va
 }
 
 #[tokio::test]
+async fn imported_segments_can_be_turned_off_per_library() {
+    let h = TestHarness::new("segments_imported").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let (lib, _) = episode(&h, E03, &[]).await;
+    let uri = format!("/MediaSegments/{E03}");
+    let available = "/Libraries/AvailableOptions?LibraryContentType=tvshows";
+    let (_, options) = h.json_req(Method::GET, available, Some(&token), None).await;
+    assert_eq!(options["MediaSegmentProviders"], json!([{ "Name": "Chapter Names", "DefaultEnabled": true }]));
+
+    let intro = jf_db::MediaSegmentDto {
+        id: "1".repeat(32),
+        item_id: E03.into(),
+        segment_type: "Intro".into(),
+        start_ticks: 10 * TICKS,
+        end_ticks: 40 * TICKS,
+    };
+    let row = jf_db::MediaSegmentRow { segment: intro, provider_id: "import:abc".into() };
+    h.state.db.replace_imported_segments(&[E03.to_string()], &[row]).await.unwrap();
+    assert_eq!(types(&segments(&h, &token, &uri).await), ["Intro"]);
+    let (_, options) = h.json_req(Method::GET, available, Some(&token), None).await;
+    assert_eq!(options["MediaSegmentProviders"][1]["Name"], "Jellyfin Import", "{options}");
+
+    let (st, _) = set_options(&h, &token, &lib, json!({ "DisabledMediaSegmentProviders": ["Jellyfin Import"] })).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(segments(&h, &token, &uri).await.is_empty(), "imported segments turned off");
+}
+
+#[tokio::test]
 async fn chapter_provider_can_be_turned_off_and_its_patterns_edited() {
     let h = TestHarness::new("segments_options").await;
     let (token, _) = h.complete_setup_and_login().await;
