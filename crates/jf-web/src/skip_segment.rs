@@ -9,6 +9,27 @@ use std::rc::Rc;
 use yew::prelude::*;
 
 use crate::icons;
+use crate::models::MediaSegmentDto;
+
+/// The segment the player acts on at `time` (seconds): the first, by start, that contains it,
+/// lasts 2 s or more, has an action (`action_for` its type is not "None"; Unknown never has
+/// one) and is not `done` (skipped or dismissed). Segments without an action, or already dealt
+/// with, are passed over, so they never hide an overlapping one that has an action.
+pub fn active_segment<'s, 'a>(
+    segments: &'s [MediaSegmentDto],
+    time: f64,
+    action_for: impl Fn(&str) -> &'a str,
+    done: impl Fn(&MediaSegmentDto) -> bool,
+) -> Option<(&'s MediaSegmentDto, &'a str)> {
+    segments.iter().find_map(|seg| {
+        let (start, end) = (seg.start_secs(), seg.end_secs());
+        if end - start < 2.0 || time < start || time >= end - 0.5 || done(seg) {
+            return None;
+        }
+        let action = action_for(&seg.segment_type);
+        (action != "None").then_some((seg, action))
+    })
+}
 
 /// Whether the OSD hides after its idle time: only while playing, with no menu open, and with
 /// the pointer over neither the control bar nor the Skip button.
@@ -100,6 +121,46 @@ pub fn skip_segment_button(props: &SkipSegmentProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seg(id: &str, segment_type: &str, start: i64, end: i64) -> MediaSegmentDto {
+        MediaSegmentDto {
+            id: id.into(),
+            item_id: "item".into(),
+            segment_type: segment_type.into(),
+            start_ticks: start * 10_000_000,
+            end_ticks: end * 10_000_000,
+        }
+    }
+
+    fn action(segment_type: &str) -> &'static str {
+        match segment_type {
+            "Intro" => "Ask To Skip",
+            "Outro" => "Auto Skip",
+            _ => "None",
+        }
+    }
+
+    fn found<'a>(segs: &'a [MediaSegmentDto], time: f64, done: &[&str]) -> Option<(&'a str, &'static str)> {
+        active_segment(segs, time, action, |s| done.contains(&s.id.as_str())).map(|(s, a)| (s.id.as_str(), a))
+    }
+
+    #[test]
+    fn segments_without_an_action_do_not_hide_one_that_has() {
+        let segs = [seg("unknown", "Unknown", 0, 1400), seg("recap", "Recap", 0, 60), seg("intro", "Intro", 30, 90)];
+        assert_eq!(found(&segs, 40.0, &[]), Some(("intro", "Ask To Skip")));
+        assert_eq!(found(&segs, 10.0, &[]), None);
+        assert_eq!(found(&segs, 89.6, &[]), None, "too close to the end");
+    }
+
+    #[test]
+    fn skipped_or_dismissed_segments_do_not_hide_the_next_one() {
+        let segs = [seg("intro", "Intro", 0, 60), seg("outro", "Outro", 50, 90)];
+        assert_eq!(found(&segs, 55.0, &[]), Some(("intro", "Ask To Skip")));
+        assert_eq!(found(&segs, 55.0, &["intro"]), Some(("outro", "Auto Skip")));
+        assert_eq!(found(&segs, 55.0, &["intro", "outro"]), None);
+        let short = [seg("blip", "Intro", 0, 1)];
+        assert_eq!(found(&short, 0.5, &[]), None, "shorter than 2 s");
+    }
 
     #[test]
     fn hovering_the_skip_button_keeps_the_osd() {

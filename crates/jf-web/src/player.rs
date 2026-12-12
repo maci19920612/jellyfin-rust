@@ -1676,28 +1676,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
         _ => props.item.name.clone(),
     };
 
-    let active_segment: Option<(MediaSegmentDto, &str)> = media_segments
-        .iter()
-        .find(|seg| {
-            let s = seg.start_secs();
-            let e = seg.end_secs();
-            e - s >= 2.0 && *current_time >= s && *current_time < e - 0.5
-        })
-        .and_then(|seg| {
-            let action = match seg.segment_type.as_str() {
-                "Intro" => user_prefs.segment_intro.as_str(),
-                "Outro" => user_prefs.segment_outro.as_str(),
-                "Recap" => user_prefs.segment_recap.as_str(),
-                "Preview" => user_prefs.segment_preview.as_str(),
-                "Commercial" => user_prefs.segment_commercial.as_str(),
-                _ => "None",
-            };
-            if action == "None" {
-                None
-            } else {
-                Some((seg.clone(), action))
-            }
-        });
+    let active_segment: Option<(MediaSegmentDto, &str)> = crate::skip_segment::active_segment(
+        &media_segments,
+        *current_time,
+        |segment_type| match segment_type {
+            "Intro" => user_prefs.segment_intro.as_str(),
+            "Outro" => user_prefs.segment_outro.as_str(),
+            "Recap" => user_prefs.segment_recap.as_str(),
+            "Preview" => user_prefs.segment_preview.as_str(),
+            "Commercial" => user_prefs.segment_commercial.as_str(),
+            _ => "None",
+        },
+        |seg| skipped_segment_ids.contains(&seg.id) || dismissed_segment_ids.contains(&seg.id),
+    )
+    .map(|(seg, action)| (seg.clone(), action));
 
     let skip_segment_action = {
         let seek_to = seek_to.clone();
