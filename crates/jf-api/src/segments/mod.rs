@@ -3,6 +3,7 @@
 //! item's chapter names give, as `/MediaSegments` and `HasSegments` report them.
 
 pub mod chapters;
+pub mod extract;
 
 use std::collections::HashMap;
 

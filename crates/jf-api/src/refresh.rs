@@ -103,6 +103,7 @@ pub async fn refresh_item(state: &AppState, item_id: &str, opts: RefreshOptions)
         cast.unwrap_or_default().into_iter().map(|p| p.provider_ids).collect()
     };
     state.db.link_item_people(&item, &ids).await?;
+    crate::segments::extract::refresh_item(state, &item).await;
 
     if item.item_type == "Series" {
         let language = state.db.get_config("metadata_language").await?.unwrap_or_else(|| "en".into());
