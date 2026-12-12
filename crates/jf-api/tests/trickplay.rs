@@ -316,7 +316,7 @@ async fn the_playlist_and_sheets_are_served_with_a_scoped_token() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(headers[http::header::CONTENT_TYPE], "image/jpeg");
     // A day: sheets made again from a replaced file may keep their URL.
-    assert_eq!(headers[http::header::CACHE_CONTROL], "public, max-age=86400");
+    assert_eq!(headers[http::header::CACHE_CONTROL], "private, max-age=86400");
     assert_eq!(&jpeg[..2], [0xFF, 0xD8]);
     let etag = headers[http::header::ETAG].to_str().unwrap().to_string();
     let (st, _, body) = get(&fx.h, &url, None, Some(&etag)).await;
@@ -330,7 +330,7 @@ async fn the_playlist_and_sheets_are_served_with_a_scoped_token() {
     // Upstream's route name, and the session token as upstream clients send it.
     let (st, headers, _) = get(&fx.h, &format!("/Videos/{id}/TrickPlay/160/0.jpg?ApiKey={}", fx.token), None, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(headers[http::header::CACHE_CONTROL], "public, max-age=86400");
+    assert_eq!(headers[http::header::CACHE_CONTROL], "private, max-age=86400");
     let (st, _, _) = get(&fx.h, &format!("/Videos/{id}/TrickPlay/160/tiles.m3u8?MediaSourceId={id}"), Some(&fx.token), None).await;
     assert_eq!(st, StatusCode::OK);
 

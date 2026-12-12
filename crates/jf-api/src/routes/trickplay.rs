@@ -175,7 +175,8 @@ async fn serve_sheet(
         "\"{}\"",
         jf_model::stable_tag_hash(&format!("{}:{}:{}:{modified}", row.item_id, row.width, meta.len()))
     );
-    let cache = "public, max-age=86400";
+    // Frames of someone's video: no shared cache may keep them for others.
+    let cache = "private, max-age=86400";
     let matches = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
