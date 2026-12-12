@@ -198,9 +198,18 @@ pub struct VirtualFolderInfoDto {
     pub collection_type: Option<String>,
     pub item_id: String,
     pub refresh_status: String,
-    /// The provider order and disabled providers, in effective order.
+    /// The provider order and disabled providers, in effective order, and the segment options.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub library_options: Option<crate::providers::ProviderOptions>,
+    pub library_options: Option<LibraryOptionsDto>,
+}
+
+/// A library's options as `/Library/VirtualFolders` shows them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryOptionsDto {
+    #[serde(flatten)]
+    pub providers: crate::providers::ProviderOptions,
+    #[serde(flatten)]
+    pub segments: crate::segments::SegmentOptions,
 }
 
 impl VirtualFolderInfoDto {

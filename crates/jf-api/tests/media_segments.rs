@@ -117,3 +117,51 @@ async fn stored_and_chapter_segments_are_merged() {
     let all = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
     assert_eq!(types(&all), ["Recap", "Intro", "Outro", "Preview"]);
 }
+
+async fn set_options(h: &TestHarness, token: &str, lib: &LibraryRow, options: Value) -> (StatusCode, Value) {
+    h.json_req(
+        Method::POST,
+        "/Library/VirtualFolders/LibraryOptions",
+        Some(token),
+        Some(json!({ "Id": lib.id, "LibraryOptions": options })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn chapter_provider_can_be_turned_off_and_its_patterns_edited() {
+    let h = TestHarness::new("segments_options").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let (lib, _) = episode(&h, E01, &NAMED).await;
+    let uri = format!("/MediaSegments/{E01}");
+
+    // The folder list shows the patterns in use.
+    let (_, folders) = h.json_req(Method::GET, "/Library/VirtualFolders", Some(&token), None).await;
+    let opts = &folders[0]["LibraryOptions"];
+    assert!(opts["ChapterSegmentPatterns"]["Intro"].as_str().unwrap().contains("intro"));
+    assert_eq!(opts["DisabledMediaSegmentProviders"], json!([]));
+
+    let (st, _) = set_options(&h, &token, &lib, json!({ "DisabledMediaSegmentProviders": ["Chapter Names"] })).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(segments(&h, &token, &uri).await.is_empty(), "no chapter segments when turned off");
+
+    let patterns = json!({ "Intro": "^episode$", "Outro": "", "Recap": "", "Preview": "", "Commercial": "" });
+    let (st, _) = set_options(&h, &token, &lib, json!({ "ChapterSegmentPatterns": patterns })).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let segs = segments(&h, &token, &uri).await;
+    assert_eq!(types(&segs), ["Intro"]);
+    assert_eq!(segs[0]["StartTicks"], 50 * TICKS);
+
+    // Saving without the patterns (as upstream clients do) keeps them; the provider lists stay.
+    let (st, _) = set_options(&h, &token, &lib, json!({ "DisabledMetadataFetchers": ["TVMaze"] })).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(types(&segments(&h, &token, &uri).await), ["Intro"]);
+    let (_, folders) = h.json_req(Method::GET, "/Library/VirtualFolders", Some(&token), None).await;
+    assert_eq!(folders[0]["LibraryOptions"]["DisabledMetadataFetchers"], json!(["TVMaze"]));
+
+    // A pattern that is not a regular expression is refused and changes nothing.
+    let bad = json!({ "ChapterSegmentPatterns": { "Intro": "(unclosed" } });
+    let (st, body) = set_options(&h, &token, &lib, bad).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(types(&segments(&h, &token, &uri).await), ["Intro"]);
+}

@@ -98,6 +98,32 @@ impl SegmentOptions {
     }
 }
 
+/// The JSON stored in `libraries.options_json` for a library's provider and segment options.
+/// Chapter patterns left out keep `stored`'s (clients that do not know them keep them as they
+/// are); patterns given must compile.
+pub fn library_options_json(
+    providers: &crate::providers::ProviderOptions,
+    mut segments: SegmentOptions,
+    stored: Option<&LibraryRow>,
+) -> Result<String, ApiError> {
+    match &segments.chapter_segment_patterns {
+        Some(patterns) => {
+            patterns.compile().map_err(ApiError::BadRequest)?;
+        }
+        None => {
+            segments.chapter_segment_patterns =
+                stored.and_then(|lib| SegmentOptions::from_library(lib).chapter_segment_patterns);
+        }
+    }
+    let mut value = serde_json::to_value(providers).map_err(anyhow::Error::from)?;
+    if let (Some(obj), serde_json::Value::Object(seg)) =
+        (value.as_object_mut(), serde_json::to_value(&segments).map_err(anyhow::Error::from)?)
+    {
+        obj.extend(seg);
+    }
+    Ok(value.to_string())
+}
+
 /// What deciding which stored segments count needs: the library's options and the running
 /// plugins' provider names, by plugin id.
 pub struct Visibility<'a> {
@@ -249,6 +275,29 @@ mod tests {
         let chapters = vec![row(CHAPTERS_PROVIDER, "Recap", 0, 5).segment];
         // A plugin that is not running keeps its segments: its name is unknown.
         assert_eq!(spans(&merge(stored, chapters, &vis)), [("Intro", 10)]);
+    }
+
+    #[test]
+    fn stored_options_keep_patterns_left_out_and_refuse_bad_ones() {
+        let providers = crate::providers::ProviderOptions {
+            disabled_metadata_fetchers: vec!["TVMaze".into()],
+            ..Default::default()
+        };
+        let edited = ChapterPatterns { intro: "^chapter 1$".into(), ..Default::default() };
+        let stored = LibraryRow {
+            options_json: serde_json::json!({ "ChapterSegmentPatterns": edited }).to_string(),
+            ..test_library()
+        };
+        let json = library_options_json(&providers, SegmentOptions::default(), Some(&stored)).unwrap();
+        let back = LibraryRow { options_json: json, ..test_library() };
+        assert_eq!(SegmentOptions::from_library(&back).chapter_segment_patterns, Some(edited));
+        assert_eq!(crate::providers::ProviderOptions::from_library(&back), providers);
+
+        let bad = SegmentOptions {
+            chapter_segment_patterns: Some(ChapterPatterns { recap: "[".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(matches!(library_options_json(&providers, bad, Some(&stored)), Err(ApiError::BadRequest(_))));
     }
 
     fn test_library() -> LibraryRow {
