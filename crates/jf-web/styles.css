@@ -1483,6 +1483,27 @@ button,
   cursor: pointer;
 }
 
+/* The seek bar also draws what the video element has loaded: --jf-range-loaded is a gradient
+   the player builds at the same thumb positions as the fill, or none. Layers from the top:
+   played, loaded, unloaded. No transition, which would lag behind the thumb. Firefox paints
+   its track over the input's background, so the seek bar's track is transparent there. */
+.jf-range.jf-scrubber {
+  --jf-range-loaded-color: rgba(255, 255, 255, 0.5);
+  background:
+    linear-gradient(
+      to right,
+      var(--accent, #00a4dc) 0%,
+      var(--accent, #00a4dc) var(--jf-range-fill, 0%),
+      transparent var(--jf-range-fill, 0%)
+    ),
+    var(--jf-range-loaded, none),
+    rgba(255, 255, 255, 0.2);
+}
+
+.jf-range.jf-scrubber::-moz-range-track {
+  background: transparent;
+}
+
 .jf-controls-row {
   display: flex;
   align-items: center;
