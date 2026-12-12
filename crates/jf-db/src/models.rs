@@ -336,6 +336,16 @@ pub struct ItemImageRow {
     pub path: String,
 }
 
+impl ItemImageRow {
+    /// Whether this is a frame the server grabbed from the item's video (`thumbs/{id}.jpg` in
+    /// its data folder) rather than artwork: local artwork and providers replace it.
+    pub fn is_screen_grab(&self) -> bool {
+        let path = std::path::Path::new(&self.path);
+        path.parent().and_then(|p| p.file_name()).is_some_and(|d| d == "thumbs")
+            && path.file_name().is_some_and(|f| *f == *format!("{}.jpg", crate::normalize_id(&self.item_id)))
+    }
+}
+
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct UserItemDataRow {
     pub user_id: String,

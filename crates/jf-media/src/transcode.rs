@@ -781,95 +781,9 @@ pub async fn extract_thumbnail_jpeg(media_path: &Path, output_path: &Path) -> bo
         .unwrap_or(false)
 }
 
+/// The video's thumbnail, as upstream's screen grabber takes it (see [`crate::screen_grab`]).
 pub(crate) fn extract_thumbnail_sync(media_path: &Path, output_path: &Path) -> bool {
-    ensure_ffmpeg_init();
-    if let Some(parent) = output_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let Ok(mut ictx) = crate::input::open_input(media_path) else {
-        return false;
-    };
-    let Some(video_stream) = ictx.streams().best(ffmpeg::media::Type::Video) else {
-        return false;
-    };
-    let video_idx = video_stream.index();
-    let Some(mut decoder) = crate::input::open_bounded_video_decoder(&video_stream) else {
-        return false;
-    };
-
-    if ictx.duration() > 20_000_000 {
-        let _ = ictx.seek(15_000_000, ..15_000_000);
-    }
-
-    let mut decoded = ffmpeg::frame::Video::empty();
-    let mut got_frame = false;
-    for (stream, packet) in ictx.packets() {
-        if stream.index() != video_idx {
-            continue;
-        }
-        if decoder.send_packet(&packet).is_ok() && decoder.receive_frame(&mut decoded).is_ok() {
-            got_frame = true;
-            break;
-        }
-    }
-    if !got_frame {
-        let _ = decoder.send_eof();
-        got_frame = decoder.receive_frame(&mut decoded).is_ok();
-    }
-    if !got_frame || decoded.width() == 0 || decoded.height() == 0 {
-        return false;
-    }
-
-    let src_w = decoded.width();
-    let src_h = decoded.height();
-    let dst_w = src_w.min(640) & !1;
-    let dst_h = (((src_h as u64 * dst_w as u64) / src_w.max(1) as u64) as u32).max(2) & !1;
-
-    let Ok(mut scaler) = ffmpeg::software::scaling::Context::get(
-        decoded.format(),
-        src_w,
-        src_h,
-        ffmpeg::format::Pixel::YUVJ420P,
-        dst_w,
-        dst_h,
-        ffmpeg::software::scaling::Flags::BILINEAR,
-    ) else {
-        return false;
-    };
-
-    let mut scaled = ffmpeg::frame::Video::empty();
-    if scaler.run(&decoded, &mut scaled).is_err() {
-        return false;
-    }
-    scaled.set_pts(Some(0));
-
-    let Some(mjpeg_codec) = ffmpeg::encoder::find(ffmpeg::codec::Id::MJPEG) else {
-        return false;
-    };
-    let enc_ctx = ffmpeg::codec::context::Context::new_with_codec(mjpeg_codec);
-    let Ok(mut enc_video) = enc_ctx.encoder().video() else {
-        return false;
-    };
-    enc_video.set_width(dst_w);
-    enc_video.set_height(dst_h);
-    enc_video.set_format(ffmpeg::format::Pixel::YUVJ420P);
-    enc_video.set_time_base(ffmpeg::Rational::new(1, 25));
-
-    let Ok(mut encoder) = enc_video.open_as(mjpeg_codec) else {
-        return false;
-    };
-    if encoder.send_frame(&scaled).is_err() {
-        return false;
-    }
-    let _ = encoder.send_eof();
-
-    let mut jpeg_pkt = ffmpeg::Packet::empty();
-    if encoder.receive_packet(&mut jpeg_pkt).is_ok()
-        && let Some(data) = jpeg_pkt.data()
-    {
-        return std::fs::write(output_path, data).is_ok();
-    }
-    false
+    crate::screen_grab::grab_to_file(media_path, output_path)
 }
 
 /// Computes proportional downscaled dimensions to fit within `(max_width, max_height)` without

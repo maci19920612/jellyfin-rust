@@ -437,10 +437,21 @@ async fn refresh_images(
     };
     let sources = providers::image_sources(state, library, kind).await;
     for &image_type in types {
-        if !replace && existing.iter().any(|i| i.image_type.eq_ignore_ascii_case(image_type.as_str())) {
+        // A grabbed frame stays only until a provider ranked before the Screen Grabber has one.
+        if !replace
+            && existing
+                .iter()
+                .any(|i| i.image_type.eq_ignore_ascii_case(image_type.as_str()) && !i.is_screen_grab())
+        {
             continue;
         }
         for source in &sources {
+            if source.id == SourceId::Builtin(Builtin::ScreenGrabber) {
+                if image_type == ImageType::Primary && crate::screen_grab::register(state, item).await {
+                    break;
+                }
+                continue;
+            }
             let Some(url) = online.image_url(source, kind, image_type, item, series).await else { continue };
             match state.image_fetcher.fetch(&url).await {
                 Ok(bytes) => {

@@ -388,55 +388,11 @@ pub async fn refresh_item_by_id(
     }
 }
 
-/// Pre-generates missing first-frame JPEG thumbnails for all Movie and Episode items
-/// (either for a single library or across all libraries) so pages load instantly without
-/// on-demand extraction latency.
+/// Grabs the missing video frames of all Movie and Episode items (of one library or of all) so
+/// pages load without waiting for them, and lists the episodes' as their Primary images (see
+/// `crate::screen_grab`).
 pub async fn pregenerate_missing_thumbnails(state: &AppState, library_id: Option<&str>) -> usize {
-    let (items, _) = match state
-        .db
-        .query_items(&ItemQuery {
-            library_id: library_id.map(str::to_string),
-            include_item_types: vec!["Movie".to_string(), "Episode".to_string()],
-            limit: Some(100_000),
-            ..Default::default()
-        })
-        .await
-    {
-        Ok(res) => res,
-        Err(_) => return 0,
-    };
-
-    let thumb_dir = state.data_dir.join("thumbs");
-    let _ = tokio::fs::create_dir_all(&thumb_dir).await;
-    let mut generated = 0usize;
-
-    for item in items {
-        let Some(ref path_str) = item.path else {
-            continue;
-        };
-        let norm_id = jf_db::normalize_id(&item.id);
-        let thumb_path = thumb_dir.join(format!("{norm_id}.jpg"));
-        if thumb_path.is_file() {
-            continue;
-        }
-        let Ok(video_path) = state.resolve_media_file(path_str) else {
-            continue;
-        };
-        if video_path.is_file()
-            && jf_media::extract_thumbnail_jpeg(&video_path, &thumb_path).await
-        {
-            generated += 1;
-        }
-    }
-
-    if generated > 0 {
-        tracing::info!(
-            generated,
-            library_id = ?library_id,
-            "pre-generated first-frame video thumbnails"
-        );
-    }
-    generated
+    crate::screen_grab::pregenerate(state, library_id).await
 }
 
 /// Refreshes metadata, TMDB/TVMaze artwork, cast portraits, and first-frame thumbnails

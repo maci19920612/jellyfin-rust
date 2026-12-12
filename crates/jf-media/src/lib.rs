@@ -4,6 +4,7 @@ pub mod keyframes;
 pub mod limits;
 pub mod probe;
 pub mod sandbox;
+pub mod screen_grab;
 pub mod stream;
 pub mod subtitles;
 pub mod transcode;

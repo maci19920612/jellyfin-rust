@@ -209,6 +209,13 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     let state = state.with_plugins(plugin_host.clone());
     // The "Generate Trickplay Images" task, daily at 03:00 as upstream's default trigger.
     jf_api::trickplay::spawn_daily_task(state.clone());
+    // Video thumbnails taken before they were grabbed at 10 % of the runtime are taken again.
+    if jf_api::screen_grab::migrate(&state).await {
+        let state = state.clone();
+        tokio::spawn(async move {
+            jf_api::screen_grab::pregenerate(&state, None).await;
+        });
+    }
     {
         let host = plugin_host.clone();
         tokio::spawn(async move { host.start_all().await });
