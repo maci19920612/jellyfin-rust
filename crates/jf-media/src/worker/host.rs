@@ -197,7 +197,7 @@ pub(crate) async fn run_for_result<T: DeserializeOwned>(
 }
 
 /// [`run_for_result`] with a slot of `slots`. `limit` covers the wait for the slot as well.
-async fn run_in_slot<T: DeserializeOwned>(
+pub(crate) async fn run_in_slot<T: DeserializeOwned>(
     exe: &Path,
     request: WorkerRequest,
     slots: &Semaphore,
