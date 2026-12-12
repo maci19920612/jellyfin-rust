@@ -517,6 +517,8 @@ impl TranscodeManager {
             }
         };
 
+        // Set when the session is stopped; the job below takes `cancel` itself.
+        let stopped = cancel.clone();
         if let Some((slot, client_segment, segment_requested)) = new_job {
             match self.acquire_slot(owner_user_id).await {
                 Ok(taken) => slot.hold(taken),
@@ -606,6 +608,10 @@ impl TranscodeManager {
                 return Err(TranscodeError::Ffmpeg(
                     "HLS transcode failed before first segment".into(),
                 ));
+            }
+            // Stopped (by its player, another session or the reaper) before its first segment.
+            if stopped.load(Ordering::SeqCst) {
+                return Err(TranscodeError::SessionNotFound);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -3315,6 +3321,41 @@ mod tests {
             assert!(!has_session(&mgr, sid).await, "{sid} is still in the session table");
             assert!(!dir.join("hls").join(sid).exists(), "{sid}'s directory was not deleted");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_ends_the_wait_for_its_first_segment() {
+        let dir = limits_test_dir("stop-wait");
+        // A source that sends nothing, so its job never writes a segment.
+        let silent = HeldSource::new(dir.join("silent.mkv"), Arc::new(Vec::new()));
+        let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+        let waiting = tokio::spawn({
+            let mgr = mgr.clone();
+            let path = silent.path.clone();
+            async move {
+                mgr.ensure_hls_session_for_user("w1", "userA", &path, &HlsParams::default())
+                    .await
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mgr.slots.in_use("userA") == 0 {
+            assert!(Instant::now() < deadline, "the session did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Its player went away, or another session took its place: the request that waits
+        // for its playlist ends at once, as not found, so a player starts over.
+        let stopped = Instant::now();
+        assert!(mgr.stop_session("w1").await);
+        let res = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the playlist request still waits")
+            .unwrap();
+        assert!(matches!(res, Err(TranscodeError::SessionNotFound)), "got {res:?}");
+        assert!(stopped.elapsed() < Duration::from_secs(1), "{:?}", stopped.elapsed());
+
+        drop(silent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

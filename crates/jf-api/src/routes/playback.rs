@@ -87,6 +87,10 @@ fn transcode_error(e: TranscodeError) -> ApiError {
             "The transcode of this play session failed, start a new one".to_string(),
         ),
         TranscodeError::Denied(denied) => session_denied(denied),
+        // Stopped, for example while it waited for its first segment: as for a failed job.
+        TranscodeError::SessionNotFound => ApiError::NotFound(
+            "The play session was stopped, start a new one".to_string(),
+        ),
         other => ApiError::Internal(anyhow::anyhow!(other)),
     }
 }
@@ -620,6 +624,13 @@ mod playlist_tests {
     const NORMAL: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n\
         #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.000000,\nseg_00000.ts\n\
         #EXT-X-DISCONTINUITY\n#EXTINF:3.5,\nseg_00001.ts\n#EXT-X-ENDLIST\n";
+
+    #[test]
+    fn a_stopped_play_session_is_not_found() {
+        // The player starts over with a new session on a 404, not on a 500.
+        let e = super::transcode_error(jf_media::TranscodeError::SessionNotFound);
+        assert!(matches!(e, crate::error::ApiError::NotFound(_)), "{e:?}");
+    }
 
     #[test]
     fn a_normal_playlist_only_gains_tokens() {
