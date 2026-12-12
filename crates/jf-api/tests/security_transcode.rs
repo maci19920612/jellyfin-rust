@@ -60,25 +60,14 @@ fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], limit
     );
 }
 
-#[tokio::test]
-async fn busy_returns_503_with_retry_after() {
-    let mut h = TestHarness::new("transcode_busy").await;
-    h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
-        global: 1,
-        remux_global: 1,
-        max_ahead_segments: 1,
-        slot_wait: Duration::from_millis(200),
-        ..Default::default()
-    });
-    h.app = build_router(h.state.clone());
-    let (admin_tok, _) = h.complete_setup_and_login().await;
-
+/// Adds user `name` and signs them in.
+async fn add_user(h: &TestHarness, admin_tok: &str, name: &str) -> String {
     let (st, _) = h
         .json_req(
             Method::POST,
             "/Users/New",
-            Some(&admin_tok),
-            Some(json!({ "Name": "bob", "Password": "good-pw" })),
+            Some(admin_tok),
+            Some(json!({ "Name": name, "Password": "good-pw" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -87,13 +76,17 @@ async fn busy_returns_503_with_retry_after() {
             Method::POST,
             "/Users/AuthenticateByName",
             None,
-            Some(json!({ "Username": "bob", "Pw": "good-pw" })),
+            Some(json!({ "Username": name, "Pw": "good-pw" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let bob_tok = auth["AccessToken"].as_str().unwrap().to_string();
+    auth["AccessToken"].as_str().unwrap().to_string()
+}
 
-    let media_dir = ScratchDir::new("transcode_busy");
+/// Adds item `clip1`, a [`make_blocking_clip`] in a library of its own. Keep the returned
+/// directory while the test runs.
+async fn add_clip(h: &TestHarness, name: &str) -> ScratchDir {
+    let media_dir = ScratchDir::new(name);
     let media = media_dir.path();
     let clip = media.join("clip.mkv");
     make_blocking_clip(&clip);
@@ -109,6 +102,57 @@ async fn busy_returns_503_with_retry_after() {
     item.container = probed.container;
     item.media_streams_json = serde_json::to_string(&probed.streams).unwrap();
     h.state.db.upsert_item(&item).await.unwrap();
+    media_dir
+}
+
+#[tokio::test]
+async fn per_user_limit_refuses_instead_of_stopping_a_session_in_use() {
+    let mut h = TestHarness::new("transcode_per_user").await;
+    h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
+        per_user: 1,
+        max_ahead_segments: 1,
+        slot_wait: Duration::from_millis(200),
+        ..Default::default()
+    });
+    h.app = build_router(h.state.clone());
+    let (admin_tok, _) = h.complete_setup_and_login().await;
+    let bob_tok = add_user(&h, &admin_tok, "bob").await;
+    let _media = add_clip(&h, "transcode_per_user").await;
+
+    // The admin's player plays session a1.
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/a1/main.m3u8", &admin_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/a1/seg_00000.ts", &admin_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // A second session of the admin's does not stop it: it waits, then gets a 503 that names
+    // the limit, and a1 plays on.
+    let (st, headers, body) = h.send(get("/Videos/clip1/hls/a2/main.m3u8", &admin_tok)).await;
+    assert_busy(st, &headers, &body, "max_transcodes_per_user", "second HLS session");
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/a1/seg_00000.ts", &admin_tok)).await;
+    assert_eq!(st, StatusCode::OK, "the session in use was stopped");
+
+    // Another user is not held back by the admin's limit.
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/b1/main.m3u8", &bob_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    h.state.transcode.cleanup_all().await;
+}
+
+#[tokio::test]
+async fn busy_returns_503_with_retry_after() {
+    let mut h = TestHarness::new("transcode_busy").await;
+    h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
+        global: 1,
+        remux_global: 1,
+        max_ahead_segments: 1,
+        slot_wait: Duration::from_millis(200),
+        ..Default::default()
+    });
+    h.app = build_router(h.state.clone());
+    let (admin_tok, _) = h.complete_setup_and_login().await;
+    let bob_tok = add_user(&h, &admin_tok, "bob").await;
+    let _media = add_clip(&h, "transcode_busy").await;
 
     // The admin takes the only remux slot (the clip's H.264 is copied) and keeps the stream
     // open without reading it.

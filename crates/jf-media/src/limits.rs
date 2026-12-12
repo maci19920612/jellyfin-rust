@@ -23,6 +23,10 @@ pub struct TranscodeLimits {
     pub remux_global: usize,
     /// How long a new transcode waits for a free slot before it is refused as busy.
     pub slot_wait: Duration,
+    /// A user at their transcode limit may take over the slot of one of their HLS sessions
+    /// that has had no segment request for this long. A session in use is never stopped for a
+    /// new one: the new one waits, and is refused, instead.
+    pub evict_idle_after: Duration,
     /// HLS sessions not accessed for this long are stopped.
     pub idle_timeout: Duration,
     /// How often to look for idle HLS sessions.
@@ -42,6 +46,7 @@ impl Default for TranscodeLimits {
             remux_per_user: 6,
             remux_global: 16,
             slot_wait: Duration::from_secs(10),
+            evict_idle_after: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(300),
             reap_interval: Duration::from_secs(30),
             max_ahead_segments: 10,
