@@ -43,7 +43,8 @@ fn manifest() -> String {
     .to_string()
 }
 
-/// A database with the test plugin installed under `root/plugins` and its settings stored.
+/// A database with the test plugin installed under `root/plugins`, enabled (new plugins start
+/// disabled), and its settings stored.
 async fn setup(name: &str, settings: Value) -> (Db, PathBuf) {
     let root = temp_dir(name);
     let dir = root.join("plugins").join("test");
@@ -54,6 +55,7 @@ async fn setup(name: &str, settings: Value) -> (Db, PathBuf) {
     let found = jf_plugins::discover(None, &root.join("plugins"));
     assert!(found[0].problems.is_empty(), "{:?}", found[0].problems);
     jf_plugins::sync_registry(&db, &found).await.unwrap();
+    db.set_plugin_status(ID, "Active").await.unwrap();
     db.set_plugin_config(ID, &settings.to_string()).await.unwrap();
     (db, root)
 }

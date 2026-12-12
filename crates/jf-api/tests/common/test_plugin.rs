@@ -34,7 +34,8 @@ pub fn manifest() -> String {
     .to_string()
 }
 
-/// Installs the test plugin into `<data>/plugins/test` (or a bundled folder) and syncs it.
+/// Installs the test plugin into `<data>/plugins/test` (or a bundled folder), syncs it and
+/// enables it, as an admin would (new plugins start disabled).
 pub async fn install(h: &TestHarness, bundled: bool, settings: Value) -> std::path::PathBuf {
     let root = if bundled { h.tmp_dir.join("bundled") } else { h.tmp_dir.join("plugins") };
     let dir = root.join("test");
@@ -47,6 +48,7 @@ pub async fn install(h: &TestHarness, bundled: bool, settings: Value) -> std::pa
         jf_plugins::discover(None, &root)
     };
     jf_plugins::sync_registry(&h.state.db, &found).await.unwrap();
+    h.state.db.set_plugin_status(ID, "Active").await.unwrap();
     h.state.db.set_plugin_config(ID, &settings.to_string()).await.unwrap();
     dir
 }
