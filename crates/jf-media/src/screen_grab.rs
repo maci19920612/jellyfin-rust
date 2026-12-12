@@ -67,6 +67,15 @@ pub fn thumbnail_size(w: u32, h: u32, sar: (i32, i32)) -> (u32, u32) {
     (even(out_w), even(out_h))
 }
 
+/// A new reference to `frame`'s pictures, which a filter graph may take (it resets the frames
+/// it is given), leaving `frame` as it is. No pixels are copied.
+pub(crate) fn frame_ref(frame: &ffmpeg::frame::Video) -> Option<ffmpeg::frame::Video> {
+    // SAFETY: av_frame_clone returns a new frame referencing the same buffers, or null.
+    let ptr = unsafe { ffi::av_frame_clone(frame.as_ptr()) };
+    // SAFETY: `ptr` is a frame of our own, which the wrapper frees.
+    (!ptr.is_null()).then(|| unsafe { ffmpeg::frame::Video::wrap(ptr) })
+}
+
 fn transfer_of(frame: &ffmpeg::frame::Video) -> Transfer {
     use ffmpeg::color::TransferCharacteristic as T;
     match frame.color_transfer_characteristic() {
@@ -105,8 +114,10 @@ impl Picker {
         Ok(Self { graph })
     }
 
+    /// Gives the graph `frame`, which stays as it is, so it can be given to another graph.
     fn add(&mut self, frame: &ffmpeg::frame::Video) -> Result<(), ffmpeg::Error> {
-        self.graph.get("in").expect("added").source().add(frame)
+        let reference = frame_ref(frame).ok_or(ffmpeg::Error::Bug)?;
+        self.graph.get("in").expect("added").source().add(&reference)
     }
 
     /// The picked frame, once all candidates are in.
@@ -147,7 +158,7 @@ fn candidates(media: &Path, offset_secs: f64) -> Result<(Vec<ffmpeg::frame::Vide
         let take = |decoded: &ffmpeg::frame::Video, frames: &mut Vec<ffmpeg::frame::Video>| {
             let at = decoded.timestamp().or(decoded.pts()).map(secs);
             if at.is_none_or(|t| t >= from - 0.001) && frames.len() < CANDIDATES {
-                frames.push(decoded.clone());
+                frames.extend(frame_ref(decoded));
             }
         };
         for (s, packet) in ictx.packets() {
@@ -287,6 +298,19 @@ mod tests {
         assert!(pq.contains("zscale=tin=smpte2084") && pq.contains("tonemap=tonemap=hable"), "{pq}");
         assert!(filter_spec(Transfer::Hlg, true).contains("tin=arib-std-b67"));
         assert_eq!(filter_spec(Transfer::Pq, false), sdr);
+    }
+
+    #[test]
+    fn frames_given_to_the_filters_stay_as_they_are() {
+        crate::probe::ensure_ffmpeg_init();
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 48);
+        frame.data_mut(0).fill(100);
+        frame.set_pts(Some(0));
+        let mut picker = Picker::new(&frame, ffmpeg::Rational::new(1, 25), "format=yuv420p").unwrap();
+        picker.add(&frame).unwrap();
+        // Still there for the filters without tone mapping, or as the frame itself.
+        assert_eq!((frame.width(), frame.data(0)[0]), (64, 100));
+        assert_eq!(picker.finish().map(|f| f.width()), Some(64));
     }
 
     #[test]
