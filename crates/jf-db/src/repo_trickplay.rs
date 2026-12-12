@@ -122,6 +122,16 @@ impl Db {
         Ok(res.rows_affected())
     }
 
+    /// The items whose sheets are in the folder `media_dir` next to their video.
+    pub async fn trickplay_media_dir_items(&self, media_dir: &str) -> Result<Vec<String>, sqlx::Error> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT item_id FROM trickplay_info WHERE media_dir = ? ORDER BY item_id")
+                .bind(media_dir)
+                .fetch_all(self.pool())
+                .await?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
     /// The rows of items that no longer exist.
     pub async fn orphaned_trickplay_infos(&self) -> Result<Vec<TrickplayInfoRow>, sqlx::Error> {
         sqlx::query_as::<_, TrickplayInfoRow>(
@@ -196,6 +206,8 @@ mod tests {
         assert_eq!(db.get_trickplay_info(a, 320).await.unwrap(), Some(changed));
         assert_eq!(db.get_trickplay_info(a, 640).await.unwrap(), None);
 
+        assert_eq!(db.trickplay_media_dir_items("/media/Show/S01E01.trickplay").await.unwrap(), [a]);
+        assert!(db.trickplay_media_dir_items("/media/other.trickplay").await.unwrap().is_empty());
         let map = db.get_trickplay_infos_for_items(&[a.into(), b.into(), "cccc".into()]).await.unwrap();
         assert_eq!(map[a].len(), 2);
         assert_eq!(map[b], [row(b, 320)]);

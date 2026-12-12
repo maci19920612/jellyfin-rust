@@ -174,12 +174,11 @@ pub async fn refresh_item(
     };
     let meta = tokio::fs::metadata(&video).await.map_err(|e| format!("could not read the file: {e}"))?;
     let (size, mtime) = (i64::try_from(meta.len()).unwrap_or(i64::MAX), modified_ms(&meta));
-    let root = if library.save_trickplay_with_media {
-        media_root(&video).ok_or("the file has no folder")?
-    } else {
-        data_root(&state.data_dir, &item.id)
+    let root = match media_folder(state, item, &video, library).await? {
+        Some(folder) => folder,
+        None => data_root(&state.data_dir, &item.id),
     };
-    let media_dir = library.save_trickplay_with_media.then(|| root.to_string_lossy().into_owned());
+    let media_dir = (root != data_root(&state.data_dir, &item.id)).then(|| root.to_string_lossy().into_owned());
     let rows = state.db.get_trickplay_infos(&item.id).await.map_err(|e| e.to_string())?;
     // The decoded width a job found caps the widths as the worker caps them; before any job,
     // the scanned width does (none: the requested widths, capped by the job).
@@ -227,6 +226,29 @@ pub async fn refresh_item(
     };
     remove_if_empty(&root).await;
     made
+}
+
+/// The `<file name>.trickplay` folder next to `video` the item's sheets go to, when its library
+/// saves them with the media and no other item's are there already: videos of the same name and
+/// another extension (`Movie.mkv`, `Movie.mp4`) would share it, so the second keeps its sheets in
+/// the data folder.
+async fn media_folder(
+    state: &AppState,
+    item: &ItemRow,
+    video: &Path,
+    library: LibraryTrickplay,
+) -> Result<Option<PathBuf>, String> {
+    if !library.save_trickplay_with_media {
+        return Ok(None);
+    }
+    let folder = media_root(video).ok_or("the file has no folder")?;
+    let users = state
+        .db
+        .trickplay_media_dir_items(&folder.to_string_lossy())
+        .await
+        .map_err(|e| e.to_string())?;
+    let id = jf_db::normalize_id(&item.id);
+    Ok((!users.iter().any(|other| *other != id)).then_some(folder))
 }
 
 /// Makes the sheets of `missing` widths into a new folder in `root`, which it returns with the

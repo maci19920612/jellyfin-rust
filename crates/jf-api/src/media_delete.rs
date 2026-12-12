@@ -197,11 +197,19 @@ pub fn sidecar_files(media_file: &Path) -> Vec<PathBuf> {
 
 /// The `<stem>.trickplay` folder of trickplay images next to `media_file`, as the server or
 /// upstream Jellyfin saves them with "Save trickplay images next to media", if there is one (a
-/// folder, not a link).
+/// folder, not a link) and no other video of that name (`Movie.mkv`, `Movie.mp4`) is there to own
+/// it.
 pub fn trickplay_folder(media_file: &Path) -> Option<PathBuf> {
-    let stem = media_file.file_stem()?.to_string_lossy();
-    let folder = media_file.parent()?.join(format!("{stem}.trickplay"));
-    std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()).then_some(folder)
+    let stem = media_file.file_stem()?;
+    let dir = media_file.parent()?;
+    let folder = dir.join(format!("{}.trickplay", stem.to_string_lossy()));
+    if !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let twin = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).any(|p| {
+        p != media_file && p.file_stem() == Some(stem) && is_video_file(&p)
+    });
+    (!twin).then_some(folder)
 }
 
 /// Whether `folder` may be removed after an item's files are gone: it is inside the media
@@ -289,6 +297,9 @@ mod tests {
             std::os::unix::fs::symlink(d.join("A.trickplay"), d.join("B.trickplay")).unwrap();
             assert_eq!(trickplay_folder(&d.join("B.mkv")), None);
         }
+        // Another video of that name may own it.
+        touch(&d.join("A.mp4"));
+        assert_eq!(trickplay_folder(&d.join("A.mkv")), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

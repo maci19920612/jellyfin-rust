@@ -525,3 +525,37 @@ async fn a_video_narrower_than_the_widths_is_made_once() {
     trickplay::run_task(&fx.h.state).await.unwrap();
     assert_eq!(fx.rows().await[0].created_at, made, "made once, not on every run");
 }
+
+#[tokio::test]
+async fn two_videos_of_one_name_do_not_share_a_trickplay_folder() {
+    let fx = fixture("tp_stem").await;
+    let twin = fx.file.with_extension("mp4");
+    std::fs::copy(&fx.file, &twin).unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    let twin_id = fx.h.state.db.get_item_by_path(&twin.to_string_lossy()).await.unwrap().unwrap().id;
+    assert_ne!(twin_id, fx.episode_id);
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+
+    let db = &fx.h.state.db;
+    let first = db.get_trickplay_infos(&fx.episode_id).await.unwrap();
+    let second = db.get_trickplay_infos(&twin_id).await.unwrap();
+    assert_eq!((first.len(), second.len()), (1, 1));
+    // One keeps the folder next to the media, the other its own in the data folder.
+    assert_eq!(
+        [&first[0], &second[0]].iter().filter(|r| r.media_dir.is_some()).count(),
+        1,
+        "{first:?} {second:?}"
+    );
+    let (owner, other) = if first[0].media_dir.is_some() { (&fx.episode_id, &twin_id) } else { (&twin_id, &fx.episode_id) };
+    let other_dir = trickplay::sheet_dir(&fx.h.state.data_dir, &db.get_trickplay_infos(other).await.unwrap()[0]);
+    assert!(other_dir.join("0.jpg").is_file());
+    // Running again changes nothing.
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert!(db.get_trickplay_infos(other).await.unwrap()[0].media_dir.is_none());
+
+    let (st, _) = fx.h.json_req(Method::DELETE, &format!("/Items/{owner}"), Some(&fx.token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(other_dir.join("0.jpg").is_file());
+    assert_eq!(db.get_trickplay_infos(other).await.unwrap().len(), 1);
+}
