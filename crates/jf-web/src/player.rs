@@ -12,7 +12,7 @@ use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
 mod loaded;
 use loaded::{
     LoadedBar, buffered_ranges, element_time_offset, loaded_ahead_secs, loaded_for,
-    loaded_fractions, loaded_gradient_css,
+    loaded_fractions, loaded_gradient_css, playing_on_receiver,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1778,7 +1778,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
         .map(|(seg, _)| seg.clone());
 
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
-    let drawn_loaded = loaded_for(&loaded, *seek_generation, cast_device.is_some());
+    let casting = playing_on_receiver(cast_device.is_some(), *is_paused);
+    let drawn_loaded = loaded_for(&loaded, *seek_generation, casting);
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let ends_at = format_ends_at(remaining);
     let video_key = format!("{}:{}", stream_url.as_deref().unwrap_or(""), *seek_generation);
@@ -2407,7 +2408,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             </div>
                             <div>{format!("Player: Html Video Player ({play_method})")}</div>
                             <div>{format!("Stream type: {stream_type}")}</div>
-                            if cast_device.is_none() {
+                            if !casting {
                                 <div>{format!(
                                     "Loaded ahead: {:.0} s",
                                     loaded_ahead_secs(drawn_loaded, *current_time, *duration_secs)

@@ -94,7 +94,7 @@ pub(super) struct LoadedBar {
 
 /// The fractions to draw for the current seek `generation`: none of an element whose stream a
 /// seek, a quality or an audio change has replaced, whatever order its events arrived in, and
-/// none while casting, when the local element is paused and says nothing about the receiver.
+/// none while `casting` (`playing_on_receiver`).
 pub(super) fn loaded_for(bar: &LoadedBar, generation: u64, casting: bool) -> &[(f64, f64)] {
     if bar.generation == generation && !casting { &bar.fracs } else { &[] }
 }
@@ -111,6 +111,14 @@ pub(super) fn loaded_ahead_secs(fracs: &[(f64, f64)], position: f64, duration: f
         .map(|&(start, end)| (start * duration, end * duration))
         .find(|&(start, end)| start - MERGE_GAP_SECS <= position && position <= end)
         .map_or(0.0, |(_, end)| end - position)
+}
+
+/// Whether playback has moved to a cast receiver, so the local element's ranges say nothing: a
+/// session is connected and the local element is paused, as the player pauses it when it starts
+/// casting. A session that was already connected when the player opened, or that the receiver
+/// ended, leaves the local element playing.
+pub(super) fn playing_on_receiver(cast_connected: bool, local_paused: bool) -> bool {
+    cast_connected && local_paused
 }
 
 /// The element's buffered ranges; a range whose bounds can't be read is left out.
@@ -241,6 +249,17 @@ mod tests {
         assert_eq!(loaded_for(&bar, 3, false), &[(0.1, 0.2)]);
         assert!(loaded_for(&bar, 4, false).is_empty());
         assert!(loaded_for(&LoadedBar::default(), 1, false).is_empty());
+    }
+
+    #[test]
+    fn only_a_paused_local_element_counts_as_casting() {
+        // Casting from this player pauses the local element.
+        assert!(playing_on_receiver(true, true));
+        // A session that was connected before this player opened, or that the receiver ended,
+        // leaves the local element playing: its ranges are real.
+        assert!(!playing_on_receiver(true, false));
+        assert!(!playing_on_receiver(false, true));
+        assert!(!playing_on_receiver(false, false));
     }
 
     #[test]
