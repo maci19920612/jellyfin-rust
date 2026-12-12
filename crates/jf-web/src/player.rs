@@ -629,6 +629,48 @@ fn is_restartable_stream_error(code: u16, is_direct: bool) -> bool {
     code == 2 || (!is_direct && code == 3)
 }
 
+/// Whether the refusal the server reports, `seconds_ago` before the player asked, refused the
+/// stream the player asked for `ms_since_stream_start` before that, rather than an earlier
+/// stream (allowing 2 s for the network and the request's way to the server).
+fn refusal_explains_failure(seconds_ago: f64, ms_since_stream_start: f64) -> bool {
+    seconds_ago >= 0.0 && seconds_ago * 1000.0 <= ms_since_stream_start + 2_000.0
+}
+
+/// What the error card says when the server's transcode limit `limit` (its setting, such as
+/// `max_transcodes_per_user`), which is `max`, refused the stream.
+fn transcode_limit_message(limit: &str, max: u32) -> String {
+    let (videos, need) = if max == 1 {
+        ("1 video".to_string(), "needs")
+    } else {
+        (format!("{max} videos"), "need")
+    };
+    match limit {
+        "max_transcodes_per_user" | "max_remuxes_per_user" => {
+            let what = if limit == "max_transcodes_per_user" {
+                "transcoding"
+            } else {
+                "remuxing"
+            };
+            format!(
+                "You are already playing {videos} that {need} {what}, the most one account may \
+                 play at once. Stop one of them, or ask the server admin to raise {limit}."
+            )
+        }
+        "max_transcodes" | "max_remuxes" => {
+            let what = if limit == "max_transcodes" {
+                "transcoding"
+            } else {
+                "remuxing"
+            };
+            format!(
+                "The server is already {what} {videos}, the most it does at once for all \
+                 users. Try again when one ends, or ask the server admin to raise {limit}."
+            )
+        }
+        other => format!("The server's limit {other} ({max}) is reached. Try again later."),
+    }
+}
+
 /// Least wall time between two automatic restarts of a failed stream.
 const AUTO_RESTART_INTERVAL_MS: f64 = 10_000.0;
 
@@ -777,6 +819,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let autoplay_blocked = use_state(|| false);
     let playback_error = use_state(|| Option::<String>::None);
     let auto_restart = use_mut_ref(AutoRestart::default);
+    let stream_started_ms = use_mut_ref(|| 0.0_f64);
     let mount_nonce = use_state(|| (js_sys::Date::now() as u64) & 0xFFFF_FFFF);
     let volume = use_state(|| 1.0_f64);
     let muted = use_state(|| false);
@@ -1022,7 +1065,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let playback_error = playback_error.clone();
         let autoplay_blocked = autoplay_blocked.clone();
         let last_video_time = last_video_time.clone();
+        let stream_started_ms = stream_started_ms.clone();
         use_effect_with((stream_url.clone(), *seek_generation), move |_| {
+            *stream_started_ms.borrow_mut() = js_sys::Date::now();
             *last_video_time.borrow_mut() = 0.0;
             is_buffering.set(true);
             playback_error.set(None);
@@ -2026,6 +2071,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let video_ref = video_ref.clone();
                     let auto_restart = auto_restart.clone();
                     let restart_at = restart_at.clone();
+                    let stream_started_ms = stream_started_ms.clone();
+                    let auth = props.auth.clone();
                     let position = *current_time;
                     // The user's pause, not the element's: an element that has not started
                     // yet is paused too.
@@ -2056,7 +2103,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             }
                             ErrorAction::ShowError => {}
                         }
-                        is_buffering.set(false);
                         is_paused.set(true);
                         osd_visible.set(true);
                         let msg = error
@@ -2076,7 +2122,43 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 }
                             })
                             .unwrap_or_else(|| "Unable to play this video stream".to_string());
-                        playback_error.set(Some(msg));
+                        if is_direct {
+                            is_buffering.set(false);
+                            playback_error.set(Some(msg));
+                            return;
+                        }
+                        // The element cannot read the status of a transcode the server refused
+                        // (a 503 surfaces as an unsupported source): ask the server whether a
+                        // limit refused this stream, with the spinner on meanwhile.
+                        is_buffering.set(true);
+                        let started = *stream_started_ms.borrow();
+                        let auth = auth.clone();
+                        let stream_started_ms = stream_started_ms.clone();
+                        let is_buffering = is_buffering.clone();
+                        let playback_error = playback_error.clone();
+                        spawn_local(async move {
+                            let refusal = api::fetch_transcode_limits(&auth)
+                                .await
+                                .ok()
+                                .and_then(|limits| limits.last_refusal);
+                            // Another stream started meanwhile, with errors of its own.
+                            if *stream_started_ms.borrow() != started {
+                                return;
+                            }
+                            let msg = match refusal {
+                                Some(r)
+                                    if refusal_explains_failure(
+                                        r.seconds_ago,
+                                        js_sys::Date::now() - started,
+                                    ) =>
+                                {
+                                    transcode_limit_message(&r.limit, r.max)
+                                }
+                                _ => msg,
+                            };
+                            is_buffering.set(false);
+                            playback_error.set(Some(msg));
+                        });
                     }
                 })}
                 onclick={Callback::from({
@@ -3215,6 +3297,38 @@ mod tests {
         assert!(should_clear_buffering_on_timeupdate(2, false, 1.25, 1.0));
         assert!(should_clear_buffering_on_timeupdate(4, false, 0.0, 0.0));
         assert!(!should_clear_buffering_on_timeupdate(1, true, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_refused_transcode_names_the_limit_instead_of_an_unsupported_format() {
+        // The stream was asked for 10.5 s ago and refused after its 10 s wait for a slot.
+        assert!(refusal_explains_failure(0.4, 10_500.0));
+        // Up to 2 s more for the network and clocks.
+        assert!(refusal_explains_failure(12.0, 10_500.0));
+        // A refusal from before this stream was asked for was another stream's.
+        assert!(!refusal_explains_failure(13.0, 10_500.0));
+        assert!(!refusal_explains_failure(f64::NAN, 10_500.0));
+        assert!(!refusal_explains_failure(-1.0, 10_500.0));
+
+        let msg = transcode_limit_message("max_transcodes_per_user", 3);
+        assert_eq!(
+            msg,
+            "You are already playing 3 videos that need transcoding, the most one account may \
+             play at once. Stop one of them, or ask the server admin to raise \
+             max_transcodes_per_user."
+        );
+        let msg = transcode_limit_message("max_remuxes_per_user", 1);
+        assert!(msg.starts_with("You are already playing 1 video that needs remuxing"), "{msg}");
+        assert!(msg.ends_with("raise max_remuxes_per_user."), "{msg}");
+        for (limit, n) in [("max_transcodes", 4), ("max_remuxes", 16)] {
+            let msg = transcode_limit_message(limit, n);
+            assert!(msg.starts_with("The server is already "), "{msg}");
+            assert!(msg.contains(&format!(" {n} videos")), "{msg}");
+            assert!(msg.ends_with(&format!("raise {limit}.")), "{msg}");
+        }
+        let msg = transcode_limit_message("max_something_new", 2);
+        assert!(msg.contains("max_something_new") && msg.contains('2'), "{msg}");
+        assert!(!msg.contains("not supported"));
     }
 
     #[test]

@@ -69,6 +69,8 @@ async fn stream_refuses_symlink_escape() {
     h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
         per_user: 0,
         global: 0,
+        remux_per_user: 0,
+        remux_global: 0,
         slot_wait: Duration::ZERO,
         ..Default::default()
     });

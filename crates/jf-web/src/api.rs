@@ -381,6 +381,11 @@ pub fn image_token_needs_refresh(auth: &SessionAuth, now_ms: f64) -> bool {
 
 /// Fetches a new image token for `auth` and stores it in the saved session. Returns the updated
 /// session, or `None` when the saved session is no longer `auth`'s (signed out meanwhile).
+/// The user's transcodes, their limits and the last stream a limit refused them.
+pub async fn fetch_transcode_limits(auth: &SessionAuth) -> Result<TranscodeLimitsDto, String> {
+    get_json("/Videos/TranscodeLimits", Some(&auth.token)).await
+}
+
 pub async fn refresh_image_token(auth: &SessionAuth) -> Result<Option<SessionAuth>, String> {
     let fetched_at = js_sys::Date::now();
     let res: StreamTokenDto = post_json("/Auth/ImageToken", Some(&auth.token), &json!({})).await?;
