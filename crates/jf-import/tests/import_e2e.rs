@@ -522,3 +522,53 @@ async fn opens_wal_database_in_read_only_folder() {
     assert_eq!(report.users_created, 2);
     assert!(!data_dir.join("jellyfin.db-shm").exists());
 }
+
+#[tokio::test]
+async fn imports_media_segments_of_matched_items() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.segments_imported, 3);
+    assert_eq!(report.segments_skipped, 3, "Ghost's, the unknown type and the empty span");
+
+    let e01 = item_at(&db, &fx.e01_file()).await;
+    let rows = db.list_media_segment_rows(&e01.id).await.unwrap();
+    let got: Vec<(&str, i64, i64, &str)> = rows
+        .iter()
+        .map(|r| (r.segment.segment_type.as_str(), r.segment.start_ticks, r.segment.end_ticks, r.provider_id.as_str()))
+        .collect();
+    let provider = format!("import:{}", fixture::SEGMENTS_PLUGIN);
+    assert_eq!(
+        got,
+        [("Intro", 200_000_000, 500_000_000, provider.as_str()), ("Outro", 15_000_000_000, 17_000_000_000, provider.as_str())]
+    );
+    assert_eq!(rows[0].segment.id, jf_import::normalize_guid(fixture::E01_INTRO), "upstream's id");
+    let alpha = item_at(&db, &fx.alpha_file()).await;
+    assert_eq!(db.list_media_segment_rows(&alpha.id).await.unwrap()[0].segment.segment_type, "Recap");
+    let ghost = s(&fx.media.join("movies/Ghost/Ghost.mkv"));
+    assert!(report.unmatched[&ghost].contains("media segments"));
+    assert!(report.summary().contains("Media segments: 3 imported"), "{}", report.summary());
+
+    // Importing again replaces them instead of adding copies.
+    run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(db.list_media_segment_rows(&e01.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn imports_from_upstream_without_media_segments() {
+    let fx = build(LinkedChildrenIn::DataJson).await;
+    {
+        use sqlx::{ConnectOptions, Connection};
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(fx.from.join("data/jellyfin.db"))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql("DROP TABLE MediaSegments;").execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+    }
+    let db = jf_db::connect_in_memory().await.unwrap();
+    let report = run_import(&db, &fx.options()).await.unwrap();
+    assert_eq!(report.segments_imported, 0);
+    assert_eq!(report.items_matched, 5);
+}
