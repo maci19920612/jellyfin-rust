@@ -11,7 +11,8 @@ dashboard builds the plugin's settings form from it.
 - [Protocol and manifest reference](protocol.md): every message, every manifest field, the error
   codes and the time limits.
 - Examples: [`plugins/example-python`](../../plugins/example-python),
-  [`plugins/example-rust`](../../plugins/example-rust), and the TheTVDB plugin in
+  [`plugins/example-rust`](../../plugins/example-rust), a segment provider in
+  [`plugins/example-segments`](../../plugins/example-segments), and the TheTVDB plugin in
   [`plugins/tvdb`](../../plugins/tvdb) for a complete one.
 
 ## What plugins can do
@@ -45,7 +46,7 @@ jellyfin-rust is not a .NET program and cannot load them. Copying a Jellyfin plu
 | TheTVDB | Rewritten as a jellyfin-rust plugin ([`plugins/tvdb`](../../plugins/tvdb)); not installed by default. It needs your own TheTVDB API key. |
 | TMDb | Built into the server (`--tmdb-api-key`); not a plugin. |
 | Jellyfin Enhanced | Not available. It changes the web client and adds server endpoints, which plugins cannot do. |
-| Intro Skipper | Not available. It analyses the audio and video of media files, which plugins cannot read. A plugin with the `segments` capability can provide intros and credits from other sources, the server finds them in chapter names, and `import-jellyfin` copies the segments Intro Skipper found. |
+| Intro Skipper | Not available. It analyses the audio and video of media files, which plugins cannot read. A plugin with the `segments` capability can provide intros and credits from other sources (see [`plugins/example-segments`](../../plugins/example-segments)), the server finds them in chapter names, and `import-jellyfin` copies the segments Intro Skipper found. |
 | Trakt | Not available. It needs playback events and per-user accounts, which protocol 1 does not provide. |
 | Any other | Not available unless someone writes it as a jellyfin-rust plugin. |
 
