@@ -20,6 +20,10 @@ pub struct ImportReport {
     pub watch_imported: usize,
     /// Upstream watch state not imported because jellyfin-rust's was as recent or newer.
     pub watch_kept_local: usize,
+    /// Upstream media segments (intros, credits…) stored for matched items.
+    pub segments_imported: usize,
+    /// Upstream media segments of unmatched items, or with an unknown type or empty span.
+    pub segments_skipped: usize,
     pub playlists_created: usize,
     pub playlists_updated: usize,
     /// Playlists whose owner is not an imported user.
@@ -37,8 +41,8 @@ pub struct ImportReport {
     pub wizard_completed: bool,
     /// Names of enabled administrators this import created, who have no password yet.
     pub admins_without_password: Vec<String>,
-    /// Upstream path → what referred to it (`"metadata"`, `"watch state"`, `"playlist"`,
-    /// `"collection"`).
+    /// Upstream path → what referred to it (`"metadata"`, `"watch state"`, `"media segments"`,
+    /// `"playlist"`, `"collection"`).
     pub unmatched: BTreeMap<String, BTreeSet<&'static str>>,
     pub report_file: Option<PathBuf>,
 }
@@ -86,6 +90,11 @@ impl ImportReport {
             s,
             "Watch state: {} imported, {} kept because jellyfin-rust's was newer",
             self.watch_imported, self.watch_kept_local
+        );
+        let _ = writeln!(
+            s,
+            "Media segments: {} imported, {} skipped (item not matched, or not a valid segment)",
+            self.segments_imported, self.segments_skipped
         );
         let _ = writeln!(
             s,

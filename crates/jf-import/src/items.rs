@@ -78,6 +78,11 @@ impl PathIndex {
             .and_then(|(_, local)| local.as_deref())
     }
 
+    /// The jellyfin-rust items that upstream items were matched to.
+    pub fn local_ids(&self) -> impl Iterator<Item = &str> {
+        self.entries.values().filter_map(|(_, local)| local.as_deref())
+    }
+
     pub fn upstream_path(&self, upstream_id: &str) -> Option<&str> {
         self.entries
             .get(&normalize_guid(upstream_id))

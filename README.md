@@ -12,7 +12,8 @@ A full Rust port of the [Jellyfin Media Server](https://github.com/jellyfin/jell
 - **Pure-Rust WebAssembly frontend** (`crates/jf-web` built with `yew` + `trunk`) implementing the Jellyfin layout, Home shelves, dynamic title-bar libraries, Directory Chooser, Series/Season/Episode views, Settings, Admin Dashboard, and full-screen OSD video player.
 - **Separate `appData` and `media` volumes** — the server never creates or changes files inside the media directory; SQLite, resized image caches, thumbnails, metadata, plugins, and transcodes live exclusively in `appData`. The one exception is deleting an item, which deletes its files (see [Deleting media](#deleting-media)); with a read-only `media` volume everything else works and deletes fail with an error.
 - **Jellyfin REST & WebSocket API compatibility**: Startup wizard, Argon2id auth, SHA-256-hashed session tokens & API keys, Libraries & `.ignore` scanner, Movies/Shows/Seasons/Episodes/Music, NFO/Lyrics/TMDB/TVMaze/MusicBrainz metadata, native fMP4 & HLS transcoding, cached `libswscale` downscaled images with ETags, on-demand embedded & external WebVTT subtitles, SyncPlay, Live TV (M3U + XMLTV + DVR timers), opt-in DLNA/UPnP, Scheduled Tasks, Playlists, Collections, and Activity Log.
-- **jellyfin-rust plugins** (separate programs in any language; Jellyfin's .NET plugins are not supported) — metadata, images, episode orders and scheduled tasks, managed in Dashboard → Plugins. See [Plugins](#plugins).
+- **jellyfin-rust plugins** (separate programs in any language; Jellyfin's .NET plugins are not supported) — metadata, images, episode orders, media segments and scheduled tasks, managed in Dashboard → Plugins. See [Plugins](#plugins).
+- **Skip Intro / Skip Credits** from chapter names (editable per library), plugins and imported Jellyfin segments, with upstream's `/MediaSegments` API. See [Skip Intro and media segments](#skip-intro-and-media-segments).
 
 ---
 
@@ -146,6 +147,7 @@ Open **http://127.0.0.1:8096/web/index.html** in your browser:
 - **Libraries**: each upstream library becomes a library with its folders that lie inside the `media` volume; folders outside it are skipped. A library with the same name gets the missing folders added.
 - **Playlists** (with their owner) and **collections**, in order.
 - **Metadata and artwork**: name, sort name, original title, overview, year, premiere date, ratings, genres, studios, cast, date added, and the Primary, Backdrop, Banner, Logo and Thumb images. Images stored inside upstream's own folders are copied into `appData/posters`, so the old install can be removed afterwards.
+- **Media segments**: the intros, credits, recaps, previews and commercials upstream's segment providers (Intro Skipper, the chapter segments plugin…) found, with their types and times, so **Skip Intro** keeps working. Importing again replaces each matched item's imported segments with upstream's current ones (no copies, and segments upstream no longer has are dropped).
 - **Locks**: upstream's "lock this item" and locked fields. jellyfin-rust honours them: rescans and metadata refreshes leave a locked item alone and keep locked fields. Rescans also no longer clear values the file or NFO has none for, so imported and hand-edited metadata survive. The metadata editor has a **Lock this item** checkbox, and `POST /Items/{id}` accepts `LockData` and `LockedFields`.
 
 Not imported: passwords, tags, taglines, provider IDs, per-user ratings, remembered audio and subtitle tracks, collection, playlist and person images, display preferences, devices, API keys, Live TV, plugins and their settings. Jellyfin 10.10 and older keep their library in a different database; upgrade upstream to 10.11 first.
@@ -295,6 +297,39 @@ app_data/
 
 Sidecar files are the files next to a media file named `<name>.<anything>` or `<name>-<anything>`, such as `Movie.nfo`, `Movie.en.srt` or `Movie-poster.jpg`. A folder is removed, with everything left in it (artwork, NFO files, extras), only when it is inside the media folder, is not a library folder or a folder above one, and holds no other video or audio file except extras and samples; otherwise it stays. A symlinked file loses only the link. If a file lies outside the media folder the request is refused (403) and nothing is deleted; if the disk refuses, for example on a read-only mount, the request fails (500) with the reason, and the items whose files are still there stay in the library.
 
+### Skip Intro and media segments
+
+Media segments mark the intro, credits (`Outro`), recap, preview and commercials of an episode or
+movie, so the web player shows **Skip Intro** (or skips them by itself, as chosen in Settings →
+Playback → Media Segment Actions) and other Jellyfin clients get them from
+`GET /MediaSegments/{itemId}`. They come from:
+
+- **Chapter names.** Each library matches its files' chapter names against one regular
+  expression per segment type, ignoring case. The defaults, based on upstream's chapter segments
+  plugin, find names such as `Intro`, `Opening`, `OP`, `Credits`, `Ending`, `ED`, `Recap`,
+  `Previously on`, `Last time on`, `Preview`, `Next time`, `Next on` and `Next episode`; an intro
+  must start in the first half of the file and credits in the second. Change the patterns, or turn
+  chapter names off, in **Dashboard → Libraries → (library) → Media segments**, or with
+  `ChapterSegmentPatterns` and `DisabledMediaSegmentProviders: ["Chapter Names"]` in
+  `POST /Library/VirtualFolders/LibraryOptions` (a save that leaves either out keeps it).
+  `/Libraries/AvailableOptions` lists the segment providers as `MediaSegmentProviders`.
+- **Plugins** with the `segments` capability (see [Plugins](#plugins) and
+  [`plugins/example-segments`](plugins/example-segments)), for files without usable chapters. A
+  library can turn a plugin off by listing its provider name in `DisabledMediaSegmentProviders`;
+  a plugin that is disabled or uninstalled no longer contributes its segments.
+- **`import-jellyfin`**, which copies the segments upstream's providers (such as Intro Skipper)
+  found. A library turns them off with `DisabledMediaSegmentProviders: ["Jellyfin Import"]`.
+- `POST /MediaSegments/{itemId}` (administrators; not an upstream endpoint), which replaces the
+  segments set through it. Other providers' segments stay; turn a provider off for the library
+  to hide its segments.
+
+Segments are stored after each library scan, in the background as a run of the **Media Segment
+Scan** task (plugins are asked only about files they have not answered for), when an item is
+refreshed, and when you run that task in Dashboard → Scheduled Tasks, which asks every provider
+about every episode and movie again.
+Chapter segments always follow the library's current patterns. jellyfin-rust does not analyse
+audio or video itself, so files without chapters get segments only from plugins or an import.
+
 ---
 
 ## Plugins
@@ -307,7 +342,8 @@ lists the plugins and shows their settings forms.
 **Jellyfin's .NET plugins do not load** — TheTVDB, Jellyfin Enhanced, Intro Skipper, Trakt and the
 rest are .NET assemblies for Jellyfin's own server. TheTVDB has been rewritten as a jellyfin-rust
 plugin, not installed by default ([plugins/tvdb](plugins/tvdb/README.md): build and install it,
-enable it and enter your own TheTVDB API key); the others are not available.
+enable it and enter your own TheTVDB API key); the others are not available. For intros and
+credits without Intro Skipper, see [Skip Intro and media segments](#skip-intro-and-media-segments).
 
 - Install a plugin: copy its folder to `appData/plugins/<name>/` and restart the server. The Docker
   image and `start.sh` ship no plugins.

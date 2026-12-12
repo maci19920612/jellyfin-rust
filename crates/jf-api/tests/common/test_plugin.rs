@@ -37,10 +37,15 @@ pub fn manifest() -> String {
 /// Installs the test plugin into `<data>/plugins/test` (or a bundled folder), syncs it and
 /// enables it, as an admin would (new plugins start disabled).
 pub async fn install(h: &TestHarness, bundled: bool, settings: Value) -> std::path::PathBuf {
+    install_manifest(h, bundled, &manifest(), settings).await
+}
+
+/// Like [`install`], with `manifest` as its `plugin.json`.
+pub async fn install_manifest(h: &TestHarness, bundled: bool, manifest: &str, settings: Value) -> std::path::PathBuf {
     let root = if bundled { h.tmp_dir.join("bundled") } else { h.tmp_dir.join("plugins") };
     let dir = root.join("test");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("plugin.json"), manifest()).unwrap();
+    std::fs::write(dir.join("plugin.json"), manifest).unwrap();
     std::fs::copy(jf_plugins::test_support::test_plugin_path(), dir.join("jf-test-plugin")).unwrap();
     let found = if bundled {
         jf_plugins::discover(Some(&root), &h.tmp_dir.join("plugins"))
@@ -78,7 +83,12 @@ pub const OFFLINE: [&str; 2] = ["TheMovieDb", "TVMaze"];
 /// A TV library with `Show (2001)/Season 01/Show - S01E01.mkv`, scanned, with the test plugin
 /// running (plugin settings `settings`) and `disabled` providers off.
 pub async fn tv_library(h: &TestHarness, settings: Value, disabled: &[&str]) -> LibraryRow {
-    install(h, false, settings).await;
+    tv_library_with(h, &manifest(), settings, disabled).await
+}
+
+/// Like [`tv_library`], with `manifest` as the plugin's `plugin.json`.
+pub async fn tv_library_with(h: &TestHarness, manifest: &str, settings: Value, disabled: &[&str]) -> LibraryRow {
+    install_manifest(h, false, manifest, settings).await;
     h.state.plugins.start(ID).await.unwrap();
     let season = h.tmp_dir.join("media").join("Show (2001)").join("Season 01");
     std::fs::create_dir_all(&season).unwrap();

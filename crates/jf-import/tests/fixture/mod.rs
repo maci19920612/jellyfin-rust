@@ -26,6 +26,10 @@ pub const ROAD_TRIP: &str = "A0000000-0000-0000-0000-000000000301";
 pub const SAGA: &str = "A0000000-0000-0000-0000-000000000302";
 pub const ORPHAN_LIST: &str = "A0000000-0000-0000-0000-000000000303";
 pub const PLACEHOLDER: &str = "00000000-0000-0000-0000-000000000001";
+/// Upstream segment provider ids (an MD5 of the provider's name; these are made up).
+pub const SEGMENTS_PLUGIN: &str = "5e6e0000000000000000000000000001";
+pub const CHAPTERS_PLUGIN: &str = "5e6e0000000000000000000000000002";
+pub const E01_INTRO: &str = "D0000000-0000-0000-0000-000000000601";
 
 /// Where playlist and collection members are stored upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +136,9 @@ CREATE TABLE UserData (
     Played INTEGER NOT NULL DEFAULT 0, AudioStreamIndex INTEGER,
     SubtitleStreamIndex INTEGER, Likes INTEGER,
     PRIMARY KEY (ItemId, UserId, CustomDataKey));
+CREATE TABLE MediaSegments (
+    Id TEXT NOT NULL PRIMARY KEY, ItemId TEXT NOT NULL, Type INTEGER NOT NULL,
+    EndTicks INTEGER NOT NULL, StartTicks INTEGER NOT NULL, SegmentProviderId TEXT NOT NULL);
 "#;
 
 const LINKED_CHILDREN_TABLE: &str = r#"
@@ -258,6 +265,13 @@ INSERT INTO UserData (CustomDataKey, UserId, ItemId, PlaybackPositionTicks, Play
     ('beta-key', '{BOB}', '{BETA}', 0, 0, 1, NULL, 0),
     ('ghost-key', '{ALICE}', '{GHOST}', 0, 1, 0, '2024-01-01 00:00:00', 1),
     ('detached', '{ALICE}', '{PLACEHOLDER}', 0, 1, 0, '2024-01-01 00:00:00', 1);
+INSERT INTO MediaSegments (Id, ItemId, Type, StartTicks, EndTicks, SegmentProviderId) VALUES
+    ('{E01_INTRO}', '{GAMMA_E01}', 5, 200000000, 500000000, '{SEGMENTS_PLUGIN}'),
+    ('D0000000-0000-0000-0000-000000000602', '{GAMMA_E01}', 4, 15000000000, 17000000000, '{SEGMENTS_PLUGIN}'),
+    ('D0000000-0000-0000-0000-000000000603', '{ALPHA}', 3, 0, 300000000, '{CHAPTERS_PLUGIN}'),
+    ('D0000000-0000-0000-0000-000000000604', '{GHOST}', 5, 0, 300000000, '{SEGMENTS_PLUGIN}'),
+    ('D0000000-0000-0000-0000-000000000605', '{BETA}', 9, 0, 300000000, '{SEGMENTS_PLUGIN}'),
+    ('D0000000-0000-0000-0000-000000000606', '{BETA}', 5, 300000000, 300000000, '{SEGMENTS_PLUGIN}');
 "#
     );
     sqlx::raw_sql(&items).execute(&mut conn).await.unwrap();

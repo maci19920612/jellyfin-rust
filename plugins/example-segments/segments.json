@@ -1,0 +1,9 @@
+{
+  "Show S01E03": [
+    { "type": "Intro", "start": 20, "end": 50 }
+  ],
+  "Example Movie": [
+    { "type": "Intro", "start": 0, "end": 45.5 },
+    { "type": "Outro", "start": 5400, "end": 5520 }
+  ]
+}

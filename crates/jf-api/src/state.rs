@@ -290,6 +290,7 @@ impl AppState {
             info!("starting background library scan");
             match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                 Ok(summary) => {
+                    crate::segments::extract::spawn_after_scan(&state);
                     let thumbs =
                         crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
                     info!(
@@ -442,12 +443,22 @@ impl AppState {
                 "RefreshLibrary" => {
                     match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                         Ok(_) => {
+                            crate::segments::extract::spawn_after_scan(&state);
                             crate::routes::metadata::pregenerate_missing_thumbnails(&state, None)
                                 .await;
                             None
                         }
                         Err(e) => Some(e.to_string()),
                     }
+                }
+                "TaskExtractMediaSegments" => {
+                    let (tasks, task_id) = (state.tasks.clone(), id.clone());
+                    let progress = move |percent: f64| {
+                        let (tasks, task_id) = (tasks.clone(), task_id.clone());
+                        tokio::spawn(async move { tasks.set_progress(&task_id, percent).await });
+                    };
+                    let ask = crate::segments::extract::AskPlugins::Always;
+                    crate::segments::extract::run_all(&state, ask, progress).await.err().map(|e| e.to_string())
                 }
                 "CleanTranscodeDirectory" => {
                     state.transcode.cleanup_all().await;

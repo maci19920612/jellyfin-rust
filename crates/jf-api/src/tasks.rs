@@ -91,6 +91,25 @@ impl TaskManager {
                 key: "CleanTranscodeDirectory".to_string(),
             },
         );
+        map.insert(
+            "TaskExtractMediaSegments".to_string(),
+            TaskInfoDto {
+                name: "Media Segment Scan".to_string(),
+                state: "Idle".to_string(),
+                current_progress_percentage: None,
+                id: "TaskExtractMediaSegments".to_string(),
+                last_execution_result: None,
+                triggers: vec![TaskTriggerDto {
+                    trigger_type: "IntervalTrigger".to_string(),
+                    interval_ticks: Some(12 * 3600 * 10_000_000),
+                }],
+                description: "Asks the segment providers (chapter names and plugins) about every episode and movie again, for Skip Intro and Skip Credits."
+                    .to_string(),
+                category: "Library".to_string(),
+                is_hidden: false,
+                key: "TaskExtractMediaSegments".to_string(),
+            },
+        );
         Self {
             tasks: Arc::new(RwLock::new(map)),
         }

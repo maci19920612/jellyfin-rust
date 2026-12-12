@@ -5,6 +5,7 @@ mod libraries;
 mod lists;
 pub mod paths;
 pub mod report;
+mod segments;
 mod upstream;
 mod users;
 mod watch;
@@ -85,6 +86,7 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
         items::import_metadata(db, &src, &items, &index, &opts.data_dir, &mut report).await?;
     }
     watch::import_watch_state(db, &src.up, &users, &index, &mut report).await?;
+    segments::import_segments(db, &src.up, &index, &mut report).await?;
     lists::import_lists(db, &src, &users, &index, &mut report).await?;
     users::apply_access(db, &src, &users, &libraries, &mut report).await?;
 

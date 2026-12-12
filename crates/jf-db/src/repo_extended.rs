@@ -1,5 +1,4 @@
 use chrono::Utc;
-use jf_model::MediaSegmentDto;
 use sqlx::{QueryBuilder, Sqlite};
 
 use crate::models::{
@@ -320,57 +319,6 @@ impl Db {
             .bind(normalize_id(id))
             .execute(self.pool())
             .await?;
-        Ok(())
-    }
-
-    // ---- Media Segments ----
-
-    pub async fn list_media_segments(&self, item_id: &str) -> Result<Vec<MediaSegmentDto>, sqlx::Error> {
-        let rows: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
-            "SELECT id, item_id, segment_type, start_ticks, end_ticks FROM media_segments WHERE item_id = ? ORDER BY start_ticks ASC",
-        )
-        .bind(normalize_id(item_id))
-        .fetch_all(self.pool())
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, item_id, segment_type, start_ticks, end_ticks)| MediaSegmentDto {
-                id,
-                item_id,
-                segment_type,
-                start_ticks,
-                end_ticks,
-            })
-            .collect())
-    }
-
-    pub async fn replace_media_segments(
-        &self,
-        item_id: &str,
-        segments: &[MediaSegmentDto],
-    ) -> Result<(), sqlx::Error> {
-        let norm_item = normalize_id(item_id);
-        sqlx::query("DELETE FROM media_segments WHERE item_id = ?")
-            .bind(&norm_item)
-            .execute(self.pool())
-            .await?;
-        for seg in segments {
-            let seg_id = if seg.id.is_empty() {
-                new_id()
-            } else {
-                seg.id.clone()
-            };
-            sqlx::query(
-                "INSERT INTO media_segments (id, item_id, segment_type, start_ticks, end_ticks) VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(&seg_id)
-            .bind(&norm_item)
-            .bind(&seg.segment_type)
-            .bind(seg.start_ticks)
-            .bind(seg.end_ticks)
-            .execute(self.pool())
-            .await?;
-        }
         Ok(())
     }
 

@@ -139,3 +139,34 @@ async fn python_example_answers_through_the_host() {
     host.shutdown_all().await;
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn segments_example_answers_in_the_sandbox() {
+    let bin = jf_plugins::test_support::example_plugin_path("jf-plugin-example-segments", "jf-plugin-example-segments");
+    let (host, id, root) = start_example("example-segments", Some(bin), sandboxed()).await;
+    let active = host.active().await;
+    assert_eq!(active[0].capabilities, [Capability::Segments]);
+    let episode = SegmentsParams {
+        kind: ItemKind::Episode,
+        lookup: Lookup {
+            name: "Show - S01E03".into(),
+            index_number: Some(3),
+            parent_index_number: Some(1),
+            series: Some(SeriesRef { name: "Show".into(), ..Default::default() }),
+            ..Default::default()
+        },
+        runtime_ticks: Some(1_800_000_000),
+        chapters: vec![],
+    };
+    let segs = host.get_segments(&id, episode).await.unwrap();
+    assert_eq!(segs, [SegmentInfo::from_seconds(SegmentType::Intro, 20.0, 50.0)]);
+    let movie = SegmentsParams {
+        kind: ItemKind::Movie,
+        lookup: Lookup { name: "Not In The File".into(), ..Default::default() },
+        runtime_ticks: None,
+        chapters: vec![],
+    };
+    assert!(host.get_segments(&id, movie).await.unwrap().is_empty());
+    host.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(root);
+}

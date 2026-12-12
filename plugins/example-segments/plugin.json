@@ -1,0 +1,14 @@
+{
+  "manifestVersion": 1,
+  "id": "1cc6493f-1d80-4a1e-9874-fbfdf9b945cf",
+  "name": "Example segments (Rust)",
+  "version": "1.0.0",
+  "description": "Example segment provider: intros and credits of episodes and movies from segments.json in its folder.",
+  "author": "jellyfin-rust contributors",
+  "license": "MIT OR Apache-2.0",
+  "entry": "jf-plugin-example-segments",
+  "protocol": 1,
+  "capabilities": ["segments"],
+  "providerName": "Example segments",
+  "kinds": ["Episode", "Movie"]
+}
