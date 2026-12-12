@@ -103,6 +103,10 @@ pub async fn pregenerate(state: &AppState, library_id: Option<&str>) -> usize {
                 if primary.is_some() {
                     let _ = state.db.delete_item_images(&item.id, Some("Primary")).await;
                 }
+                // Made all the same, as images fall back to it, but not listed.
+                if !had_file && ensure_file(state, item).await {
+                    made += 1;
+                }
                 continue;
             }
             if register(state, item).await && !had_file {

@@ -112,8 +112,12 @@ async fn an_episode_lists_its_grabbed_frame_as_primary_image() {
 async fn without_the_screen_grabber_an_episode_lists_no_frame() {
     let fx = fixture("grab_off", &["Screen Grabber"]).await;
     let id = fx.episode_id().await;
+    let grab = jf_api::screen_grab::grab_path(&fx.h.state.data_dir, &id);
+    let _ = std::fs::remove_file(&grab);
     jf_api::routes::metadata::pregenerate_missing_thumbnails(&fx.h.state, None).await;
     assert!(fx.item(&id).await["ImageTags"].get("Primary").is_none());
+    // Made ahead all the same, for the image fallback, as before.
+    assert!(grab.is_file());
 
     // Turned on, then off again: listed, then taken back.
     let options = json!({ "DisabledMetadataFetchers": ["TheMovieDb", "TVMaze"], "DisabledImageFetchers": ["TheMovieDb", "TVMaze"] });
