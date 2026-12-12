@@ -113,12 +113,16 @@ pub(super) fn loaded_ahead_secs(fracs: &[(f64, f64)], position: f64, duration: f
         .map_or(0.0, |(_, end)| end - position)
 }
 
-/// Whether playback has moved to a cast receiver, so the local element's ranges say nothing: a
-/// session is connected and the local element is paused, as the player pauses it when it starts
-/// casting. A session that was already connected when the player opened, or that the receiver
-/// ended, leaves the local element playing.
-pub(super) fn playing_on_receiver(cast_connected: bool, local_paused: bool) -> bool {
-    cast_connected && local_paused
+/// Whether playback has moved to a cast receiver, so the local element's ranges say nothing: this
+/// player handed the stream to a connected session and paused the local element. A session that
+/// was already connected when the player opened leaves the local video playing, and the user may
+/// play locally again, for example after the receiver ended the session.
+pub(super) fn playing_on_receiver(
+    session_connected: bool,
+    handed_off_here: bool,
+    local_paused: bool,
+) -> bool {
+    session_connected && handed_off_here && local_paused
 }
 
 /// The element's buffered ranges; a range whose bounds can't be read is left out.
@@ -252,14 +256,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_paused_local_element_counts_as_casting() {
-        // Casting from this player pauses the local element.
-        assert!(playing_on_receiver(true, true));
-        // A session that was connected before this player opened, or that the receiver ended,
-        // leaves the local element playing: its ranges are real.
-        assert!(!playing_on_receiver(true, false));
-        assert!(!playing_on_receiver(false, true));
-        assert!(!playing_on_receiver(false, false));
+    fn only_a_stream_handed_to_the_receiver_counts_as_casting() {
+        // This player handed playback to the receiver and paused the local element.
+        assert!(playing_on_receiver(true, true, true));
+        // The user plays locally again, for example after the receiver ended the session.
+        assert!(!playing_on_receiver(true, true, false));
+        // A session was already connected when this player opened: a local pause, or a
+        // blocked autoplay, is an ordinary pause and its ranges are real.
+        assert!(!playing_on_receiver(true, false, true));
+        assert!(!playing_on_receiver(true, false, false));
+        // No session.
+        assert!(!playing_on_receiver(false, true, true));
+        assert!(!playing_on_receiver(false, false, true));
     }
 
     #[test]

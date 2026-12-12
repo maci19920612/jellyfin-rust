@@ -736,6 +736,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let skipped_segment_ids = use_state(Vec::<String>::new);
     let dismissed_segment_ids = use_state(Vec::<String>::new);
     let cast_device = use_state(crate::cast::connected_device_name);
+    // Set when this player hands playback to the receiver; a session that was already
+    // connected when the player opened leaves the local video playing.
+    let cast_from_here = use_state(|| false);
     let cast_notice = use_state(|| Option::<String>::None);
 
     let audio_idx = use_state(|| props.initial_audio_index);
@@ -1434,6 +1437,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let on_cast_click = {
         let video_ref = video_ref.clone();
         let cast_device = cast_device.clone();
+        let cast_from_here = cast_from_here.clone();
         let cast_notice = cast_notice.clone();
         let is_paused = is_paused.clone();
         let item = props.item.clone();
@@ -1445,6 +1449,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         Callback::from(move |_| {
             let video_ref = video_ref.clone();
             let cast_device = cast_device.clone();
+            let cast_from_here = cast_from_here.clone();
             let cast_notice = cast_notice.clone();
             let is_paused = is_paused.clone();
             let item = item.clone();
@@ -1479,6 +1484,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                         is_paused.set(true);
                                     }
                                     cast_device.set(Some(dev.clone()));
+                                    cast_from_here.set(true);
                                     cast_notice.set(Some(format!("Casting to {dev}")));
                                 }
                                 Err(err) => {
@@ -1778,7 +1784,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         .map(|(seg, _)| seg.clone());
 
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
-    let casting = playing_on_receiver(cast_device.is_some(), *is_paused);
+    let casting = playing_on_receiver(cast_device.is_some(), *cast_from_here, *is_paused);
     let drawn_loaded = loaded_for(&loaded, *seek_generation, casting);
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let ends_at = format_ends_at(remaining);
