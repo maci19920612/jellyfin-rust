@@ -41,7 +41,8 @@ fn get(uri: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], what: &str) {
+/// A `503` with `Retry-After` whose message names the setting of the limit that refused it.
+fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], limit: &str, what: &str) {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
     assert_eq!(
         headers
@@ -51,10 +52,10 @@ fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], what:
         "{what}"
     );
     let v: Value = serde_json::from_slice(body).expect("JSON error body");
-    assert_eq!(
-        v["error"],
-        json!("All transcode slots are busy, try again shortly"),
-        "{what}"
+    let msg = v["error"].as_str().expect("an error message");
+    assert!(
+        msg.starts_with("Transcode limit reached: ") && msg.contains(&format!("({limit})")),
+        "{what}: {msg}"
     );
 }
 
@@ -118,13 +119,13 @@ async fn busy_returns_503_with_retry_after() {
     // Bob waits for a slot, then gets a clean 503.
     let started = Instant::now();
     let (st, headers, body) = h.send(get("/Videos/clip1/transcode.mp4", &bob_tok)).await;
-    assert_busy(st, &headers, &body, "fMP4");
+    assert_busy(st, &headers, &body, "max_transcodes", "fMP4");
     assert!(started.elapsed() < Duration::from_secs(5));
 
     let (st, headers, body) = h
         .send(get("/Videos/clip1/hls/bobsession1/main.m3u8", &bob_tok))
         .await;
-    assert_busy(st, &headers, &body, "HLS");
+    assert_busy(st, &headers, &body, "max_transcodes", "HLS");
 
     // Direct play is not a transcode and is not limited.
     let (st, _, _) = h.send(get("/Videos/clip1/stream", &bob_tok)).await;

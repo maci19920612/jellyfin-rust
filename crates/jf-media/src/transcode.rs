@@ -16,7 +16,9 @@ use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use crate::hwaccel::{self, HwAccel, HwDevices, HwFrames};
-use crate::limits::{ReleaseOnDrop, SharedSlot, TranscodeLimits, TranscodeSlot, TranscodeSlots};
+use crate::limits::{
+    LimitReached, ReleaseOnDrop, SharedSlot, TranscodeLimits, TranscodeSlot, TranscodeSlots,
+};
 use crate::probe::ensure_ffmpeg_init;
 use crate::worker::{HlsJob, WorkerProcess, WorkerRequest};
 
@@ -39,8 +41,9 @@ pub enum TranscodeError {
     SessionNotFound,
     #[error("timed out waiting for HLS playlist")]
     PlaylistTimeout,
-    #[error("all transcode slots are busy")]
-    Busy,
+    /// No slot came free within `slot_wait`.
+    #[error("transcode limit reached: {0}")]
+    Busy(LimitReached),
     #[error("transcode job failed, start a new play session")]
     JobFailed,
     #[error("the play session belongs to another item or user")]
@@ -2668,6 +2671,7 @@ pub(crate) fn run_hls_transcode_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::StreamKind;
 
     #[test]
     fn builds_valid_master_playlist() {
@@ -3001,7 +3005,8 @@ mod tests {
         assert!(!has_session(&mgr, "s1").await, "s1 should have been evicted");
         assert!(has_session(&mgr, "s2").await);
         let res = waiting.await.unwrap();
-        assert!(matches!(res, Err(TranscodeError::Busy)), "user B got {res:?}");
+        let global = LimitReached { kind: StreamKind::Transcode, per_user: false, max: 1 };
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == global), "user B got {res:?}");
         assert_eq!(mgr.slots.in_use("userA"), 1);
         assert_eq!(mgr.slots.global_available(), 0);
 
@@ -3027,7 +3032,8 @@ mod tests {
         let started = Instant::now();
         let res = start_remux(&mgr, "userB", &clip).await;
         let waited = started.elapsed();
-        assert!(matches!(res, Err(TranscodeError::Busy)), "got {res:?}");
+        let global = LimitReached { kind: StreamKind::Transcode, per_user: false, max: 1 };
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == global), "got {res:?}");
         assert!(waited >= Duration::from_millis(200), "gave up after {waited:?}");
         assert!(waited < Duration::from_secs(1), "gave up after {waited:?}");
 
@@ -3060,12 +3066,13 @@ mod tests {
             held.push(start_remux(&mgr, "userA", &clip).await.expect("a free slot"));
         }
         // At the per-user limit with no HLS session to stop, more transcodes are refused.
+        let per_user = LimitReached { kind: StreamKind::Transcode, per_user: true, max: 2 };
         let res = start_remux(&mgr, "userA", &clip).await;
-        assert!(matches!(res, Err(TranscodeError::Busy)), "got {res:?}");
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == per_user), "got {res:?}");
         let res = mgr
             .ensure_hls_session_for_user("s9", "userA", &clip, &HlsParams::default())
             .await;
-        assert!(matches!(res, Err(TranscodeError::Busy)), "got {res:?}");
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == per_user), "got {res:?}");
         assert!(!has_session(&mgr, "s9").await);
         assert!(!dir.join("t").join("s9").exists());
 

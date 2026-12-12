@@ -1,6 +1,7 @@
 //! Limits on concurrent video transcodes: a server-wide cap and a per-user cap.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +42,50 @@ impl Default for TranscodeLimits {
     }
 }
 
+/// What a slot is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    /// A stream whose video is encoded again.
+    Transcode,
+}
+
+/// The limit that refused a new stream: it waited `slot_wait` for a slot in vain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitReached {
+    pub kind: StreamKind,
+    /// The user's own limit; otherwise the server's.
+    pub per_user: bool,
+    /// The limit's value.
+    pub max: usize,
+}
+
+impl LimitReached {
+    /// The name of the setting that sets this limit, as in the config file.
+    pub fn setting(&self) -> &'static str {
+        match (self.kind, self.per_user) {
+            (StreamKind::Transcode, true) => "max_transcodes_per_user",
+            (StreamKind::Transcode, false) => "max_transcodes",
+        }
+    }
+}
+
+impl fmt::Display for LimitReached {
+    /// For example "this user is already running 3 transcodes (max_transcodes_per_user)".
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let who = if self.per_user { "this user" } else { "the server" };
+        let what = match self.kind {
+            StreamKind::Transcode => "transcode",
+        };
+        let plural = if self.max == 1 { "" } else { "s" };
+        write!(
+            f,
+            "{who} is already running {} {what}{plural} ({})",
+            self.max,
+            self.setting()
+        )
+    }
+}
+
 /// The global and per-user permits of one running transcode. Dropping it frees both.
 #[derive(Debug)]
 pub(crate) struct TranscodeSlot {
@@ -51,7 +96,9 @@ pub(crate) struct TranscodeSlot {
 /// Hands out transcode slots: a global semaphore plus one semaphore per user.
 #[derive(Clone)]
 pub(crate) struct TranscodeSlots {
+    kind: StreamKind,
     per_user: usize,
+    max_global: usize,
     global: Arc<Semaphore>,
     users: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
 }
@@ -59,9 +106,19 @@ pub(crate) struct TranscodeSlots {
 impl TranscodeSlots {
     pub(crate) fn new(limits: &TranscodeLimits) -> Self {
         Self {
+            kind: StreamKind::Transcode,
             per_user: limits.per_user,
+            max_global: limits.global,
             global: Arc::new(Semaphore::new(limits.global)),
             users: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn limit(&self, per_user: bool) -> LimitReached {
+        LimitReached {
+            kind: self.kind,
+            per_user,
+            max: if per_user { self.per_user } else { self.max_global },
         }
     }
 
@@ -84,7 +141,9 @@ impl TranscodeSlots {
         user_id: &str,
         deadline: Instant,
     ) -> Result<OwnedSemaphorePermit, TranscodeError> {
-        acquire_until(self.user_semaphore(user_id), deadline).await
+        acquire_until(self.user_semaphore(user_id), deadline)
+            .await
+            .ok_or(TranscodeError::Busy(self.limit(true)))
     }
 
     /// Waits until `deadline` for a global permit and pairs it with the user's.
@@ -93,7 +152,9 @@ impl TranscodeSlots {
         user: OwnedSemaphorePermit,
         deadline: Instant,
     ) -> Result<TranscodeSlot, TranscodeError> {
-        let global = acquire_until(self.global.clone(), deadline).await?;
+        let global = acquire_until(self.global.clone(), deadline)
+            .await
+            .ok_or(TranscodeError::Busy(self.limit(false)))?;
         Ok(TranscodeSlot {
             _global: global,
             _user: user,
@@ -111,13 +172,11 @@ impl TranscodeSlots {
     }
 }
 
-async fn acquire_until(
-    sem: Arc<Semaphore>,
-    deadline: Instant,
-) -> Result<OwnedSemaphorePermit, TranscodeError> {
+/// A permit of `sem`, or `None` if none came free by `deadline`.
+async fn acquire_until(sem: Arc<Semaphore>, deadline: Instant) -> Option<OwnedSemaphorePermit> {
     match tokio::time::timeout_at(deadline, sem.acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(TranscodeError::Busy),
+        Ok(Ok(permit)) => Some(permit),
+        _ => None,
     }
 }
 
@@ -148,5 +207,29 @@ pub(crate) struct ReleaseOnDrop(pub(crate) SharedSlot);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         self.0.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reached_limit_names_its_setting_and_value() {
+        let limit = |per_user, max| LimitReached {
+            kind: StreamKind::Transcode,
+            per_user,
+            max,
+        };
+        assert_eq!(limit(true, 3).setting(), "max_transcodes_per_user");
+        assert_eq!(limit(false, 4).setting(), "max_transcodes");
+        assert_eq!(
+            limit(true, 3).to_string(),
+            "this user is already running 3 transcodes (max_transcodes_per_user)"
+        );
+        assert_eq!(
+            limit(false, 1).to_string(),
+            "the server is already running 1 transcode (max_transcodes)"
+        );
     }
 }

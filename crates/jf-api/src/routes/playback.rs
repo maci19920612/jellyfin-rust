@@ -8,6 +8,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http::{header, HeaderMap, StatusCode};
 use jf_auth::stream_token::{StreamScope, ITEM_TOKEN_TTL};
+use jf_db::UserRow;
 use jf_db::new_id;
 use jf_media::{
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
@@ -77,9 +78,10 @@ struct StopEncodingQuery {
 
 fn transcode_error(e: TranscodeError) -> ApiError {
     match e {
-        TranscodeError::Busy => ApiError::ServiceUnavailable(
-            "All transcode slots are busy, try again shortly".to_string(),
-        ),
+        TranscodeError::Busy(limit) => ApiError::ServiceUnavailable(format!(
+            "Transcode limit reached: {limit}. Stop another stream, or ask the admin to raise {}",
+            limit.setting()
+        )),
         // A 404 makes the player restart with a new play session.
         TranscodeError::JobFailed => ApiError::NotFound(
             "The transcode of this play session failed, start a new one".to_string(),
@@ -87,6 +89,21 @@ fn transcode_error(e: TranscodeError) -> ApiError {
         TranscodeError::Denied(denied) => session_denied(denied),
         other => ApiError::Internal(anyhow::anyhow!(other)),
     }
+}
+
+/// [`transcode_error`] for a stream `user` asked for. A limit that refused it is logged with the
+/// user's name, so the admin can tell who hit which limit.
+fn stream_error(user: &UserRow, e: TranscodeError) -> ApiError {
+    if let TranscodeError::Busy(limit) = &e {
+        tracing::warn!(
+            user = %user.name,
+            user_id = %user.id,
+            limit = limit.setting(),
+            max = limit.max,
+            "stream refused: {limit}"
+        );
+    }
+    transcode_error(e)
 }
 
 /// Another item's play session does not exist for this item; another user's is forbidden.
@@ -182,7 +199,7 @@ async fn transcode_fmp4(
             q.audio_stream_index,
         )
         .await
-        .map_err(transcode_error)?;
+        .map_err(|e| stream_error(&user, e))?;
 
     let stream = ReceiverStream::new(rx);
     Ok(Response::builder()
@@ -333,7 +350,7 @@ async fn hls_file(
             .transcode
             .ensure_hls_session_for(&play_session_id, &who, &input_path, &params)
             .await
-            .map_err(transcode_error)?;
+            .map_err(|e| stream_error(&user, e))?;
     }
 
     // Only segment requests keep a session alive and move the client position its transcode
