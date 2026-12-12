@@ -393,8 +393,10 @@ async fn serve_image(
 
     if let Some(img) = state.db.get_item_image(item_id, image_type).await? {
         let path = FsPath::new(&img.path);
-        // A frame grabbed from the video was written by a media worker.
-        let origin = if img.is_screen_grab() { ImageOrigin::Worker } else { ImageOrigin::Trusted };
+        // A frame grabbed from the video was written by a media worker; only the server's own
+        // grab path counts, so any other path keeps the image folder check.
+        let grab = crate::screen_grab::grab_path(&state.data_dir, &norm_id);
+        let origin = if path == grab.as_path() { ImageOrigin::Worker } else { ImageOrigin::Trusted };
         if let Some(resp) = serve_file_with_resize_cache(
             state,
             &norm_id,

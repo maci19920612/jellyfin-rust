@@ -195,3 +195,28 @@ async fn a_refresh_lists_no_grab_for_a_movie() {
     assert!(jf_api::screen_grab::grab_path(&h.state.data_dir, &id).is_file());
     assert!(h.state.db.get_item_image(&id, "Primary").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn only_the_servers_own_grab_skips_the_image_folder_check() {
+    let fx = fixture("grab_elsewhere", &[]).await;
+    let id = fx.episode_id().await;
+    // A row naming a `thumbs/<id>.jpg` outside the media and data folders.
+    let elsewhere = ScratchDir::new("grab_elsewhere_out");
+    let outside = elsewhere.path().join("thumbs").join(format!("{id}.jpg"));
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    let status = Command::new(ffmpeg_bin())
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1"])
+        .arg(&outside)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fx.h.state.db.upsert_item_image(&id, "Primary", &outside.to_string_lossy()).await.unwrap();
+
+    let req = http::Request::builder()
+        .uri(format!("/Items/{id}/Images/Primary"))
+        .header("X-Emby-Token", &fx.token)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let (_, _, body) = fx.h.send(req).await;
+    assert_ne!(body, std::fs::read(&outside).unwrap(), "a file outside the allowed folders was served");
+}
