@@ -296,7 +296,6 @@ impl AppState {
                 Ok(summary) => {
                     let thumbs =
                         crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
-                    crate::trickplay::after_scan(&state, started).await;
                     info!(
                         libraries = summary.libraries_scanned,
                         upserted = summary.items_upserted,
@@ -311,6 +310,9 @@ impl AppState {
                             "ItemsRemoved": summary.items_removed
                         })),
                     );
+                    // Clients hear of new items first; with ScanBehavior Blocking the scan then
+                    // waits for their trickplay sheets.
+                    crate::trickplay::after_scan(&state, started).await;
                 }
                 Err(err) => error!(error = %err, "background library scan failed"),
             }
@@ -364,7 +366,6 @@ impl AppState {
                 replace_images,
             )
             .await;
-            crate::trickplay::after_scan(&state, scan_started).await;
             info!(
                 library_id = ?library_id,
                 refreshed,
@@ -378,6 +379,7 @@ impl AppState {
                     "ItemsRemoved": 0
                 })),
             );
+            crate::trickplay::after_scan(&state, scan_started).await;
             flag.store(false, Ordering::SeqCst);
         });
         true

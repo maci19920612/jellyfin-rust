@@ -661,3 +661,41 @@ async fn a_trickplay_folder_that_cannot_be_deleted_does_not_stop_deleting_a_seas
     }
     assert_eq!((gone, rows), ((true, true), (true, true)));
 }
+
+#[tokio::test]
+async fn a_blocking_scan_reports_new_items_before_their_sheets_are_made() {
+    let fx = fixture("tp_scan_notify").await;
+    let db = &fx.h.state.db;
+    let mut options = settings::load(db).await.unwrap();
+    options.scan_behavior = settings::ScanBehavior::Blocking;
+    settings::save(db, &options).await.unwrap();
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": true }))
+        .await;
+    let second = fx.file.with_file_name("Show - S01E02.mkv");
+    std::fs::copy(&fx.file, &second).unwrap();
+    let mut events = fx.h.state.ws_hub.subscribe();
+
+    assert!(fx.h.state.trigger_library_scan());
+    let changed = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while let Ok(event) = events.recv().await {
+            if format!("{event:?}").contains("LibraryChanged") {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(changed, Ok(true));
+    let id = db.get_item_by_path(&second.to_string_lossy()).await.unwrap().unwrap().id;
+    assert!(db.get_trickplay_infos(&id).await.unwrap().is_empty(), "clients hear of the episode first");
+    // The scan still waits for them, as Blocking says.
+    let mut rows = Vec::new();
+    for _ in 0..200 {
+        rows = db.get_trickplay_infos(&id).await.unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(rows.len(), 1);
+}
