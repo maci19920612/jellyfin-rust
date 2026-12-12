@@ -151,6 +151,9 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => warn!(error = %e, "parental rating backfill failed"),
     }
+    if let Err(e) = jf_api::trickplay::settings::migrate_admin_config(&db).await {
+        warn!(error = %e, "could not move the saved trickplay settings into the typed settings");
+    }
 
     let setup_token = if db.is_startup_wizard_completed().await? {
         None

@@ -191,11 +191,11 @@ struct UpdateLibraryOptionsBody {
     #[serde(alias = "id")]
     id: String,
     #[serde(default, alias = "libraryOptions")]
-    library_options: ProviderOptions,
+    library_options: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Stores a library's provider order and disabled providers (the rest of Jellyfin's library
-/// options is not kept).
+/// Stores a library's provider order, disabled providers and trickplay switches (the rest of
+/// Jellyfin's library options is not kept). Options the body leaves out keep their values.
 async fn update_library_options(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -204,8 +204,14 @@ async fn update_library_options(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    let json = serde_json::to_string(&body.library_options).map_err(anyhow::Error::from)?;
-    if !state.db.set_library_options(&jf_db::normalize_id(&body.id), &json).await? {
+    let library = state
+        .db
+        .get_library_by_id(&body.id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Library {} not found", body.id)))?;
+    let options = ProviderOptions::merged(&library, body.library_options).map_err(ApiError::BadRequest)?;
+    let json = serde_json::to_string(&options).map_err(anyhow::Error::from)?;
+    if !state.db.set_library_options(&library.id, &json).await? {
         return Err(ApiError::NotFound(format!("Library {} not found", body.id)));
     }
     Ok(StatusCode::NO_CONTENT)

@@ -190,6 +190,7 @@ async fn get_configuration(
         "ParallelImageEncodingLimit": state.db.get_config("image_encoding_limit").await?.unwrap_or_default(),
         "IsStartupWizardCompleted": state.db.is_startup_wizard_completed().await?,
         "QuickConnectAvailable": qc,
+        "TrickplayOptions": crate::trickplay::settings::load(&state.db).await?,
         "AdminConfig": admin_json
     })))
 }
@@ -202,6 +203,12 @@ async fn update_configuration(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
+    // Checked before anything is stored, so a refused body changes nothing.
+    let trickplay = body
+        .get("TrickplayOptions")
+        .map(crate::trickplay::TrickplayOptions::from_json)
+        .transpose()
+        .map_err(ApiError::BadRequest)?;
     if let Some(name) = body.get("ServerName").and_then(|v| v.as_str()) {
         state.db.set_config("server_name", name).await?;
     }
@@ -239,8 +246,14 @@ async fn update_configuration(
         state.db.set_config("image_encoding_limit", ie).await?;
     }
     if let Some(admin_cfg) = body.get("AdminConfig") {
-        let raw = serde_json::to_string(admin_cfg).unwrap_or_else(|_| "{}".into());
+        // Trickplay values live in `TrickplayOptions` and the libraries' options now.
+        let mut admin_cfg = admin_cfg.clone();
+        crate::trickplay::settings::strip_admin_trickplay(&mut admin_cfg);
+        let raw = serde_json::to_string(&admin_cfg).unwrap_or_else(|_| "{}".into());
         state.db.set_config("admin_config_json", &raw).await?;
+    }
+    if let Some(options) = trickplay {
+        crate::trickplay::settings::save(&state.db, &options).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

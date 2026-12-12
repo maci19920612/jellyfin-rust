@@ -12,6 +12,7 @@ pub mod routes;
 pub mod state;
 pub mod syncplay;
 pub mod tasks;
+pub mod trickplay;
 pub mod ws;
 
 use std::borrow::Cow;
