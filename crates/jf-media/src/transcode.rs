@@ -336,17 +336,24 @@ impl TranscodeManager {
 
     /// Takes a transcode slot for `owner_user_id`. When the owner is at the per-user limit,
     /// their least recently accessed HLS session idle for `evict_idle_after` is stopped and its
-    /// slot handed over; without one, this waits for one of their transcodes to end. Waits
-    /// `slot_wait` at most, then `Busy`.
+    /// slot handed over; without one, this waits for one of their transcodes to end or one of
+    /// their sessions to turn idle. Waits `slot_wait` at most, then `Busy`.
     async fn acquire_slot(&self, owner_user_id: &str) -> Result<TranscodeSlot, TranscodeError> {
         let deadline = tokio::time::Instant::now() + self.limits.slot_wait;
-        let user = match self.slots.try_acquire_user(owner_user_id) {
-            Some(permit) => permit,
-            None => {
-                if let Some(slot) = self.evict_least_recent_hls_session(owner_user_id).await {
-                    return Ok(slot);
-                }
-                self.slots.acquire_user(owner_user_id, deadline).await?
+        let user = loop {
+            if let Some(permit) = self.slots.try_acquire_user(owner_user_id) {
+                break permit;
+            }
+            let wake = match self.evict_least_recent_hls_session(owner_user_id).await {
+                Ok(slot) => return Ok(slot),
+                Err(Some(idle_at)) => deadline.min(tokio::time::Instant::from_std(idle_at)),
+                Err(None) => deadline,
+            };
+            match self.slots.acquire_user(owner_user_id, wake).await {
+                Ok(permit) => break permit,
+                Err(e) if wake >= deadline => return Err(e),
+                // A session may be idle by now: look again.
+                Err(_) => {}
             }
         };
         self.slots.acquire_global(user, deadline).await
@@ -363,26 +370,33 @@ impl TranscodeManager {
     /// Stops the owner's least recently accessed HLS session that holds a slot and has had no
     /// segment request (nor started) for `evict_idle_after`, and returns that slot, taken out
     /// of the session first: freed, its global permit would go to whoever waits for one,
-    /// possibly another user, and the caller would be left without. `None` if there is no such
-    /// session: sessions in use are not stopped, or two players of one user at their limit
-    /// would keep stopping each other's sessions.
-    async fn evict_least_recent_hls_session(&self, owner_user_id: &str) -> Option<TranscodeSlot> {
+    /// possibly another user, and the caller would be left without. Sessions in use are not
+    /// stopped, or two players of one user at their limit would keep stopping each other's
+    /// sessions. Without an idle session, the error says when the first of the owner's
+    /// sessions that hold a slot turns idle, if they have any.
+    async fn evict_least_recent_hls_session(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<TranscodeSlot, Option<Instant>> {
         let (slot, dir) = {
             let mut sessions = self.sessions.lock().await;
             let now = Instant::now();
-            let mut idle: Vec<(&String, &ActiveTranscode)> = sessions
+            let mut owned: Vec<(&String, &ActiveTranscode)> = sessions
                 .iter()
-                .filter(|(_, a)| {
-                    a.owner_user_id == owner_user_id
-                        && now.duration_since(a.last_accessed) >= self.limits.evict_idle_after
-                })
+                .filter(|(_, a)| a.owner_user_id == owner_user_id && a.slot.is_held())
                 .collect();
-            idle.sort_by_key(|(_, a)| a.last_accessed);
+            owned.sort_by_key(|(_, a)| a.last_accessed);
+            let idle_after = self.limits.evict_idle_after;
+            let is_idle = |a: &ActiveTranscode| now.duration_since(a.last_accessed) >= idle_after;
             // A job that ends meanwhile frees its slot; such a session is skipped.
-            let (key, slot, idle_for) = idle.into_iter().find_map(|(key, a)| {
+            let taken = owned.iter().filter(|(_, a)| is_idle(a)).find_map(|(key, a)| {
                 let slot = a.slot.take()?;
-                Some((key.clone(), slot, now.duration_since(a.last_accessed)))
-            })?;
+                Some(((*key).clone(), slot, now.duration_since(a.last_accessed)))
+            });
+            let Some((key, slot, idle_for)) = taken else {
+                let next_idle = owned.first().map(|(_, a)| a.last_accessed + idle_after);
+                return Err(next_idle);
+            };
             info!(
                 session = %key,
                 idle_secs = idle_for.as_secs(),
@@ -391,7 +405,7 @@ impl TranscodeManager {
             (slot, remove_session(&mut sessions, &key))
         };
         delete_dirs(dir.into_iter().collect()).await;
-        Some(slot)
+        Ok(slot)
     }
 
     pub fn default_hwaccel(&self) -> HwAccel {
@@ -3034,6 +3048,43 @@ mod tests {
         assert_eq!(mgr.slots.in_use("userA"), 2);
 
         // Cancel before closing the pipes, so the jobs stop without writing a final segment.
+        mgr.cleanup_all().await;
+        drop(sources);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_transcode_takes_over_a_session_that_turns_idle() {
+        let dir = limits_test_dir("turns-idle");
+        let clip = dir.join("clip.mkv");
+        make_clip(&clip, 10, 25);
+        let data = Arc::new(std::fs::read(&clip).unwrap());
+        let limits = TranscodeLimits {
+            per_user: 1,
+            slot_wait: Duration::from_secs(4),
+            evict_idle_after: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
+        let sources = [
+            HeldSource::new(dir.join("s1.mkv"), data.clone()),
+            HeldSource::new(dir.join("s2.mkv"), data),
+        ];
+        mgr.ensure_hls_session_for_user("s1", "userA", &sources[0].path, &HlsParams::default())
+            .await
+            .unwrap();
+        mgr.note_segment_request("s1", 0).await.unwrap();
+
+        // s1 is in use when s2 asks for a slot, and turns idle while s2 waits.
+        let asked = Instant::now();
+        mgr.ensure_hls_session_for_user("s2", "userA", &sources[1].path, &HlsParams::default())
+            .await
+            .expect("s1 makes room once it is idle");
+        let waited = asked.elapsed();
+        assert!(waited >= Duration::from_millis(500), "s1 was stopped while in use: {waited:?}");
+        assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+        assert!(!has_session(&mgr, "s1").await, "s1 should have been evicted");
+
         mgr.cleanup_all().await;
         drop(sources);
         let _ = std::fs::remove_dir_all(&dir);
