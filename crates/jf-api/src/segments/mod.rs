@@ -158,13 +158,14 @@ pub struct Visibility<'a> {
 
 impl Visibility<'_> {
     /// Whether segments the provider stored count. The chapter provider's never do: the
-    /// segments its chapter names give now take their place.
+    /// segments its chapter names give now take their place. A plugin's count while it is
+    /// installed and not disabled (see [`plugin_names`]) and the library uses it.
     pub fn counts(&self, provider_id: &str) -> bool {
         if provider_id == CHAPTERS_PROVIDER {
             return false;
         }
-        match provider_id.strip_prefix("plugin:").and_then(|id| self.plugin_names.get(id)) {
-            Some(name) => !self.options.is_disabled(name),
+        match provider_id.strip_prefix("plugin:") {
+            Some(id) => self.plugin_names.get(id).is_some_and(|name| !self.options.is_disabled(name)),
             None => true,
         }
     }
@@ -197,13 +198,15 @@ pub fn merge(stored: Vec<MediaSegmentRow>, chapters: Vec<MediaSegmentDto>, vis: 
     out
 }
 
-/// Every known plugin's provider name (its manifest's `providerName`, or its name), by plugin
-/// id, whatever its status: a library that disables a plugin hides its segments also while the
-/// plugin is stopped or restarting.
+/// The provider name (the manifest's `providerName`, or the plugin's name) of every installed
+/// plugin an admin has not disabled, by plugin id. A plugin that is stopped or restarting is
+/// listed, so a library that turns it off keeps its segments hidden meanwhile; a plugin that is
+/// disabled, uninstalled or whose folder is gone is not, so its stored segments stop counting.
 pub async fn plugin_names(state: &AppState) -> Result<HashMap<String, String>, ApiError> {
     let plugins = state.db.list_plugins().await?;
     Ok(plugins
         .into_iter()
+        .filter(|p| !matches!(p.status.as_str(), "Disabled" | "NotFound"))
         .map(|p| {
             let provider = serde_json::from_str::<serde_json::Value>(&p.manifest_json)
                 .ok()
@@ -374,8 +377,8 @@ mod tests {
         let vis = Visibility { options: &options, plugin_names: &names };
         let stored = vec![row("plugin:p1", "Outro", 90, 100), row("plugin:gone", "Intro", 10, 20)];
         let chapters = vec![row(CHAPTERS_PROVIDER, "Recap", 0, 5).segment];
-        // An uninstalled plugin's segments stay: its name is unknown.
-        assert_eq!(spans(&merge(stored, chapters, &vis)), [("Intro", 10)]);
+        // An uninstalled plugin's segments are hidden too.
+        assert!(merge(stored, chapters, &vis).is_empty());
     }
 
     #[test]

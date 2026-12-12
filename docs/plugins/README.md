@@ -97,9 +97,10 @@ Dashboard → Plugins lists every plugin with its status:
   keep the stored value, type a new one to replace it, or press Clear. When you save, the running
   plugin checks the new settings first; if it rejects them, the errors appear under the fields and
   the old settings stay. Accepted settings are stored and the plugin is restarted with them.
-- **Disable** stops the plugin; **Enable** starts it again.
+- **Disable** stops the plugin; **Enable** starts it again. The media segments a disabled
+  plugin found are hidden until it is enabled again.
 - **Uninstall** (only for plugins in `appData/plugins`) stops the plugin and deletes its folder, its
-  data directory and its settings.
+  data directory and its settings. Its media segments are hidden (installing it again shows them).
 - **Updating** a plugin: replace its folder with the new version and restart the server.
 
 Each plugin gets a private data directory for caches and state:

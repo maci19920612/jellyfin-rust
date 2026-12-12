@@ -156,6 +156,35 @@ async fn a_disabled_plugin_stays_hidden_while_it_is_stopped() {
 }
 
 #[tokio::test]
+async fn a_plugin_disabled_or_removed_by_an_admin_stops_counting() {
+    let h = TestHarness::new("segments_plugin_removed").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let intro = json!([{ "type": "Intro", "startTicks": 250_000_000i64, "endTicks": 550_000_000i64 }]);
+    let episode = library(&h, json!({ "segments": { "Show - S01E01.mkv": intro } }), true).await;
+    after_scan(&h.state).await;
+    let uri = format!("/MediaSegments/{}", episode.id);
+    let starts = |segs: serde_json::Value| -> Vec<i64> {
+        segs["Items"].as_array().unwrap().iter().map(|s| s["StartTicks"].as_i64().unwrap() / TICKS).collect()
+    };
+    let (_, segs) = h.json_req(Method::GET, &uri, Some(&token), None).await;
+    assert_eq!(starts(segs), [0, 25, 150]);
+
+    let disable = format!("/Plugins/{}/1.0.0/Disable", test_plugin::ID);
+    let (st, _) = h.json_req(Method::POST, &disable, Some(&token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, segs) = h.json_req(Method::GET, &uri, Some(&token), None).await;
+    assert_eq!(starts(segs), [0, 20, 150], "a disabled plugin's Intro is hidden");
+
+    h.state.db.set_plugin_status(test_plugin::ID, "Active").await.unwrap();
+    let (_, segs) = h.json_req(Method::GET, &uri, Some(&token), None).await;
+    assert_eq!(starts(segs), [0, 25, 150]);
+    h.state.db.delete_plugin(test_plugin::ID).await.unwrap();
+    let (_, segs) = h.json_req(Method::GET, &uri, Some(&token), None).await;
+    assert_eq!(starts(segs), [0, 20, 150], "an uninstalled plugin's Intro is hidden");
+    h.state.plugins.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn plugins_without_the_capability_are_not_asked() {
     let h = TestHarness::new("segments_no_capability").await;
     let (_token, _) = h.complete_setup_and_login().await;
