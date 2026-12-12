@@ -39,6 +39,7 @@ async fn episode(h: &TestHarness, id: &str, names: &[&str]) -> (LibraryRow, Item
 }
 
 const E01: &str = "e0100000000000000000000000000001";
+const E03: &str = "e0300000000000000000000000000003";
 const NAMED: [&str; 5] = ["Recap", "Intro", "Episode", "Credits", "Preview"];
 
 async fn segments(h: &TestHarness, token: &str, uri: &str) -> Vec<Value> {
@@ -116,6 +117,34 @@ async fn stored_and_chapter_segments_are_merged() {
     h.json_req(Method::POST, &format!("/MediaSegments/{E01}"), Some(&token), Some(same)).await;
     let all = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
     assert_eq!(types(&all), ["Recap", "Intro", "Outro", "Preview"]);
+}
+
+#[tokio::test]
+async fn has_segments_on_media_sources() {
+    let h = TestHarness::new("segments_has").await;
+    let (token, user_id) = h.complete_setup_and_login().await;
+    episode(&h, E01, &NAMED).await;
+    episode(&h, E03, &[]).await;
+
+    for (id, expected) in [(E01, true), (E03, false)] {
+        let (st, info) = h.json_req(Method::POST, &format!("/Items/{id}/PlaybackInfo"), Some(&token), Some(json!({}))).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(info["MediaSources"][0]["HasSegments"], expected, "PlaybackInfo of {id}");
+        let (_, item) = h.json_req(Method::GET, &format!("/Users/{user_id}/Items/{id}"), Some(&token), None).await;
+        assert_eq!(item["MediaSources"][0]["HasSegments"], expected, "item {id}");
+    }
+    let (_, list) = h
+        .json_req(Method::GET, &format!("/Items?Recursive=true&IncludeItemTypes=Episode&Fields=MediaSources"), Some(&token), None)
+        .await;
+    let by_id = |id: &str| list["Items"].as_array().unwrap().iter().find(|i| i["Id"] == id).cloned().unwrap();
+    assert_eq!(by_id(E01)["MediaSources"][0]["HasSegments"], true);
+    assert_eq!(by_id(E03)["MediaSources"][0]["HasSegments"], false);
+
+    // A stored segment gives E03 segments too.
+    let body = json!([{ "Type": "Intro", "StartTicks": 0, "EndTicks": 30 * TICKS }]);
+    h.json_req(Method::POST, &format!("/MediaSegments/{E03}"), Some(&token), Some(body)).await;
+    let (_, info) = h.json_req(Method::POST, &format!("/Items/{E03}/PlaybackInfo"), Some(&token), Some(json!({}))).await;
+    assert_eq!(info["MediaSources"][0]["HasSegments"], true);
 }
 
 async fn set_options(h: &TestHarness, token: &str, lib: &LibraryRow, options: Value) -> (StatusCode, Value) {

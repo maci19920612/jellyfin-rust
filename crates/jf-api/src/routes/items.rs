@@ -172,7 +172,7 @@ pub async fn hydrate_items(
     let images_map = state.db.get_images_for_items(&ids).await?;
     let user_data_map = state.db.get_user_data_for_items(user_id, &ids).await?;
 
-    let dtos = rows
+    let mut dtos: Vec<BaseItemDto> = rows
         .iter()
         .map(|row| {
             let imgs = images_map.get(&row.id).map(|v| v.as_slice());
@@ -183,6 +183,7 @@ pub async fn hydrate_items(
             BaseItemDto::from_item(row, &server_id, imgs, Some(&ud), include_paths)
         })
         .collect();
+    crate::segments::mark_has_segments(state, rows, &mut dtos).await?;
     Ok(dtos)
 }
 
@@ -363,6 +364,7 @@ async fn fetch_single_item(
     let mut dto = BaseItemDto::from_item(&item, &server_id, Some(&imgs), Some(&ud), user.is_admin)
         .with_locks(&locks);
     crate::dto::link_people(&mut dto.people, &state.db.item_people(&item.id).await?);
+    crate::segments::mark_has_segments(state, std::slice::from_ref(&item), std::slice::from_mut(&mut dto)).await?;
     // Only single items carry links: lists would pay for them on every row.
     let series = match &item.series_id {
         Some(id) => state.db.get_item_by_id(id).await?,

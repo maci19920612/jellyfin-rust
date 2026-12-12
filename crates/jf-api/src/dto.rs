@@ -274,6 +274,9 @@ pub struct MediaSourceInfoDto {
     pub transcoding_sub_protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcoding_container: Option<String>,
+    /// Whether `/MediaSegments/{itemId}` has segments for the item (set by the handlers).
+    #[serde(default)]
+    pub has_segments: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -697,6 +700,7 @@ fn build_media_source_with_streams(
             .then(|| format!("/Videos/{}/master.m3u8?MediaSourceId={}", row.id, row.id)),
         transcoding_sub_protocol: (!is_audio).then(|| "hls".to_string()),
         transcoding_container: (!is_audio).then(|| "ts".to_string()),
+        has_segments: false,
     }
 }
 

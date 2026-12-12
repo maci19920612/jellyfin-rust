@@ -104,11 +104,15 @@ async fn playback_info(
 ) -> Result<Json<PlaybackInfoResponseDto>, ApiError> {
     let item = state.get_accessible_item(&auth.user, &item_id).await?;
 
-    let media_sources = if item.path.is_some() {
+    let mut media_sources = if item.path.is_some() {
         vec![build_media_source(&item, auth.user.is_admin)]
     } else {
         vec![]
     };
+    if !media_sources.is_empty() {
+        let has_segments = !crate::segments::item_segments(&state, &item).await?.is_empty();
+        media_sources.iter_mut().for_each(|s| s.has_segments = has_segments);
+    }
 
     Ok(Json(PlaybackInfoResponseDto {
         media_sources,

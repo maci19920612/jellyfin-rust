@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 pub use chapters::{ChapterMatcher, ChapterPatterns};
 
+use crate::dto::BaseItemDto;
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -178,6 +179,43 @@ pub async fn item_segments(state: &AppState, item: &ItemRow) -> Result<Vec<Media
     let stored = state.db.list_media_segment_rows(&item.id).await?;
     let chapters = if options.chapters_enabled() { options.matcher().segments(item) } else { Vec::new() };
     Ok(merge(stored, chapters, &Visibility { options: &options, plugin_names: &names }))
+}
+
+/// Sets `HasSegments` on the media sources of `dtos` (built from `rows`, in the same order).
+pub async fn mark_has_segments(state: &AppState, rows: &[ItemRow], dtos: &mut [BaseItemDto]) -> Result<(), ApiError> {
+    let ids: Vec<String> = rows
+        .iter()
+        .zip(dtos.iter())
+        .filter(|(_, dto)| !dto.media_sources.is_empty())
+        .map(|(row, _)| row.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let stored = state.db.segment_providers_for_items(&ids).await?;
+    let names = plugin_names(state).await;
+    let mut libraries: HashMap<String, (SegmentOptions, ChapterMatcher)> = HashMap::new();
+    for (row, dto) in rows.iter().zip(dtos.iter_mut()) {
+        if dto.media_sources.is_empty() {
+            continue;
+        }
+        if !libraries.contains_key(&row.library_id) {
+            let options = match state.db.get_library(&row.library_id).await? {
+                Some(lib) => SegmentOptions::from_library(&lib),
+                None => SegmentOptions::default(),
+            };
+            let matcher = options.matcher();
+            libraries.insert(row.library_id.clone(), (options, matcher));
+        }
+        let (options, matcher) = &libraries[&row.library_id];
+        let vis = Visibility { options, plugin_names: &names };
+        let has = stored.get(&row.id).is_some_and(|providers| providers.iter().any(|p| vis.counts(p)))
+            || (options.chapters_enabled() && row.chapters_json != "[]" && !matcher.segments(row).is_empty());
+        for source in &mut dto.media_sources {
+            source.has_segments = has;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
