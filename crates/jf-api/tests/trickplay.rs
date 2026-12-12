@@ -152,6 +152,8 @@ async fn the_task_makes_sheets_only_for_enabled_libraries_and_keeps_them_current
 #[tokio::test]
 async fn sheets_saved_with_media_move_when_the_switch_changes() {
     let fx = fixture("tp_media").await;
+    // The folder of a job a crash interrupted goes.
+    std::fs::create_dir_all(fx.media_root().join(".tmp-interrupted/160 - 3x3")).unwrap();
     fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true })).await;
     trickplay::run_task(&fx.h.state).await.unwrap();
     let rows = fx.rows().await;

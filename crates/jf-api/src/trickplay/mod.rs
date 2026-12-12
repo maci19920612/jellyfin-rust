@@ -232,6 +232,7 @@ async fn make(
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, Vec<jf_media::trickplay::TrickplaySheets>), String> {
     ensure_real_dir(root).await?;
+    remove_temp_dirs(root).await;
     let temp = root.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4().simple()));
     let params = TrickplayParams {
         widths: missing,
@@ -359,19 +360,25 @@ async fn remove_untracked(root: &Path, keep: &[String]) {
     remove_if_empty(root).await;
 }
 
+/// Deletes the folders of interrupted jobs in `root` (a crash or a restart leaves them). Jobs
+/// run one at a time; one running for an item that is being deleted fails.
+async fn remove_temp_dirs(root: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+            remove_tree(&entry.path()).await;
+        }
+    }
+}
+
 /// Deletes the sheets a row lists and the row.
 async fn remove_row(state: &AppState, row: &TrickplayInfoRow) {
     remove_tree(&sheet_dir(&state.data_dir, row)).await;
     let root = row_root(&state.data_dir, row);
     if row.media_dir.is_some() {
-        // Folders of interrupted jobs next to the video.
-        if let Ok(mut entries) = tokio::fs::read_dir(&root).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
-                    remove_tree(&entry.path()).await;
-                }
-            }
-        }
+        remove_temp_dirs(&root).await;
     }
     remove_if_empty(&root).await;
     if let Err(e) = state.db.delete_trickplay_infos(&row.item_id, Some(row.width)).await {
