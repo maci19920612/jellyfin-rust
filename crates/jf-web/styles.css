@@ -1118,19 +1118,16 @@ button,
   word-wrap: break-word;
 }
 
+/* The Skip button: in the OSD layer above .jf-osd-bottom (z-index 80), just above the control
+   rows, at the same place whether the control bar is shown or not. */
 .jf-skip-segment-wrap {
   position: absolute;
-  right: 32px;
-  bottom: 36px;
+  right: max(32px, env(safe-area-inset-right, 0px));
+  bottom: calc(96px + env(safe-area-inset-bottom, 0px));
   display: flex;
   align-items: center;
   gap: 6px;
-  z-index: 60;
-  transition: bottom 0.22s ease-out;
-}
-
-.jf-skip-segment-wrap.jf-skip-osd-visible {
-  bottom: 124px;
+  z-index: 85;
 }
 
 .jf-skip-segment-btn {
@@ -1386,6 +1383,16 @@ button,
 .jf-osd-hidden {
   opacity: 0;
   pointer-events: none;
+}
+
+/* The control bar's transparent top padding lets clicks through to what is under it; its rows
+   take them while it is shown. */
+.jf-osd-bottom {
+  pointer-events: none;
+}
+
+.jf-osd-bottom:not(.jf-osd-hidden) > * {
+  pointer-events: auto;
 }
 
 .jf-scrubber-row {
@@ -3062,12 +3069,8 @@ button,
   }
 
   .jf-skip-segment-wrap {
-    right: 14px;
-    bottom: 24px;
-  }
-
-  .jf-skip-segment-wrap.jf-skip-osd-visible {
-    bottom: 150px;
+    right: max(14px, env(safe-area-inset-right, 0px));
+    bottom: calc(140px + env(safe-area-inset-bottom, 0px));
   }
 
   .jf-skip-segment-btn {

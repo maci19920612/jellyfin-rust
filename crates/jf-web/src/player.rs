@@ -8,6 +8,7 @@ use yew::prelude::*;
 use crate::api;
 use crate::icons;
 use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
+use crate::skip_segment::{osd_auto_hides, SkipSegmentButton};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectRatio {
@@ -781,6 +782,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let open_menu = use_state(|| OpenMenu::None);
     let osd_visible = use_state(|| true);
     let osd_hovered = use_state(|| false);
+    let skip_hovered = use_state(|| false);
     let activity_tick = use_state(|| 0u32);
 
     let subtitle_streams: Vec<MediaStreamDto> = streams
@@ -830,9 +832,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let osd_visible = osd_visible.clone();
         let paused = *is_paused;
         let menu = *open_menu;
-        let hovered = *osd_hovered;
+        let hovered = (*osd_hovered, *skip_hovered);
         use_effect_with((*activity_tick, paused, menu, hovered), move |_| {
-            let timer = if !paused && menu == OpenMenu::None && !hovered {
+            let timer = if osd_auto_hides(paused, menu != OpenMenu::None, hovered.0, hovered.1) {
                 Some(Timeout::new(3_000, move || {
                     osd_visible.set(false);
                 }))
@@ -1746,6 +1748,17 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
         .map(|(seg, _)| seg.clone());
 
+    // The Skip button went away under the pointer: it no longer keeps the OSD shown.
+    {
+        let skip_hovered = skip_hovered.clone();
+        use_effect_with(ask_skip_segment.as_ref().map(|s| s.id.clone()), move |shown| {
+            if shown.is_none() {
+                skip_hovered.set(false);
+            }
+            || ()
+        });
+    }
+
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let ends_at = format_ends_at(remaining);
@@ -2173,31 +2186,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     } else {
                         format!("Skip {}", seg.segment_type)
                     };
+                    let skip_hovered = skip_hovered.clone();
                     html! {
-                        <div class={classes!("jf-skip-segment-wrap", (*osd_visible).then_some("jf-skip-osd-visible"))}>
-                            <button
-                                class="jf-skip-segment-btn"
-                                onclick={Callback::from(move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    skip_cb.emit(seg_for_skip.clone());
-                                })}
-                            >
-                                <span>{label}</span>
-                                {icons::skip_next(18)}
-                            </button>
-                            <button
-                                class="jf-skip-segment-dismiss"
-                                title="Dismiss"
-                                onclick={Callback::from(move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    let mut next = (*dismissed).clone();
-                                    if !next.contains(&seg_id_dismiss) {
-                                        next.push(seg_id_dismiss.clone());
-                                        dismissed.set(next);
-                                    }
-                                })}
-                            >{"×"}</button>
-                        </div>
+                        <SkipSegmentButton
+                            label={label}
+                            on_skip={Callback::from(move |()| skip_cb.emit(seg_for_skip.clone()))}
+                            on_dismiss={Callback::from(move |()| {
+                                let mut next = (*dismissed).clone();
+                                if !next.contains(&seg_id_dismiss) {
+                                    next.push(seg_id_dismiss.clone());
+                                    dismissed.set(next);
+                                }
+                            })}
+                            on_hover={Callback::from(move |inside: bool| skip_hovered.set(inside))}
+                        />
                     }
                 } else {
                     html! {}

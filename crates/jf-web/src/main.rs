@@ -12,6 +12,7 @@ mod player;
 mod plugins_page;
 mod router;
 mod settings;
+mod skip_segment;
 
 fn main() {
     yew::Renderer::<app::App>::new().render();
