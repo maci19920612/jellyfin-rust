@@ -196,3 +196,50 @@ async fn exit_answers_what_is_ready_and_cancels_the_rest() {
     assert_eq!(answers[&1]["result"]["ready"], true, "{answers:?}");
     assert_eq!(answers[&2]["error"]["code"], error_codes::REQUEST_CANCELLED, "{answers:?}");
 }
+
+/// A segment provider: an Intro for every episode.
+struct Segments;
+
+impl Plugin for Segments {
+    async fn initialize(&self, _params: InitializeParams, _ctx: Context) -> Result<InitializeResult, RpcError> {
+        Ok(InitializeResult {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: vec![Capability::Segments],
+            ready: true,
+            message: None,
+        })
+    }
+
+    async fn get_segments(&self, params: SegmentsParams, _ctx: Context) -> Result<SegmentsResult, RpcError> {
+        if params.kind != ItemKind::Episode {
+            return Ok(SegmentsResult::default());
+        }
+        let end = params.chapters.get(1).map(|c| c.start_ticks).unwrap_or(30 * TICKS_PER_SECOND);
+        Ok(SegmentsResult { segments: vec![SegmentInfo { segment_type: SegmentType::Intro, start_ticks: 0, end_ticks: end }] })
+    }
+}
+
+#[tokio::test]
+async fn segments_get_reaches_the_plugin() {
+    let h = harness(Segments);
+    let params = json!({
+        "kind": "Episode",
+        "lookup": { "name": "Show - S01E03", "indexNumber": 3, "parentIndexNumber": 1 },
+        "runtimeTicks": 1_800_000_000i64,
+        "chapters": [{ "startTicks": 0, "name": "Chapter 01" }, { "startTicks": 450_000_000i64, "name": "Chapter 02" }]
+    });
+    let r: Value = h.client.request(methods::SEGMENTS_GET, params, None).await.unwrap();
+    assert_eq!(r, json!({ "segments": [{ "type": "Intro", "startTicks": 0, "endTicks": 450_000_000i64 }] }));
+}
+
+#[tokio::test]
+async fn plugins_without_segments_answer_method_not_found() {
+    let h = harness(Echo::default());
+    let err = h
+        .client
+        .request::<Value>(methods::SEGMENTS_GET, json!({ "kind": "Movie" }), None)
+        .await
+        .unwrap_err();
+    let ClientError::Rpc(e) = err else { panic!("{err:?}") };
+    assert_eq!(e.code, error_codes::METHOD_NOT_FOUND);
+}

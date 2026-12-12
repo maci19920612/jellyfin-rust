@@ -24,7 +24,7 @@ use crate::supervisor::{PluginProcess, ProgressFn, ProgressMap, StderrTail};
 #[derive(Debug, Clone)]
 pub struct Timings {
     pub init_timeout: Duration,
-    /// For `metadata.*`, `images.list` and `episodes.list`.
+    /// For `metadata.*`, `images.list`, `episodes.list` and `segments.get`.
     pub call_timeout: Duration,
     pub max_in_flight: usize,
     /// Delays before restarts after a crash; the last one repeats.
@@ -34,7 +34,14 @@ pub struct Timings {
     pub crash_window: Duration,
     pub term_after: Duration,
     pub kill_after: Duration,
+    /// After [`SEGMENT_FAILURE_LIMIT`] failed `segments.get` calls in a row, how long the host
+    /// answers them at once with [`HostError::Unavailable`] before asking the plugin again.
+    pub segments_pause: Duration,
 }
+
+/// Failed `segments.get` calls in a row after which a plugin is not asked for a while (so a
+/// plugin whose service is down does not cost 30 s per item in scans and refreshes).
+pub const SEGMENT_FAILURE_LIMIT: u32 = 3;
 
 impl Default for Timings {
     fn default() -> Self {
@@ -47,6 +54,7 @@ impl Default for Timings {
             crash_window: Duration::from_secs(600),
             term_after: Duration::from_secs(5),
             kill_after: Duration::from_secs(10),
+            segments_pause: Duration::from_secs(300),
         }
     }
 }
@@ -163,6 +171,8 @@ struct Inner {
     timings: Timings,
     slots: Mutex<HashMap<String, Slot>>,
     next_token: AtomicU64,
+    /// Per plugin: failed `segments.get` calls in a row, and when the last one failed.
+    segment_failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 /// Starts, supervises and calls plugins. Cheap to clone.
@@ -191,6 +201,7 @@ impl PluginHost {
                 timings: Timings::default(),
                 slots: Mutex::new(HashMap::new()),
                 next_token: AtomicU64::new(1),
+                segment_failures: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -445,6 +456,39 @@ impl PluginHost {
 
     pub async fn list_episodes(&self, id: &str, params: EpisodesParams) -> Result<EpisodeListResult, HostError> {
         self.call(id, methods::EPISODES_LIST, params, Some(self.inner.timings.call_timeout)).await
+    }
+
+    /// `segments.get`. After [`SEGMENT_FAILURE_LIMIT`] failures in a row the plugin is not
+    /// asked for `segments_pause`; then one call goes through again.
+    pub async fn get_segments(&self, id: &str, params: SegmentsParams) -> Result<Vec<SegmentInfo>, HostError> {
+        let key = normalize_id(id);
+        let paused_until = self
+            .inner
+            .segment_failures
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|(n, _)| *n >= SEGMENT_FAILURE_LIMIT)
+            .map(|(_, at)| *at + self.inner.timings.segments_pause);
+        if paused_until.is_some_and(|until| Instant::now() < until) {
+            return Err(HostError::Unavailable(format!(
+                "segments.get failed {SEGMENT_FAILURE_LIMIT} times in a row; not asked again yet"
+            )));
+        }
+        let r: Result<SegmentsResult, HostError> =
+            self.call(id, methods::SEGMENTS_GET, params, Some(self.inner.timings.call_timeout)).await;
+        let mut failures = self.inner.segment_failures.lock().unwrap();
+        match r {
+            Ok(r) => {
+                failures.remove(&key);
+                Ok(r.segments)
+            }
+            Err(e) => {
+                let entry = failures.entry(key).or_insert((0, Instant::now()));
+                *entry = (entry.0 + 1, Instant::now());
+                Err(e)
+            }
+        }
     }
 
     /// Runs a task with no time limit, reporting its progress (0 to 100).

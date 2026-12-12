@@ -13,15 +13,16 @@ use tower::ServiceExt;
 
 use common::{ffmpeg_bin, mk_item_row, ScratchDir, TestHarness};
 
-/// Writes a 4 s H.264 + AAC clip with a keyframe on every frame. Remuxed to fMP4 that is one
+/// Writes a 20 s H.264 + AAC clip with a keyframe on every frame. Remuxed to fMP4 that is one
 /// fragment per frame, more than the stream channel buffers, so a stream nobody reads keeps
-/// its transcode slot.
+/// its slot. An HLS transcode of it with `max_ahead_segments: 1` stops after two of its five
+/// segments to wait for the player, so it keeps its slot too.
 fn make_blocking_clip(path: &std::path::Path) {
     let status = std::process::Command::new(ffmpeg_bin())
         .args([
             "-y", "-loglevel", "error",
-            "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=25",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-f", "lavfi", "-i", "testsrc=duration=20:size=320x240:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "1",
             "-c:a", "aac", "-shortest",
         ])
@@ -41,7 +42,8 @@ fn get(uri: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], what: &str) {
+/// A `503` with `Retry-After` whose message names the setting of the limit that refused it.
+fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], limit: &str, what: &str) {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
     assert_eq!(
         headers
@@ -51,30 +53,27 @@ fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], what:
         "{what}"
     );
     let v: Value = serde_json::from_slice(body).expect("JSON error body");
-    assert_eq!(
-        v["error"],
-        json!("All transcode slots are busy, try again shortly"),
-        "{what}"
+    let msg = v["error"].as_str().expect("an error message");
+    assert!(
+        msg.starts_with("Transcode limit reached: ") && msg.contains(&format!("({limit})")),
+        "{what}: {msg}"
     );
 }
 
-#[tokio::test]
-async fn busy_returns_503_with_retry_after() {
-    let mut h = TestHarness::new("transcode_busy").await;
-    h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
-        global: 1,
-        slot_wait: Duration::from_millis(200),
-        ..Default::default()
-    });
-    h.app = build_router(h.state.clone());
-    let (admin_tok, _) = h.complete_setup_and_login().await;
+/// `GET /Videos/TranscodeLimits` as the user of `token`.
+async fn limits_of(h: &TestHarness, token: &str) -> (StatusCode, Value) {
+    h.json_req(Method::GET, "/Videos/TranscodeLimits", Some(token), None)
+        .await
+}
 
+/// Adds user `name` and signs them in.
+async fn add_user(h: &TestHarness, admin_tok: &str, name: &str) -> String {
     let (st, _) = h
         .json_req(
             Method::POST,
             "/Users/New",
-            Some(&admin_tok),
-            Some(json!({ "Name": "bob", "Password": "good-pw" })),
+            Some(admin_tok),
+            Some(json!({ "Name": name, "Password": "good-pw" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -83,13 +82,17 @@ async fn busy_returns_503_with_retry_after() {
             Method::POST,
             "/Users/AuthenticateByName",
             None,
-            Some(json!({ "Username": "bob", "Pw": "good-pw" })),
+            Some(json!({ "Username": name, "Pw": "good-pw" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let bob_tok = auth["AccessToken"].as_str().unwrap().to_string();
+    auth["AccessToken"].as_str().unwrap().to_string()
+}
 
-    let media_dir = ScratchDir::new("transcode_busy");
+/// Adds item `clip1`, a [`make_blocking_clip`] in a library of its own. Keep the returned
+/// directory while the test runs.
+async fn add_clip(h: &TestHarness, name: &str) -> ScratchDir {
+    let media_dir = ScratchDir::new(name);
     let media = media_dir.path();
     let clip = media.join("clip.mkv");
     make_blocking_clip(&clip);
@@ -105,8 +108,60 @@ async fn busy_returns_503_with_retry_after() {
     item.container = probed.container;
     item.media_streams_json = serde_json::to_string(&probed.streams).unwrap();
     h.state.db.upsert_item(&item).await.unwrap();
+    media_dir
+}
 
-    // The admin takes the only slot and keeps the stream open without reading it.
+#[tokio::test]
+async fn per_user_limit_refuses_instead_of_stopping_a_session_in_use() {
+    let mut h = TestHarness::new("transcode_per_user").await;
+    h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
+        per_user: 1,
+        max_ahead_segments: 1,
+        slot_wait: Duration::from_millis(200),
+        ..Default::default()
+    });
+    h.app = build_router(h.state.clone());
+    let (admin_tok, _) = h.complete_setup_and_login().await;
+    let bob_tok = add_user(&h, &admin_tok, "bob").await;
+    let _media = add_clip(&h, "transcode_per_user").await;
+
+    // The admin's player plays session a1.
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/a1/main.m3u8", &admin_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/a1/seg_00000.ts", &admin_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // A second session of the admin's does not stop it: it waits, then gets a 503 that names
+    // the limit, and a1 plays on.
+    let (st, headers, body) = h.send(get("/Videos/clip1/hls/a2/main.m3u8", &admin_tok)).await;
+    assert_busy(st, &headers, &body, "max_transcodes_per_user", "second HLS session");
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/a1/seg_00000.ts", &admin_tok)).await;
+    assert_eq!(st, StatusCode::OK, "the session in use was stopped");
+
+    // Another user is not held back by the admin's limit.
+    let (st, _, _) = h.send(get("/Videos/clip1/hls/b1/main.m3u8", &bob_tok)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    h.state.transcode.cleanup_all().await;
+}
+
+#[tokio::test]
+async fn busy_returns_503_with_retry_after() {
+    let mut h = TestHarness::new("transcode_busy").await;
+    h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
+        global: 1,
+        remux_global: 1,
+        max_ahead_segments: 1,
+        slot_wait: Duration::from_millis(200),
+        ..Default::default()
+    });
+    h.app = build_router(h.state.clone());
+    let (admin_tok, _) = h.complete_setup_and_login().await;
+    let bob_tok = add_user(&h, &admin_tok, "bob").await;
+    let _media = add_clip(&h, "transcode_busy").await;
+
+    // The admin takes the only remux slot (the clip's H.264 is copied) and keeps the stream
+    // open without reading it.
     let held = h
         .app
         .clone()
@@ -115,21 +170,59 @@ async fn busy_returns_503_with_retry_after() {
         .unwrap();
     assert_eq!(held.status(), StatusCode::OK);
 
+    let (st, v) = limits_of(&h, &admin_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v["Remuxes"],
+        json!({ "Running": 1, "MaxPerUser": 6, "Max": 1, "CanStart": false })
+    );
+    assert_eq!(
+        v["Transcodes"],
+        json!({ "Running": 0, "MaxPerUser": 3, "Max": 1, "CanStart": true })
+    );
+    assert!(v.get("LastRefusal").is_none(), "{v}");
+
     // Bob waits for a slot, then gets a clean 503.
     let started = Instant::now();
     let (st, headers, body) = h.send(get("/Videos/clip1/transcode.mp4", &bob_tok)).await;
-    assert_busy(st, &headers, &body, "fMP4");
+    assert_busy(st, &headers, &body, "max_remuxes", "fMP4 remux");
     assert!(started.elapsed() < Duration::from_secs(5));
+    // His player, which only sees its stream fail, can ask why.
+    let (st, v) = limits_of(&h, &bob_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    let refusal = &v["LastRefusal"];
+    assert_eq!(refusal["Limit"], json!("max_remuxes"), "{v}");
+    assert_eq!((&refusal["Max"], &refusal["PerUser"]), (&json!(1), &json!(false)));
+    let ago = refusal["SecondsAgo"].as_f64().expect("SecondsAgo");
+    assert!((0.0..5.0).contains(&ago), "{ago}");
+    assert_eq!(v["Remuxes"]["Running"], json!(0));
+    assert!(limits_of(&h, &admin_tok).await.1.get("LastRefusal").is_none());
+    let (st, _) = h.json_req(Method::GET, "/Videos/TranscodeLimits", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    let (st, headers, body) = h
+    // A remux holds no transcode slot: Bob's HLS session gets the only one, and keeps it while
+    // its transcode waits for Bob's player.
+    let (st, _, _) = h
         .send(get("/Videos/clip1/hls/bobsession1/main.m3u8", &bob_tok))
         .await;
-    assert_busy(st, &headers, &body, "HLS");
+    assert_eq!(st, StatusCode::OK);
+    let (st, headers, body) = h
+        .send(get("/Videos/clip1/hls/adminsession1/main.m3u8", &admin_tok))
+        .await;
+    assert_busy(st, &headers, &body, "max_transcodes", "HLS");
+    let (_, v) = limits_of(&h, &admin_tok).await;
+    assert_eq!(v["LastRefusal"]["Limit"], json!("max_transcodes"), "{v}");
+    // An fMP4 stream that encodes the video takes a transcode slot as well.
+    let (st, headers, body) = h
+        .send(get("/Videos/clip1/transcode.mp4?maxHeight=144", &admin_tok))
+        .await;
+    assert_busy(st, &headers, &body, "max_transcodes", "fMP4 transcode");
 
     // Direct play is not a transcode and is not limited.
     let (st, _, _) = h.send(get("/Videos/clip1/stream", &bob_tok)).await;
     assert_eq!(st, StatusCode::OK);
 
+    h.state.transcode.cleanup_all().await;
     drop(held);
 }
 

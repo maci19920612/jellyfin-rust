@@ -233,6 +233,24 @@ pub struct PlaybackInfoResponse {
     pub play_session_id: Option<String>,
 }
 
+/// The last stream a transcode limit refused the user, from `GET /Videos/TranscodeLimits`.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TranscodeRefusalDto {
+    /// The limit's setting, such as `max_transcodes_per_user`.
+    pub limit: String,
+    pub max: u32,
+    pub seconds_ago: f64,
+}
+
+/// The parts of `GET /Videos/TranscodeLimits` the player reads.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct TranscodeLimitsDto {
+    #[serde(default)]
+    pub last_refusal: Option<TranscodeRefusalDto>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct PersonDto {

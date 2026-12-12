@@ -612,7 +612,7 @@ async fn media_segments_empty_for_inaccessible() {
         start_ticks: 0,
         end_ticks: 300_000_000,
     };
-    h.state.db.replace_media_segments(MOVIE, &[intro]).await.unwrap();
+    h.state.db.replace_provider_segments(MOVIE, "api", &[intro]).await.unwrap();
 
     let res = get_json(&h, &fx.admin_tok, &format!("/MediaSegments/{MOVIE}")).await;
     assert_eq!(res["TotalRecordCount"], json!(1));

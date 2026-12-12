@@ -198,9 +198,18 @@ pub struct VirtualFolderInfoDto {
     pub collection_type: Option<String>,
     pub item_id: String,
     pub refresh_status: String,
-    /// The provider order and disabled providers, in effective order.
+    /// The provider order and disabled providers, in effective order, and the segment options.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub library_options: Option<crate::providers::ProviderOptions>,
+    pub library_options: Option<LibraryOptionsDto>,
+}
+
+/// A library's options as `/Library/VirtualFolders` shows them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryOptionsDto {
+    #[serde(flatten)]
+    pub providers: crate::providers::ProviderOptions,
+    #[serde(flatten)]
+    pub segments: crate::segments::SegmentOptions,
 }
 
 impl VirtualFolderInfoDto {
@@ -265,6 +274,9 @@ pub struct MediaSourceInfoDto {
     pub transcoding_sub_protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcoding_container: Option<String>,
+    /// Whether `/MediaSegments/{itemId}` has segments for the item (set by the handlers).
+    #[serde(default)]
+    pub has_segments: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,6 +735,7 @@ fn build_media_source_with_streams(
             .then(|| format!("/Videos/{}/master.m3u8?MediaSourceId={}", row.id, row.id)),
         transcoding_sub_protocol: (!is_audio).then(|| "hls".to_string()),
         transcoding_container: (!is_audio).then(|| "ts".to_string()),
+        has_segments: false,
     }
 }
 

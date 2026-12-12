@@ -6,10 +6,11 @@ use jf_db::{ItemAccess, UserRow};
 use serde::{Deserialize, Serialize};
 
 use crate::client_ip::ClientIp;
-use crate::dto::{BaseItemDto, QueryResult, VirtualFolderInfoDto};
+use crate::dto::{BaseItemDto, LibraryOptionsDto, QueryResult, VirtualFolderInfoDto};
 use crate::error::ApiError;
 use crate::providers::{self, ProviderOptions};
 use crate::extractors::{AuthUser, MaybeAuthUser};
+use crate::segments::{self, SegmentOptions};
 use crate::state::AppState;
 
 pub fn routes() -> Router<AppState> {
@@ -64,6 +65,8 @@ struct LibraryOptionsBody {
     path_infos: Vec<PathInfoBody>,
     #[serde(flatten)]
     providers: ProviderOptions,
+    #[serde(flatten)]
+    segments: SegmentOptions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,7 +182,10 @@ async fn list_virtual_folders(
     let mut out = Vec::with_capacity(libs.len());
     for lib in &libs {
         let mut dto = VirtualFolderInfoDto::from_row(lib);
-        dto.library_options = Some(providers::effective_options(&state, lib).await);
+        dto.library_options = Some(LibraryOptionsDto {
+            providers: providers::effective_options(&state, lib).await,
+            segments: SegmentOptions::from_library(lib).effective(),
+        });
         out.push(dto);
     }
     Ok(Json(out))
@@ -194,8 +200,9 @@ struct UpdateLibraryOptionsBody {
     library_options: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Stores a library's provider order, disabled providers and trickplay switches (the rest of
-/// Jellyfin's library options is not kept). Options the body leaves out keep their values.
+/// Stores a library's provider order and disabled providers, its trickplay switches and its
+/// segment options (the rest of Jellyfin's library options is not kept). Options the body leaves
+/// out keep their values.
 async fn update_library_options(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -209,8 +216,12 @@ async fn update_library_options(
         .get_library_by_id(&body.id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Library {} not found", body.id)))?;
-    let options = ProviderOptions::merged(&library, body.library_options).map_err(ApiError::BadRequest)?;
-    let json = serde_json::to_string(&options).map_err(anyhow::Error::from)?;
+    // The segment options the body names; `library_options_json` keeps those it leaves out.
+    let segment_update: SegmentOptions =
+        serde_json::from_value(serde_json::Value::Object(body.library_options.clone()))
+            .map_err(|e| ApiError::BadRequest(format!("Invalid library options: {e}")))?;
+    let providers = ProviderOptions::merged(&library, body.library_options).map_err(ApiError::BadRequest)?;
+    let json = segments::library_options_json(&providers, segment_update, Some(&library))?;
     if !state.db.set_library_options(&library.id, &json).await? {
         return Err(ApiError::NotFound(format!("Library {} not found", body.id)));
     }
@@ -235,6 +246,7 @@ struct FetcherInfo {
 struct AvailableOptionsDto {
     metadata_fetchers: Vec<FetcherInfo>,
     image_fetchers: Vec<FetcherInfo>,
+    media_segment_providers: Vec<FetcherInfo>,
 }
 
 /// The metadata and image providers a library of this type can use, in their default order.
@@ -253,6 +265,7 @@ async fn available_options(
     Ok(Json(AvailableOptionsDto {
         metadata_fetchers: fetchers(providers::available_metadata(&state, &kind).await.default_order),
         image_fetchers: fetchers(providers::available_images(&state, &kind).await.default_order),
+        media_segment_providers: fetchers(segments::provider_names(&state).await),
     }))
 }
 
@@ -275,11 +288,13 @@ async fn add_virtual_folder(
             }
         }
     }
-    let mut provider_options = None;
+    let mut library_options = None;
     if let Some(Json(b)) = body
         && let Some(opts) = b.library_options
     {
-        provider_options = Some(opts.providers);
+        if opts.providers != ProviderOptions::default() || opts.segments != SegmentOptions::default() {
+            library_options = Some(segments::library_options_json(&opts.providers, opts.segments, None)?);
+        }
         for info in opts.path_infos {
             let trimmed = info.path.trim();
             if !trimmed.is_empty() {
@@ -300,8 +315,7 @@ async fn add_virtual_folder(
         .db
         .create_library(q.name.trim(), &collection_type, &paths)
         .await?;
-    if let Some(providers) = provider_options.filter(|p| *p != ProviderOptions::default()) {
-        let json = serde_json::to_string(&providers).map_err(anyhow::Error::from)?;
+    if let Some(json) = library_options {
         state.db.set_library_options(&library.id, &json).await?;
     }
 

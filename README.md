@@ -12,7 +12,8 @@ A full Rust port of the [Jellyfin Media Server](https://github.com/jellyfin/jell
 - **Pure-Rust WebAssembly frontend** (`crates/jf-web` built with `yew` + `trunk`) implementing the Jellyfin layout, Home shelves, dynamic title-bar libraries, Directory Chooser, Series/Season/Episode views, Settings, Admin Dashboard, and full-screen OSD video player.
 - **Separate `appData` and `media` volumes** — the server never creates or changes files inside the media directory; SQLite, resized image caches, thumbnails, metadata, plugins, and transcodes live exclusively in `appData`. The exceptions are deleting an item, which deletes its files (see [Deleting media](#deleting-media)), and trickplay images in libraries with "Save trickplay images next to media" on (off by default, see [Trickplay](#trickplay-seek-bar-previews)); with a read-only `media` volume everything else works and those fail with an error.
 - **Jellyfin REST & WebSocket API compatibility**: Startup wizard, Argon2id auth, SHA-256-hashed session tokens & API keys, Libraries & `.ignore` scanner, Movies/Shows/Seasons/Episodes/Music, NFO/Lyrics/TMDB/TVMaze/MusicBrainz metadata, native fMP4 & HLS transcoding, trickplay seek-bar previews, video frame thumbnails, cached `libswscale` downscaled images with ETags, on-demand embedded & external WebVTT subtitles, SyncPlay, Live TV (M3U + XMLTV + DVR timers), opt-in DLNA/UPnP, Scheduled Tasks, Playlists, Collections, and Activity Log.
-- **jellyfin-rust plugins** (separate programs in any language; Jellyfin's .NET plugins are not supported) — metadata, images, episode orders and scheduled tasks, managed in Dashboard → Plugins. See [Plugins](#plugins).
+- **jellyfin-rust plugins** (separate programs in any language; Jellyfin's .NET plugins are not supported) — metadata, images, episode orders, media segments and scheduled tasks, managed in Dashboard → Plugins. See [Plugins](#plugins).
+- **Skip Intro / Skip Credits** from chapter names (editable per library), plugins and imported Jellyfin segments, with upstream's `/MediaSegments` API. See [Skip Intro and media segments](#skip-intro-and-media-segments).
 
 ---
 
@@ -146,6 +147,7 @@ Open **http://127.0.0.1:8096/web/index.html** in your browser:
 - **Libraries**: each upstream library becomes a library with its folders that lie inside the `media` volume; folders outside it are skipped. A library with the same name gets the missing folders added.
 - **Playlists** (with their owner) and **collections**, in order.
 - **Metadata and artwork**: name, sort name, original title, overview, year, premiere date, ratings, genres, studios, cast, date added, and the Primary, Backdrop, Banner, Logo and Thumb images. Images stored inside upstream's own folders are copied into `appData/posters`, so the old install can be removed afterwards.
+- **Media segments**: the intros, credits, recaps, previews and commercials upstream's segment providers (Intro Skipper, the chapter segments plugin…) found, with their types and times, so **Skip Intro** keeps working. Importing again replaces each matched item's imported segments with upstream's current ones (no copies, and segments upstream no longer has are dropped).
 - **Locks**: upstream's "lock this item" and locked fields. jellyfin-rust honours them: rescans and metadata refreshes leave a locked item alone and keep locked fields. Rescans also no longer clear values the file or NFO has none for, so imported and hand-edited metadata survive. The metadata editor has a **Lock this item** checkbox, and `POST /Items/{id}` accepts `LockData` and `LockedFields`.
 
 Not imported: passwords, tags, taglines, provider IDs, per-user ratings, remembered audio and subtitle tracks, collection, playlist and person images, display preferences, devices, API keys, Live TV, plugins and their settings. Jellyfin 10.10 and older keep their library in a different database; upgrade upstream to 10.11 first.
@@ -216,8 +218,10 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--tmdb-api-key <key>` | `JF_TMDB_API_KEY` | `tmdb_api_key` | *(none)* | Optional TMDB API key for online movie/show metadata lookups |
 | `--enable-dlna` | `JF_ENABLE_DLNA` | `enable_dlna` | `false` | Enable DLNA/UPnP SSDP responder (UDP `1900`) and `/dlna/*` HTTP endpoints. SSDP replies only to sources on the local network (private, link-local, loopback) and is rate-limited (1 reply/s per source, 20/s overall); `LOCATION` is the server address reachable from the asking client. DLNA browse (`/dlna/*`) is unauthenticated, as in upstream Jellyfin, so enable it only on networks you trust |
 | `--trusted-proxies <list>` | `JF_TRUSTED_PROXIES` | `trusted_proxies` | *(empty; loopback is always trusted)* | Comma-separated IPs or CIDRs (IPv4/IPv6) of reverse proxies whose `X-Forwarded-For` header is trusted for client-IP detection. Invalid entries abort startup |
-| `--max-transcodes-per-user <n>` | `JF_MAX_TRANSCODES_PER_USER` | `max_transcodes_per_user` | `2` | Most video transcodes (HLS and fMP4) one user may run at once. At the limit, a new transcode stops the user's least recently used HLS session; if there is none, it waits up to 10 s for one of the user's transcodes to end, then gets `503`. `0` aborts startup |
-| `--max-transcodes <n>` | `JF_MAX_TRANSCODES` | `max_transcodes` | `4` | Most video transcodes the server runs at once. A new transcode waits up to 10 s for a free slot, then gets `503 Service Unavailable` with `Retry-After: 10`. Direct play is not limited. `0` aborts startup |
+| `--max-transcodes-per-user <n>` | `JF_MAX_TRANSCODES_PER_USER` | `max_transcodes_per_user` | `3` | Most video transcodes one user may run at once: HLS sessions, and fMP4 streams (`transcode.mp4`) that encode the video again. Remuxes don't count (see `max_remuxes_per_user`). At the limit, a new transcode takes over the slot of the user's least recently used HLS session that has had no segment request for 30 s, which is stopped; a session in use is never stopped for a new one. If there is no such session, the new transcode waits up to 10 s for one of the user's transcodes to end or one of their HLS sessions to become idle, then gets `503` naming the limit. `0` aborts startup |
+| `--max-transcodes <n>` | `JF_MAX_TRANSCODES` | `max_transcodes` | `4` | Most video transcodes the server runs at once. A new transcode waits up to 10 s for a free slot, then gets `503 Service Unavailable` with `Retry-After: 10` and a message naming the limit. Direct play is not limited. `0` aborts startup |
+| `--max-remuxes-per-user <n>` | `JF_MAX_REMUXES_PER_USER` | `max_remuxes_per_user` | `6` | Most remuxes one user may run at once. A remux is an fMP4 stream that copies the video and converts only the audio, as the web player gets for an H.264 MKV in Chrome (or HEVC where the browser plays it); it costs a fraction of a transcode, so remuxes have slots of their own and never take a transcode slot. At the limit, a new remux waits up to 10 s for one of the user's remuxes to end, then gets `503` naming the limit. `0` aborts startup |
+| `--max-remuxes <n>` | `JF_MAX_REMUXES` | `max_remuxes` | `16` | Most remuxes the server runs at once. A new remux waits up to 10 s for a free slot, then gets `503` naming the limit. `0` aborts startup |
 | `--transcode-idle-secs <n>` | `JF_TRANSCODE_IDLE_SECS` | `transcode_idle_secs` | `300` | Seconds an HLS session may go without a segment request before it is stopped and its segments are deleted (checked every 30 s). Playlist requests don't count as use, so a paused player that keeps polling the playlist loses its session all the same, but its next playlist request starts the session again (from the position the stream was first started at), which takes a transcode slot again until it is stopped once more; a user's sessions never hold more than `max_transcodes_per_user` slots. `0` aborts startup |
 | `--max-transcode-dir-gb <n>` | `JF_MAX_TRANSCODE_DIR_GB` | `max_transcode_dir_gb` | `20` | Most GiB the `transcodes/` directory may hold (checked every 30 s). Over the cap, directories that belong to no running session are deleted first, then the segments of each HLS session that are more than 15 segments (about 60 s) behind the last one its player requested (the playlist still lists them, so a player that seeks back into them gets `404` and has to start the stream again), then whole HLS sessions that have had no segment request for twice the check interval (60 s), least recently used first. Sessions in use are never stopped for the cap: if the directory is still over it, it stays over it and every check logs a WARN. `0` aborts startup |
 | `--media-isolation <mode>` | `JF_MEDIA_ISOLATION` | `media_isolation` | `process` | Where FFmpeg decoding runs: `process` (a fresh worker process per job, see *Media worker* below) or `in-process` (inside the server process). Other values abort startup |
@@ -247,7 +251,9 @@ enable_dlna = false
 
 **Reverse proxies and login limits.** Login attempts are rate limited per client IP. Behind a reverse proxy on another host or container, list its address in `trusted_proxies`, otherwise every client appears to come from the proxy and shares one login limit. With Docker Desktop port publishing, all clients can arrive from a single gateway address, so the per-IP login limits then apply to everyone together.
 
-**Transcode housekeeping.** An HLS transcode runs at most 10 segments (about 40 s of video) ahead of the last segment the player requested, then waits for the player. Every 30 s a background task stops HLS sessions that had no segment request for `transcode_idle_secs` and deletes their segments, then enforces `max_transcode_dir_gb`. When the web player finds its session gone, it restarts the stream at its current position, or, if it is paused, when Play is pressed. Other HLS clients, such as the Jellyfin mobile and TV apps, have two limitations here. They cannot resume after a pause longer than `transcode_idle_secs`: their next segment request gets `404`, and requesting the playlist again starts the transcode over from the position the stream was first started at, not where the player paused, so playback has to be started again. And within a session they cannot seek forward more than about 10 segments (40 s) past the last segment they requested: those segments are not written yet and get `404` until the transcode, which goes on as soon as they are requested, has caught up.
+**Transcode limits.** When `max_transcodes_per_user`, `max_transcodes`, `max_remuxes_per_user` or `max_remuxes` refuses a stream, the `503`'s message names the limit (for example `Transcode limit reached: this user is already running 3 transcodes (max_transcodes_per_user)`), and the server logs a WARN with the user's name and the limit. A `<video>` element cannot read that status, so a player whose stream failed can ask `GET /Videos/TranscodeLimits` (signed in) why: it returns the caller's running `Transcodes` and `Remuxes`, each with `Running`, `MaxPerUser`, `Max` (the server's limit) and `CanStart` (whether one more would get a slot now), and `LastRefusal` with the `Limit`, its `Max`, `PerUser` and `SecondsAgo` if a limit refused the caller in the last 10 minutes. The web player does this when a transcode fails, and then says which limit refused it instead of "Video format or stream not supported".
+
+**Transcode housekeeping.** An HLS transcode runs at most 10 segments (about 40 s of video) ahead of the last segment the player requested, then waits for the player. Every 30 s a background task stops HLS sessions that had no segment request for `transcode_idle_secs` and deletes their segments, then enforces `max_transcode_dir_gb`. When the web player finds its session gone, it restarts the stream at its current position, or, if it is paused, when Play is pressed. A playlist request that waits for the first segment of a session gets `404` as soon as that session is stopped, so its player starts over instead of failing after 20 s. Other HLS clients, such as the Jellyfin mobile and TV apps, have two limitations here. They cannot resume after a pause longer than `transcode_idle_secs`: their next segment request gets `404`, and requesting the playlist again starts the transcode over from the position the stream was first started at, not where the player paused, so playback has to be started again. And within a session they cannot seek forward more than about 10 segments (40 s) past the last segment they requested: those segments are not written yet and get `404` until the transcode, which goes on as soon as they are requested, has caught up.
 
 **API keys.** `POST /Auth/Keys?app=<name>` (admin) returns the new key once, as `200` with `{"AccessToken": "..."}`; the server stores only its hash. `GET /Auth/Keys` lists the keys with masked values. `DELETE /Auth/Keys/{key}` revokes a key by its full value, by its numeric `Id` from the list, or by the masked value shown in the list (answered with `400` if several keys share that masked value).
 
@@ -309,6 +315,39 @@ app_data/
 
 Sidecar files are the files next to a media file named `<name>.<anything>` or `<name>-<anything>`, such as `Movie.nfo`, `Movie.en.srt` or `Movie-poster.jpg`, and a `<name>.trickplay` folder of trickplay images (the server's own trickplay images in its data folder go too). A folder is removed, with everything left in it (artwork, NFO files, extras), only when it is inside the media folder, is not a library folder or a folder above one, and holds no other video or audio file except extras and samples; otherwise it stays. A symlinked file loses only the link. If a file lies outside the media folder the request is refused (403) and nothing is deleted; if the disk refuses, for example on a read-only mount, the request fails (500) with the reason, and the items whose files are still there stay in the library.
 
+### Skip Intro and media segments
+
+Media segments mark the intro, credits (`Outro`), recap, preview and commercials of an episode or
+movie, so the web player shows **Skip Intro** (or skips them by itself, as chosen in Settings →
+Playback → Media Segment Actions) and other Jellyfin clients get them from
+`GET /MediaSegments/{itemId}`. They come from:
+
+- **Chapter names.** Each library matches its files' chapter names against one regular
+  expression per segment type, ignoring case. The defaults, based on upstream's chapter segments
+  plugin, find names such as `Intro`, `Opening`, `OP`, `Credits`, `Ending`, `ED`, `Recap`,
+  `Previously on`, `Last time on`, `Preview`, `Next time`, `Next on` and `Next episode`; an intro
+  must start in the first half of the file and credits in the second. Change the patterns, or turn
+  chapter names off, in **Dashboard → Libraries → (library) → Media segments**, or with
+  `ChapterSegmentPatterns` and `DisabledMediaSegmentProviders: ["Chapter Names"]` in
+  `POST /Library/VirtualFolders/LibraryOptions` (a save that leaves either out keeps it).
+  `/Libraries/AvailableOptions` lists the segment providers as `MediaSegmentProviders`.
+- **Plugins** with the `segments` capability (see [Plugins](#plugins) and
+  [`plugins/example-segments`](plugins/example-segments)), for files without usable chapters. A
+  library can turn a plugin off by listing its provider name in `DisabledMediaSegmentProviders`;
+  a plugin that is disabled or uninstalled no longer contributes its segments.
+- **`import-jellyfin`**, which copies the segments upstream's providers (such as Intro Skipper)
+  found. A library turns them off with `DisabledMediaSegmentProviders: ["Jellyfin Import"]`.
+- `POST /MediaSegments/{itemId}` (administrators; not an upstream endpoint), which replaces the
+  segments set through it. Other providers' segments stay; turn a provider off for the library
+  to hide its segments.
+
+Segments are stored after each library scan, in the background as a run of the **Media Segment
+Scan** task (plugins are asked only about files they have not answered for), when an item is
+refreshed, and when you run that task in Dashboard → Scheduled Tasks, which asks every provider
+about every episode and movie again.
+Chapter segments always follow the library's current patterns. jellyfin-rust does not analyse
+audio or video itself, so files without chapters get segments only from plugins or an import.
+
 ---
 
 ## Plugins
@@ -321,7 +360,8 @@ lists the plugins and shows their settings forms.
 **Jellyfin's .NET plugins do not load** — TheTVDB, Jellyfin Enhanced, Intro Skipper, Trakt and the
 rest are .NET assemblies for Jellyfin's own server. TheTVDB has been rewritten as a jellyfin-rust
 plugin, not installed by default ([plugins/tvdb](plugins/tvdb/README.md): build and install it,
-enable it and enter your own TheTVDB API key); the others are not available.
+enable it and enter your own TheTVDB API key); the others are not available. For intros and
+credits without Intro Skipper, see [Skip Intro and media segments](#skip-intro-and-media-segments).
 
 - Install a plugin: copy its folder to `appData/plugins/<name>/` and restart the server. The Docker
   image and `start.sh` ship no plugins.

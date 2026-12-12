@@ -16,7 +16,10 @@ use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use crate::hwaccel::{self, HwAccel, HwDevices, HwFrames};
-use crate::limits::{ReleaseOnDrop, SharedSlot, TranscodeLimits, TranscodeSlot, TranscodeSlots};
+use crate::limits::{
+    LimitReached, Refusals, ReleaseOnDrop, SharedSlot, StreamKind, TranscodeLimits,
+    TranscodeSlot, TranscodeSlots, TranscodeUsage,
+};
 use crate::probe::ensure_ffmpeg_init;
 use crate::worker::{HlsJob, WorkerProcess, WorkerRequest};
 
@@ -39,8 +42,9 @@ pub enum TranscodeError {
     SessionNotFound,
     #[error("timed out waiting for HLS playlist")]
     PlaylistTimeout,
-    #[error("all transcode slots are busy")]
-    Busy,
+    /// No slot came free within `slot_wait`.
+    #[error("transcode limit reached: {0}")]
+    Busy(LimitReached),
     #[error("transcode job failed, start a new play session")]
     JobFailed,
     #[error("the play session belongs to another item or user")]
@@ -276,6 +280,8 @@ pub struct TranscodeManager {
     hwaccel_device: Option<String>,
     limits: TranscodeLimits,
     slots: TranscodeSlots,
+    remux_slots: TranscodeSlots,
+    refusals: Refusals,
     sessions: Arc<Mutex<HashMap<String, ActiveTranscode>>>,
 }
 
@@ -294,51 +300,112 @@ impl TranscodeManager {
             base_dir,
             default_hwaccel,
             hwaccel_device: None,
-            slots: TranscodeSlots::new(&limits),
+            slots: TranscodeSlots::new(&limits, StreamKind::Transcode),
+            remux_slots: TranscodeSlots::new(&limits, StreamKind::Remux),
+            refusals: Refusals::default(),
             limits,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    /// Takes a slot of `kind` for `owner_user_id`, see [`Self::acquire_slot`] and
+    /// [`Self::acquire_remux_slot`]. A refusal is remembered for [`Self::usage`].
+    async fn take_slot(
+        &self,
+        owner_user_id: &str,
+        kind: StreamKind,
+    ) -> Result<TranscodeSlot, TranscodeError> {
+        let taken = match kind {
+            StreamKind::Transcode => self.acquire_slot(owner_user_id).await,
+            StreamKind::Remux => self.acquire_remux_slot(owner_user_id).await,
+        };
+        if let Err(TranscodeError::Busy(limit)) = &taken {
+            self.refusals.note(owner_user_id, *limit);
+        }
+        taken
+    }
+
+    /// What `user_id` runs, the limits on it, and the last stream a limit refused them.
+    pub fn usage(&self, user_id: &str) -> TranscodeUsage {
+        TranscodeUsage {
+            transcodes: self.slots.usage(user_id),
+            remuxes: self.remux_slots.usage(user_id),
+            last_refusal: self.refusals.last(user_id),
+        }
+    }
+
     /// Takes a transcode slot for `owner_user_id`. When the owner is at the per-user limit,
-    /// their least recently accessed running HLS session is stopped and its slot handed over;
-    /// without one, this waits for one of their transcodes to end. Waits `slot_wait` at most,
-    /// then `Busy`.
+    /// their least recently accessed HLS session idle for `evict_idle_after` is stopped and its
+    /// slot handed over; without one, this waits for one of their transcodes to end or one of
+    /// their sessions to turn idle. Waits `slot_wait` at most, then `Busy`.
     async fn acquire_slot(&self, owner_user_id: &str) -> Result<TranscodeSlot, TranscodeError> {
         let deadline = tokio::time::Instant::now() + self.limits.slot_wait;
-        let user = match self.slots.try_acquire_user(owner_user_id) {
-            Some(permit) => permit,
-            None => {
-                if let Some(slot) = self.evict_least_recent_hls_session(owner_user_id).await {
-                    return Ok(slot);
-                }
-                self.slots.acquire_user(owner_user_id, deadline).await?
+        let user = loop {
+            if let Some(permit) = self.slots.try_acquire_user(owner_user_id) {
+                break permit;
+            }
+            let wake = match self.evict_least_recent_hls_session(owner_user_id).await {
+                Ok(slot) => return Ok(slot),
+                Err(Some(idle_at)) => deadline.min(tokio::time::Instant::from_std(idle_at)),
+                Err(None) => deadline,
+            };
+            match self.slots.acquire_user(owner_user_id, wake).await {
+                Ok(permit) => break permit,
+                Err(e) if wake >= deadline => return Err(e),
+                // A session may be idle by now: look again.
+                Err(_) => {}
             }
         };
         self.slots.acquire_global(user, deadline).await
     }
 
-    /// Stops the owner's least recently accessed HLS session that holds a slot and returns
-    /// that slot, taken out of the session first: freed, its global permit would go to whoever
-    /// waits for one, possibly another user, and the caller would be left without. `None` if
-    /// there is no such session.
-    async fn evict_least_recent_hls_session(&self, owner_user_id: &str) -> Option<TranscodeSlot> {
+    /// Takes a remux slot for `owner_user_id`, waiting `slot_wait` at most, then `Busy`. No HLS
+    /// session is stopped for it: HLS sessions hold transcode slots.
+    async fn acquire_remux_slot(&self, owner_user_id: &str) -> Result<TranscodeSlot, TranscodeError> {
+        let deadline = tokio::time::Instant::now() + self.limits.slot_wait;
+        let user = self.remux_slots.acquire_user(owner_user_id, deadline).await?;
+        self.remux_slots.acquire_global(user, deadline).await
+    }
+
+    /// Stops the owner's least recently accessed HLS session that holds a slot and has had no
+    /// segment request (nor started) for `evict_idle_after`, and returns that slot, taken out
+    /// of the session first: freed, its global permit would go to whoever waits for one,
+    /// possibly another user, and the caller would be left without. Sessions in use are not
+    /// stopped, or two players of one user at their limit would keep stopping each other's
+    /// sessions. Without an idle session, the error says when the first of the owner's
+    /// sessions that hold a slot turns idle, if they have any.
+    async fn evict_least_recent_hls_session(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<TranscodeSlot, Option<Instant>> {
         let (slot, dir) = {
             let mut sessions = self.sessions.lock().await;
+            let now = Instant::now();
             let mut owned: Vec<(&String, &ActiveTranscode)> = sessions
                 .iter()
-                .filter(|(_, a)| a.owner_user_id == owner_user_id)
+                .filter(|(_, a)| a.owner_user_id == owner_user_id && a.slot.is_held())
                 .collect();
             owned.sort_by_key(|(_, a)| a.last_accessed);
+            let idle_after = self.limits.evict_idle_after;
+            let is_idle = |a: &ActiveTranscode| now.duration_since(a.last_accessed) >= idle_after;
             // A job that ends meanwhile frees its slot; such a session is skipped.
-            let (key, slot) = owned
-                .into_iter()
-                .find_map(|(key, a)| Some((key.clone(), a.slot.take()?)))?;
-            info!(session = %key, "stopping least recently used HLS session to free a transcode slot");
+            let taken = owned.iter().filter(|(_, a)| is_idle(a)).find_map(|(key, a)| {
+                let slot = a.slot.take()?;
+                Some(((*key).clone(), slot, now.duration_since(a.last_accessed)))
+            });
+            let Some((key, slot, idle_for)) = taken else {
+                let next_idle = owned.first().map(|(_, a)| a.last_accessed + idle_after);
+                return Err(next_idle);
+            };
+            info!(
+                session = %key,
+                idle_secs = idle_for.as_secs(),
+                "stopping the user's idle HLS session to free a transcode slot"
+            );
             (slot, remove_session(&mut sessions, &key))
         };
         delete_dirs(dir.into_iter().collect()).await;
-        Some(slot)
+        Ok(slot)
     }
 
     pub fn default_hwaccel(&self) -> HwAccel {
@@ -492,8 +559,10 @@ impl TranscodeManager {
             }
         };
 
+        // Set when the session is stopped; the job below takes `cancel` itself.
+        let stopped = cancel.clone();
         if let Some((slot, client_segment, segment_requested)) = new_job {
-            match self.acquire_slot(owner_user_id).await {
+            match self.take_slot(owner_user_id, StreamKind::Transcode).await {
                 Ok(taken) => slot.hold(taken),
                 Err(e) => {
                     failed.store(true, Ordering::SeqCst);
@@ -582,6 +651,10 @@ impl TranscodeManager {
                     "HLS transcode failed before first segment".into(),
                 ));
             }
+            // Stopped (by its player, another session or the reaper) before its first segment.
+            if stopped.load(Ordering::SeqCst) {
+                return Err(TranscodeError::SessionNotFound);
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
@@ -598,10 +671,11 @@ impl TranscodeManager {
             .await
     }
 
-    /// Starts an fMP4 stream for `owner_user_id`. The transcode slot is taken before this
-    /// returns, so a busy server answers `Busy` before any response starts. The slot is freed
-    /// when the job ends for any reason, including the receiver being dropped, which also kills
-    /// the job's worker.
+    /// Starts an fMP4 stream for `owner_user_id`. Its slot, a remux slot if it copies the video
+    /// (see [`fmp4_copies_video`]) and a transcode slot otherwise, is taken before this returns,
+    /// so a busy server answers `Busy` before any response starts. The slot is freed when the
+    /// job ends for any reason, including the receiver being dropped, which also kills the
+    /// job's worker.
     #[allow(clippy::too_many_arguments)]
     pub async fn start_fmp4_stream(
         &self,
@@ -614,7 +688,12 @@ impl TranscodeManager {
         video_bitrate: Option<u32>,
         audio_stream_index: Option<usize>,
     ) -> Result<mpsc::Receiver<Result<Bytes, std::io::Error>>, TranscodeError> {
-        let slot = self.acquire_slot(owner_user_id).await?;
+        let kind = if fmp4_copies_video(copy_video, max_height, video_bitrate) {
+            StreamKind::Remux
+        } else {
+            StreamKind::Transcode
+        };
+        let slot = self.take_slot(owner_user_id, kind).await?;
         let in_path = input_path.to_path_buf();
         if let Some(exe) = crate::worker::worker_executable() {
             let request = WorkerRequest::Fmp4 {
@@ -1824,6 +1903,12 @@ fn select_audio_stream<'a>(
     ictx.streams().best(ffmpeg::media::Type::Audio)
 }
 
+/// Whether an fMP4 stream copies the video (a remux) rather than encoding it again: when the
+/// source's codec may be copied and neither a height nor a bitrate cap asks for an encode.
+fn fmp4_copies_video(copy_video: bool, max_height: Option<u32>, video_bitrate: Option<u32>) -> bool {
+    copy_video && max_height.is_none() && video_bitrate.is_none()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_fmp4_stream_sync(
     input_path: &Path,
@@ -1862,7 +1947,7 @@ pub(crate) fn run_fmp4_stream_sync(
         .map(|s| (s.index(), s.time_base(), s.parameters()));
 
     let target_bitrate = video_bitrate.unwrap_or(4_000_000).clamp(150_000, 40_000_000) as usize;
-    let mut video_tx = if copy_video && max_height.is_none() && video_bitrate.is_none() {
+    let mut video_tx = if fmp4_copies_video(copy_video, max_height, video_bitrate) {
         None
     } else {
         Some(VideoTranscoder::new(
@@ -2600,6 +2685,7 @@ pub(crate) fn run_hls_transcode_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::SlotUsage;
 
     #[tokio::test]
     async fn background_grabs_do_not_wait_for_the_image_job_slots() {
@@ -2830,30 +2916,63 @@ mod tests {
             .await
     }
 
+    /// An fMP4 stream that encodes the video again, so it takes a transcode slot.
+    async fn start_transcode(
+        mgr: &TranscodeManager,
+        user: &str,
+        clip: &Path,
+    ) -> Result<mpsc::Receiver<Result<Bytes, std::io::Error>>, TranscodeError> {
+        mgr.start_fmp4_stream(user, clip, false, HwAccel::None, None, None, None, None)
+            .await
+    }
+
     async fn has_session(mgr: &TranscodeManager, sid: &str) -> bool {
         mgr.sessions.lock().await.contains_key(sid)
     }
 
     #[tokio::test]
-    async fn same_user_new_session_evicts_oldest() {
+    async fn a_new_session_stops_only_an_idle_session_of_the_user() {
         let dir = limits_test_dir("evict");
         let clip = dir.join("clip.mkv");
         make_clip(&clip, 10, 25);
         let data = Arc::new(std::fs::read(&clip).unwrap());
         let limits = TranscodeLimits {
             per_user: 2,
+            slot_wait: Duration::from_millis(200),
+            evict_idle_after: Duration::from_secs(1),
             ..Default::default()
         };
         let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
 
         let mut sources = Vec::new();
         for sid in ["s1", "s2", "s3"] {
-            let src = HeldSource::new(dir.join(format!("{sid}.mkv")), data.clone());
+            sources.push(HeldSource::new(dir.join(format!("{sid}.mkv")), data.clone()));
+        }
+        for (sid, src) in ["s1", "s2"].into_iter().zip(&sources) {
             mgr.ensure_hls_session_for_user(sid, "userA", &src.path, &HlsParams::default())
                 .await
                 .unwrap_or_else(|e| panic!("{sid}: {e}"));
-            sources.push(src);
         }
+        // Their players fetch the first segment.
+        for sid in ["s1", "s2"] {
+            mgr.note_segment_request(sid, 0).await.unwrap();
+        }
+
+        // Both sessions are in use, so neither is stopped: the third one is refused.
+        let res = mgr
+            .ensure_hls_session_for_user("s3", "userA", &sources[2].path, &HlsParams::default())
+            .await;
+        let per_user = LimitReached { kind: StreamKind::Transcode, per_user: true, max: 2 };
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == per_user), "got {res:?}");
+        assert!(has_session(&mgr, "s1").await && has_session(&mgr, "s2").await);
+        assert!(!has_session(&mgr, "s3").await);
+
+        // s2's player keeps fetching segments, s1's goes quiet: s1 makes room for s3.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        mgr.note_segment_request("s2", 1).await.unwrap();
+        mgr.ensure_hls_session_for_user("s3", "userA", &sources[2].path, &HlsParams::default())
+            .await
+            .expect("the idle session makes room");
 
         assert!(!has_session(&mgr, "s1").await, "s1 should have been evicted");
         assert!(!dir.join("hls").join("s1").exists());
@@ -2879,7 +2998,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fmp4_start_at_user_limit_evicts_oldest_hls_session() {
+    async fn a_waiting_transcode_takes_over_a_session_that_turns_idle() {
+        let dir = limits_test_dir("turns-idle");
+        let clip = dir.join("clip.mkv");
+        make_clip(&clip, 10, 25);
+        let data = Arc::new(std::fs::read(&clip).unwrap());
+        let limits = TranscodeLimits {
+            per_user: 1,
+            slot_wait: Duration::from_secs(4),
+            evict_idle_after: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
+        let sources = [
+            HeldSource::new(dir.join("s1.mkv"), data.clone()),
+            HeldSource::new(dir.join("s2.mkv"), data),
+        ];
+        mgr.ensure_hls_session_for_user("s1", "userA", &sources[0].path, &HlsParams::default())
+            .await
+            .unwrap();
+        mgr.note_segment_request("s1", 0).await.unwrap();
+
+        // s1 is in use when s2 asks for a slot, and turns idle while s2 waits.
+        let asked = Instant::now();
+        mgr.ensure_hls_session_for_user("s2", "userA", &sources[1].path, &HlsParams::default())
+            .await
+            .expect("s1 makes room once it is idle");
+        let waited = asked.elapsed();
+        assert!(waited >= Duration::from_millis(500), "s1 was stopped while in use: {waited:?}");
+        assert!(waited < Duration::from_secs(3), "waited {waited:?}");
+        assert!(!has_session(&mgr, "s1").await, "s1 should have been evicted");
+
+        mgr.cleanup_all().await;
+        drop(sources);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fmp4_transcode_at_user_limit_stops_an_idle_hls_session() {
         let dir = limits_test_dir("fmp4-evict");
         let clip = dir.join("clip.mkv");
         make_clip(&clip, 10, 25);
@@ -2887,6 +3043,7 @@ mod tests {
         let limits = TranscodeLimits {
             per_user: 1,
             slot_wait: Duration::from_millis(200),
+            evict_idle_after: Duration::from_secs(1),
             ..Default::default()
         };
         let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
@@ -2895,12 +3052,24 @@ mod tests {
         mgr.ensure_hls_session_for_user("s1", "userA", &src.path, &HlsParams::default())
             .await
             .unwrap();
-        let rx = start_remux(&mgr, "userA", &clip)
+        mgr.note_segment_request("s1", 0).await.unwrap();
+        // A remux has slots of its own and stops nothing.
+        let remux = start_remux(&mgr, "userA", &clip)
             .await
-            .expect("the HLS session should make room");
+            .expect("a remux slot is free");
+        assert!(has_session(&mgr, "s1").await, "a remux stopped an HLS session");
+        // A transcode does not stop a session in use either.
+        let res = start_transcode(&mgr, "userA", &clip).await;
+        assert!(matches!(res, Err(TranscodeError::Busy(_))), "got {res:?}");
+        assert!(has_session(&mgr, "s1").await, "a session in use was stopped");
+        // Once the session has had no segment request for a while, it does.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let rx = start_transcode(&mgr, "userA", &clip)
+            .await
+            .expect("the idle HLS session should make room");
         assert!(!has_session(&mgr, "s1").await, "s1 should have been evicted");
 
-        drop(rx);
+        drop((remux, rx));
         mgr.cleanup_all().await;
         drop(src);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2916,6 +3085,8 @@ mod tests {
             per_user: 1,
             global: 1,
             slot_wait: Duration::from_secs(1),
+            // Every session counts as idle, so the seek below may stop the first one.
+            evict_idle_after: Duration::ZERO,
             ..Default::default()
         };
         let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
@@ -2924,12 +3095,11 @@ mod tests {
             .await
             .unwrap();
 
-        // User B waits for the only global slot, which user A's session holds. A stream that
-        // gets it keeps it while nobody reads it.
-        let blocking = make_blocking_clip(&dir);
+        // User B waits for the only global transcode slot, which user A's session holds.
         let waiting = tokio::spawn({
             let mgr = mgr.clone();
-            async move { start_remux(&mgr, "userB", &blocking).await }
+            let clip = clip.clone();
+            async move { start_transcode(&mgr, "userB", &clip).await }
         });
         wait_for("user B to wait for a slot", Duration::from_secs(5), || {
             mgr.slots.in_use("userB") == 1
@@ -2945,7 +3115,8 @@ mod tests {
         assert!(!has_session(&mgr, "s1").await, "s1 should have been evicted");
         assert!(has_session(&mgr, "s2").await);
         let res = waiting.await.unwrap();
-        assert!(matches!(res, Err(TranscodeError::Busy)), "user B got {res:?}");
+        let global = LimitReached { kind: StreamKind::Transcode, per_user: false, max: 1 };
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == global), "user B got {res:?}");
         assert_eq!(mgr.slots.in_use("userA"), 1);
         assert_eq!(mgr.slots.global_available(), 0);
 
@@ -2955,11 +3126,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn global_limit_times_out_with_busy() {
+    async fn global_limits_time_out_with_busy() {
         let dir = limits_test_dir("global");
         let clip = make_blocking_clip(&dir);
+        let long_clip = dir.join("clip.mkv");
+        make_clip(&long_clip, 10, 25);
         let limits = TranscodeLimits {
             global: 1,
+            remux_global: 1,
             slot_wait: Duration::from_millis(200),
             ..Default::default()
         };
@@ -2967,13 +3141,68 @@ mod tests {
 
         let held = start_remux(&mgr, "userA", &clip)
             .await
-            .expect("user A gets the only slot");
+            .expect("user A gets the only remux slot");
         let started = Instant::now();
         let res = start_remux(&mgr, "userB", &clip).await;
         let waited = started.elapsed();
-        assert!(matches!(res, Err(TranscodeError::Busy)), "got {res:?}");
+        let remuxes = LimitReached { kind: StreamKind::Remux, per_user: false, max: 1 };
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == remuxes), "got {res:?}");
         assert!(waited >= Duration::from_millis(200), "gave up after {waited:?}");
         assert!(waited < Duration::from_secs(1), "gave up after {waited:?}");
+
+        // The remux holds no transcode slot: user B's transcode gets the only one, and user
+        // A's transcode then waits for it in vain.
+        let src = HeldSource::new(dir.join("b1.mkv"), Arc::new(std::fs::read(&long_clip).unwrap()));
+        mgr.ensure_hls_session_for_user("b1", "userB", &src.path, &HlsParams::default())
+            .await
+            .expect("the transcode slot is free");
+        let res = start_transcode(&mgr, "userA", &clip).await;
+        let transcodes = LimitReached { kind: StreamKind::Transcode, per_user: false, max: 1 };
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == transcodes), "got {res:?}");
+
+        mgr.cleanup_all().await;
+        drop((held, src));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn usage_reports_running_streams_limits_and_the_last_refusal() {
+        let dir = limits_test_dir("usage");
+        let clip = make_blocking_clip(&dir);
+        let limits = TranscodeLimits {
+            per_user: 2,
+            global: 3,
+            remux_per_user: 1,
+            remux_global: 5,
+            slot_wait: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mgr = TranscodeManager::with_limits(dir.join("t"), HwAccel::None, limits);
+        let idle = SlotUsage { running: 0, max_per_user: 2, max: 3, can_start: true };
+        let fresh = TranscodeUsage {
+            transcodes: idle,
+            remuxes: SlotUsage { running: 0, max_per_user: 1, max: 5, can_start: true },
+            last_refusal: None,
+        };
+        assert_eq!(mgr.usage("userA"), fresh);
+
+        let held = start_remux(&mgr, "userA", &clip).await.unwrap();
+        let usage = mgr.usage("userA");
+        assert_eq!(usage.transcodes, idle);
+        assert_eq!(
+            usage.remuxes,
+            SlotUsage { running: 1, max_per_user: 1, max: 5, can_start: false }
+        );
+        assert_eq!(usage.last_refusal, None);
+
+        let res = start_remux(&mgr, "userA", &clip).await;
+        assert!(matches!(res, Err(TranscodeError::Busy(_))), "got {res:?}");
+        let refusal = mgr.usage("userA").last_refusal.expect("the refusal is reported");
+        let remuxes = LimitReached { kind: StreamKind::Remux, per_user: true, max: 1 };
+        assert_eq!(refusal.limit, remuxes);
+        assert!(refusal.ago < Duration::from_secs(2), "{:?}", refusal.ago);
+        // Only to the user it refused.
+        assert_eq!(mgr.usage("userB"), fresh);
 
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2984,17 +3213,21 @@ mod tests {
         let dir = limits_test_dir("drop");
         let clip = make_blocking_clip(&dir);
         let limits = TranscodeLimits {
-            per_user: 2,
+            per_user: 1,
+            remux_per_user: 2,
             slot_wait: Duration::from_millis(200),
             ..Default::default()
         };
         let mgr = TranscodeManager::with_limits(dir.join("t"), HwAccel::None, limits);
 
         let first = start_remux(&mgr, "userA", &clip).await.unwrap();
-        assert_eq!(mgr.slots.in_use("userA"), 1);
+        assert_eq!(mgr.remux_slots.in_use("userA"), 1);
+        assert_eq!(mgr.slots.in_use("userA"), 0, "a remux took a transcode slot");
         drop(first);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while mgr.slots.in_use("userA") > 0 || mgr.slots.global_available() < mgr.limits.global {
+        while mgr.remux_slots.in_use("userA") > 0
+            || mgr.remux_slots.global_available() < mgr.limits.remux_global
+        {
             assert!(Instant::now() < deadline, "slot not freed after the receiver was dropped");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3003,15 +3236,18 @@ mod tests {
         for _ in 0..2 {
             held.push(start_remux(&mgr, "userA", &clip).await.expect("a free slot"));
         }
-        // At the per-user limit with no HLS session to stop, more transcodes are refused.
+        // At the per-user remux limit, more remuxes are refused.
+        let per_user = LimitReached { kind: StreamKind::Remux, per_user: true, max: 2 };
         let res = start_remux(&mgr, "userA", &clip).await;
-        assert!(matches!(res, Err(TranscodeError::Busy)), "got {res:?}");
-        let res = mgr
+        assert!(matches!(res, Err(TranscodeError::Busy(l)) if l == per_user), "got {res:?}");
+        // A transcode still gets its own slot, and then the user is at both limits.
+        let session = mgr
             .ensure_hls_session_for_user("s9", "userA", &clip, &HlsParams::default())
-            .await;
-        assert!(matches!(res, Err(TranscodeError::Busy)), "got {res:?}");
-        assert!(!has_session(&mgr, "s9").await);
-        assert!(!dir.join("t").join("s9").exists());
+            .await
+            .expect("the transcode slots are free");
+        assert!(has_session(&mgr, "s9").await);
+        mgr.cleanup_all().await;
+        assert!(!session.exists());
 
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3153,6 +3389,41 @@ mod tests {
             assert!(!has_session(&mgr, sid).await, "{sid} is still in the session table");
             assert!(!dir.join("hls").join(sid).exists(), "{sid}'s directory was not deleted");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_ends_the_wait_for_its_first_segment() {
+        let dir = limits_test_dir("stop-wait");
+        // A source that sends nothing, so its job never writes a segment.
+        let silent = HeldSource::new(dir.join("silent.mkv"), Arc::new(Vec::new()));
+        let mgr = TranscodeManager::new(dir.join("hls"), HwAccel::None);
+        let waiting = tokio::spawn({
+            let mgr = mgr.clone();
+            let path = silent.path.clone();
+            async move {
+                mgr.ensure_hls_session_for_user("w1", "userA", &path, &HlsParams::default())
+                    .await
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mgr.slots.in_use("userA") == 0 {
+            assert!(Instant::now() < deadline, "the session did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Its player went away, or another session took its place: the request that waits
+        // for its playlist ends at once, as not found, so a player starts over.
+        let stopped = Instant::now();
+        assert!(mgr.stop_session("w1").await);
+        let res = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the playlist request still waits")
+            .unwrap();
+        assert!(matches!(res, Err(TranscodeError::SessionNotFound)), "got {res:?}");
+        assert!(stopped.elapsed() < Duration::from_secs(1), "{:?}", stopped.elapsed());
+
+        drop(silent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1152,9 +1152,11 @@ dependencies = [
  "jf-plugin-sdk",
  "jf-plugins",
  "mime_guess",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "socket2 0.5.10",
  "sqlx",
  "thiserror",
@@ -1292,6 +1294,16 @@ dependencies = [
 
 [[package]]
 name = "jf-plugin-example"
+version = "1.0.0"
+dependencies = [
+ "jf-plugin-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "jf-plugin-example-segments"
 version = "1.0.0"
 dependencies = [
  "jf-plugin-sdk",

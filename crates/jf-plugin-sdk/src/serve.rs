@@ -107,6 +107,16 @@ pub trait Plugin: Send + Sync + 'static {
         async { Err(RpcError::method_not_found(methods::TASKS_RUN)) }
     }
 
+    /// `segments.get`: the item's segments; an empty list when the plugin knows none.
+    fn get_segments(
+        &self,
+        params: SegmentsParams,
+        ctx: Context,
+    ) -> impl Future<Output = Result<SegmentsResult, RpcError>> + Send {
+        let _ = (params, ctx);
+        async { Err(RpcError::method_not_found(methods::SEGMENTS_GET)) }
+    }
+
     fn shutdown(&self) -> impl Future<Output = Result<(), RpcError>> + Send {
         async { Ok(()) }
     }
@@ -217,6 +227,7 @@ async fn dispatch<P: Plugin>(
         methods::IMAGES_LIST => answer(plugin.list_images(parse(params)?, ctx).await),
         methods::EPISODES_LIST => answer(plugin.list_episodes(parse(params)?, ctx).await),
         methods::TASKS_RUN => answer(plugin.run_task(parse(params)?, ctx).await),
+        methods::SEGMENTS_GET => answer(plugin.get_segments(parse(params)?, ctx).await),
         other => Err(RpcError::method_not_found(other)),
     }
 }

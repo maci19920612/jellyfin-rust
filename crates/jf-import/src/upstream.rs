@@ -8,6 +8,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 pub struct Upstream {
     pub(crate) pool: SqlitePool,
     pub(crate) has_linked_children_table: bool,
+    /// Upstream versions before 10.10 have no media segments.
+    pub(crate) has_media_segments_table: bool,
 }
 
 /// Everything read from upstream's side: its database, how its paths map, and its own
@@ -74,6 +76,7 @@ impl Upstream {
         }
         Ok(Self {
             has_linked_children_table: has("LinkedChildren"),
+            has_media_segments_table: has("MediaSegments"),
             pool,
         })
     }

@@ -13,7 +13,7 @@ pub mod worker;
 
 pub use hwaccel::{check_hwaccel, HwAccel, UnknownHwAccel};
 pub use keyframes::{extract_keyframes, KeyframeData};
-pub use limits::TranscodeLimits;
+pub use limits::{LimitReached, Refusal, SlotUsage, StreamKind, TranscodeLimits, TranscodeUsage};
 pub use probe::{ensure_ffmpeg_init, probe_file, ProbeResult};
 pub use stream::{
     content_type_for_path, open_worker_output, open_worker_output_sync, parse_range_header,

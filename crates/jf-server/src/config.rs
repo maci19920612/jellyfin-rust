@@ -64,13 +64,21 @@ pub struct CliArgs {
     #[arg(long, env = "JF_TRUSTED_PROXIES")]
     pub trusted_proxies: Option<String>,
 
-    /// Most video transcodes (HLS and fMP4) one user may run at once
+    /// Most video transcodes (HLS, and fMP4 that encodes the video) one user may run at once
     #[arg(long, env = "JF_MAX_TRANSCODES_PER_USER")]
     pub max_transcodes_per_user: Option<usize>,
 
     /// Most video transcodes the server runs at once
     #[arg(long, env = "JF_MAX_TRANSCODES")]
     pub max_transcodes: Option<usize>,
+
+    /// Most fMP4 remuxes (video copied, audio converted) one user may run at once
+    #[arg(long, env = "JF_MAX_REMUXES_PER_USER")]
+    pub max_remuxes_per_user: Option<usize>,
+
+    /// Most fMP4 remuxes the server runs at once
+    #[arg(long, env = "JF_MAX_REMUXES")]
+    pub max_remuxes: Option<usize>,
 
     /// Seconds an HLS session may go without segment requests before it is stopped and deleted
     #[arg(long, env = "JF_TRANSCODE_IDLE_SECS")]
@@ -150,6 +158,10 @@ pub struct ServerConfig {
     pub max_transcodes_per_user: usize,
     /// Most video transcodes the server runs at once.
     pub max_transcodes: usize,
+    /// Most fMP4 remuxes one user may run at once.
+    pub max_remuxes_per_user: usize,
+    /// Most fMP4 remuxes the server runs at once.
+    pub max_remuxes: usize,
     /// Seconds an HLS session may go without segment requests before it is stopped and deleted.
     pub transcode_idle_secs: u64,
     /// Most GiB the transcode directory may hold.
@@ -178,6 +190,8 @@ impl Default for ServerConfig {
             trusted_proxies: String::new(),
             max_transcodes_per_user: TranscodeLimits::default().per_user,
             max_transcodes: TranscodeLimits::default().global,
+            max_remuxes_per_user: TranscodeLimits::default().remux_per_user,
+            max_remuxes: TranscodeLimits::default().remux_global,
             transcode_idle_secs: TranscodeLimits::default().idle_timeout.as_secs(),
             max_transcode_dir_gb: TranscodeLimits::default().max_dir_bytes / GIB,
             media_isolation: MediaIsolation::default(),
@@ -245,6 +259,15 @@ impl ServerConfig {
         if cfg.max_transcodes_per_user == 0 || cfg.max_transcodes == 0 {
             anyhow::bail!("max_transcodes_per_user and max_transcodes must be at least 1");
         }
+        if let Some(n) = args.max_remuxes_per_user {
+            cfg.max_remuxes_per_user = n;
+        }
+        if let Some(n) = args.max_remuxes {
+            cfg.max_remuxes = n;
+        }
+        if cfg.max_remuxes_per_user == 0 || cfg.max_remuxes == 0 {
+            anyhow::bail!("max_remuxes_per_user and max_remuxes must be at least 1");
+        }
         if let Some(n) = args.transcode_idle_secs {
             cfg.transcode_idle_secs = n;
         }
@@ -300,6 +323,8 @@ impl ServerConfig {
         TranscodeLimits {
             per_user: self.max_transcodes_per_user,
             global: self.max_transcodes,
+            remux_per_user: self.max_remuxes_per_user,
+            remux_global: self.max_remuxes,
             idle_timeout: Duration::from_secs(self.transcode_idle_secs),
             max_dir_bytes: self.max_transcode_dir_gb.saturating_mul(GIB),
             ..TranscodeLimits::default()
@@ -394,6 +419,26 @@ mod tests {
         let cfg: ServerConfig = toml::from_str("media_isolation = \"process\"").unwrap();
         assert_eq!(cfg.media_isolation, MediaIsolation::Process);
         assert!(toml::from_str::<ServerConfig>("media_isolation = \"sandbox\"").is_err());
+    }
+
+    #[test]
+    fn remux_limits_come_from_the_command_line_or_the_config_file() {
+        let defaults = TranscodeLimits::default();
+        let limits = ServerConfig::default().transcode_limits();
+        assert_eq!(
+            (limits.remux_per_user, limits.remux_global),
+            (defaults.remux_per_user, defaults.remux_global)
+        );
+        let limits = load(&["--max-remuxes-per-user", "8", "--max-remuxes", "20"]).transcode_limits();
+        assert_eq!((limits.remux_per_user, limits.remux_global), (8, 20));
+        let cfg: ServerConfig = toml::from_str("max_remuxes_per_user = 2\nmax_remuxes = 5").unwrap();
+        let limits = cfg.transcode_limits();
+        assert_eq!((limits.remux_per_user, limits.remux_global), (2, 5));
+        // Like the transcode limits, 0 aborts startup.
+        for args in [["--max-remuxes-per-user", "0"], ["--max-remuxes", "0"]] {
+            let args = CliArgs::try_parse_from([&["jf-server"][..], &args[..]].concat()).unwrap();
+            assert!(ServerConfig::load(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

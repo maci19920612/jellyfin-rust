@@ -8,6 +8,13 @@ use yew::prelude::*;
 use crate::api;
 use crate::icons;
 use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
+use crate::skip_segment::{osd_auto_hides, SkipSegmentButton};
+
+mod loaded;
+use loaded::{
+    LoadedBar, buffered_ranges, element_time_offset, loaded_ahead_secs, loaded_for,
+    loaded_fractions, loaded_gradient_css, playing_on_receiver,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectRatio {
@@ -622,6 +629,48 @@ fn is_restartable_stream_error(code: u16, is_direct: bool) -> bool {
     code == 2 || (!is_direct && code == 3)
 }
 
+/// Whether the refusal the server reports, `seconds_ago` before the player asked, refused the
+/// stream the player asked for `ms_since_stream_start` before that, rather than an earlier
+/// stream (allowing 2 s for the network and the request's way to the server).
+fn refusal_explains_failure(seconds_ago: f64, ms_since_stream_start: f64) -> bool {
+    seconds_ago >= 0.0 && seconds_ago * 1000.0 <= ms_since_stream_start + 2_000.0
+}
+
+/// What the error card says when the server's transcode limit `limit` (its setting, such as
+/// `max_transcodes_per_user`), which is `max`, refused the stream.
+fn transcode_limit_message(limit: &str, max: u32) -> String {
+    let (videos, need) = if max == 1 {
+        ("1 video".to_string(), "needs")
+    } else {
+        (format!("{max} videos"), "need")
+    };
+    match limit {
+        "max_transcodes_per_user" | "max_remuxes_per_user" => {
+            let what = if limit == "max_transcodes_per_user" {
+                "transcoding"
+            } else {
+                "remuxing"
+            };
+            format!(
+                "You are already playing {videos} that {need} {what}, the most one account may \
+                 play at once. Stop one of them, or ask the server admin to raise {limit}."
+            )
+        }
+        "max_transcodes" | "max_remuxes" => {
+            let what = if limit == "max_transcodes" {
+                "transcoding"
+            } else {
+                "remuxing"
+            };
+            format!(
+                "The server is already {what} {videos}, the most it does at once for all \
+                 users. Try again when one ends, or ask the server admin to raise {limit}."
+            )
+        }
+        other => format!("The server's limit {other} ({max}) is reached. Try again later."),
+    }
+}
+
 /// Least wall time between two automatic restarts of a failed stream.
 const AUTO_RESTART_INTERVAL_MS: f64 = 10_000.0;
 
@@ -730,6 +779,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let skipped_segment_ids = use_state(Vec::<String>::new);
     let dismissed_segment_ids = use_state(Vec::<String>::new);
     let cast_device = use_state(crate::cast::connected_device_name);
+    // Set when this player hands playback to the receiver; a session that was already
+    // connected when the player opened leaves the local video playing.
+    let cast_from_here = use_state(|| false);
     let cast_notice = use_state(|| Option::<String>::None);
 
     let audio_idx = use_state(|| props.initial_audio_index);
@@ -751,6 +803,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     };
     let base_offset = use_state(|| if resume_secs > 5.0 { resume_secs } else { 0.0 });
     let seek_generation = use_state(|| 0u64);
+    let loaded = use_state_eq(LoadedBar::default);
     let current_time = use_state(|| *base_offset);
     let scrubbing_time = use_state(|| Option::<f64>::None);
     // Trickplay preview: the sheets to use, and the position (0–1) under a mouse or pen.
@@ -770,6 +823,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let autoplay_blocked = use_state(|| false);
     let playback_error = use_state(|| Option::<String>::None);
     let auto_restart = use_mut_ref(AutoRestart::default);
+    let stream_started_ms = use_mut_ref(|| 0.0_f64);
     let mount_nonce = use_state(|| (js_sys::Date::now() as u64) & 0xFFFF_FFFF);
     let volume = use_state(|| 1.0_f64);
     let muted = use_state(|| false);
@@ -785,6 +839,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let open_menu = use_state(|| OpenMenu::None);
     let osd_visible = use_state(|| true);
     let osd_hovered = use_state(|| false);
+    let skip_hovered = use_state(|| false);
     let activity_tick = use_state(|| 0u32);
 
     let subtitle_streams: Vec<MediaStreamDto> = streams
@@ -834,9 +889,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let osd_visible = osd_visible.clone();
         let paused = *is_paused;
         let menu = *open_menu;
-        let hovered = *osd_hovered;
+        let hovered = (*osd_hovered, *skip_hovered);
         use_effect_with((*activity_tick, paused, menu, hovered), move |_| {
-            let timer = if !paused && menu == OpenMenu::None && !hovered {
+            let timer = if osd_auto_hides(paused, menu != OpenMenu::None, hovered.0, hovered.1) {
                 Some(Timeout::new(3_000, move || {
                     osd_visible.set(false);
                 }))
@@ -1014,7 +1069,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let playback_error = playback_error.clone();
         let autoplay_blocked = autoplay_blocked.clone();
         let last_video_time = last_video_time.clone();
+        let stream_started_ms = stream_started_ms.clone();
         use_effect_with((stream_url.clone(), *seek_generation), move |_| {
+            *stream_started_ms.borrow_mut() = js_sys::Date::now();
             *last_video_time.borrow_mut() = 0.0;
             is_buffering.set(true);
             playback_error.set(None);
@@ -1087,8 +1144,34 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
+    // Reads what the element has loaded onto the seek bar: on `progress` (data arrived, the only
+    // signal while paused), on `timeupdate` (Chrome grows `buffered` during a transcode without
+    // `progress` events), and on `seeked`, `loadeddata` and `loadedmetadata`. No timers:
+    // `use_state_eq` and the rounding render only changes the bar can show.
+    let refresh_loaded = {
+        let video_ref = video_ref.clone();
+        let loaded = loaded.clone();
+        let offset = element_time_offset(is_direct, *base_offset);
+        let item_duration = *duration_secs;
+        let generation = *seek_generation;
+        Callback::from(move |()| {
+            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                // Direct play takes the file's own duration, as `on_timeupdate` does.
+                let file_duration = v.duration();
+                let duration = if is_direct && file_duration.is_finite() && file_duration > 0.0 {
+                    file_duration
+                } else {
+                    item_duration
+                };
+                let fracs = loaded_fractions(&buffered_ranges(&v), offset, duration);
+                loaded.set(LoadedBar { generation, fracs });
+            }
+        })
+    };
+
     let on_timeupdate = {
         let video_ref = video_ref.clone();
+        let refresh_loaded = refresh_loaded.clone();
         let current_time = current_time.clone();
         let duration_secs = duration_secs.clone();
         let is_buffering = is_buffering.clone();
@@ -1112,22 +1195,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     autoplay_blocked.set(false);
                 }
                 *last_video_time.borrow_mut() = t;
+                refresh_loaded.emit(());
                 if scrubbing_active {
                     return;
                 }
                 if !is_direct && buffering && t < 0.05 {
                     return;
                 }
-                let total = if is_direct {
+                if is_direct {
                     let d = v.duration();
                     if d.is_finite() && d > 0.0 {
                         duration_secs.set(d);
                     }
-                    t
-                } else {
-                    base + t
-                };
-                current_time.set(total);
+                }
+                current_time.set(element_time_offset(is_direct, base) + t);
             }
         })
     };
@@ -1427,6 +1508,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let on_cast_click = {
         let video_ref = video_ref.clone();
         let cast_device = cast_device.clone();
+        let cast_from_here = cast_from_here.clone();
         let cast_notice = cast_notice.clone();
         let is_paused = is_paused.clone();
         let item = props.item.clone();
@@ -1438,6 +1520,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         Callback::from(move |_| {
             let video_ref = video_ref.clone();
             let cast_device = cast_device.clone();
+            let cast_from_here = cast_from_here.clone();
             let cast_notice = cast_notice.clone();
             let is_paused = is_paused.clone();
             let item = item.clone();
@@ -1472,6 +1555,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                         is_paused.set(true);
                                     }
                                     cast_device.set(Some(dev.clone()));
+                                    cast_from_here.set(true);
                                     cast_notice.set(Some(format!("Casting to {dev}")));
                                 }
                                 Err(err) => {
@@ -1698,28 +1782,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
         _ => props.item.name.clone(),
     };
 
-    let active_segment: Option<(MediaSegmentDto, &str)> = media_segments
-        .iter()
-        .find(|seg| {
-            let s = seg.start_secs();
-            let e = seg.end_secs();
-            e - s >= 2.0 && *current_time >= s && *current_time < e - 0.5
-        })
-        .and_then(|seg| {
-            let action = match seg.segment_type.as_str() {
-                "Intro" => user_prefs.segment_intro.as_str(),
-                "Outro" => user_prefs.segment_outro.as_str(),
-                "Recap" => user_prefs.segment_recap.as_str(),
-                "Preview" => user_prefs.segment_preview.as_str(),
-                "Commercial" => user_prefs.segment_commercial.as_str(),
-                _ => "None",
-            };
-            if action == "None" {
-                None
-            } else {
-                Some((seg.clone(), action))
-            }
-        });
+    let active_segment: Option<(MediaSegmentDto, &str)> = crate::skip_segment::active_segment(
+        &media_segments,
+        *current_time,
+        |segment_type| match segment_type {
+            "Intro" => user_prefs.segment_intro.as_str(),
+            "Outro" => user_prefs.segment_outro.as_str(),
+            "Recap" => user_prefs.segment_recap.as_str(),
+            "Preview" => user_prefs.segment_preview.as_str(),
+            "Commercial" => user_prefs.segment_commercial.as_str(),
+            _ => "None",
+        },
+        |seg| skipped_segment_ids.contains(&seg.id) || dismissed_segment_ids.contains(&seg.id),
+    )
+    .map(|(seg, action)| (seg.clone(), action));
 
     let skip_segment_action = {
         let seek_to = seek_to.clone();
@@ -1770,7 +1846,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
         .map(|(seg, _)| seg.clone());
 
+    // The Skip button went away under the pointer: it no longer keeps the OSD shown.
+    {
+        let skip_hovered = skip_hovered.clone();
+        use_effect_with(ask_skip_segment.as_ref().map(|s| s.id.clone()), move |shown| {
+            if shown.is_none() {
+                skip_hovered.set(false);
+            }
+            || ()
+        });
+    }
+
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
+    let casting = playing_on_receiver(cast_device.is_some(), *cast_from_here, *is_paused);
+    let drawn_loaded = loaded_for(&loaded, *seek_generation, casting);
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let trickplay_html = match (*trickplay).as_ref() {
         Some(tp) => {
@@ -1857,6 +1946,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 onloadedmetadata={Callback::from({
                     let video_ref = video_ref.clone();
                     let duration_secs = duration_secs.clone();
+                    let refresh_loaded = refresh_loaded.clone();
                     let base = *base_offset;
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
@@ -1870,6 +1960,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 v.set_current_time(base);
                             }
                         }
+                        refresh_loaded.emit(());
                     }
                 })}
                 onplay={Callback::from({
@@ -1916,13 +2007,19 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 onloadeddata={Callback::from({
                     let is_buffering = is_buffering.clone();
                     let video_ref = video_ref.clone();
+                    let refresh_loaded = refresh_loaded.clone();
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.ready_state() >= 2
                         {
                             is_buffering.set(false);
                         }
+                        refresh_loaded.emit(());
                     }
+                })}
+                onprogress={Callback::from({
+                    let refresh_loaded = refresh_loaded.clone();
+                    move |_| refresh_loaded.emit(())
                 })}
                 onwaiting={Callback::from({
                     let is_buffering = is_buffering.clone();
@@ -2000,12 +2097,14 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 onseeked={Callback::from({
                     let is_buffering = is_buffering.clone();
                     let video_ref = video_ref.clone();
+                    let refresh_loaded = refresh_loaded.clone();
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.ready_state() >= 3
                         {
                             is_buffering.set(false);
                         }
+                        refresh_loaded.emit(());
                     }
                 })}
                 onerror={Callback::from({
@@ -2016,6 +2115,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let video_ref = video_ref.clone();
                     let auto_restart = auto_restart.clone();
                     let restart_at = restart_at.clone();
+                    let stream_started_ms = stream_started_ms.clone();
+                    let auth = props.auth.clone();
                     let position = *current_time;
                     // The user's pause, not the element's: an element that has not started
                     // yet is paused too.
@@ -2046,7 +2147,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             }
                             ErrorAction::ShowError => {}
                         }
-                        is_buffering.set(false);
                         is_paused.set(true);
                         osd_visible.set(true);
                         let msg = error
@@ -2066,7 +2166,43 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                 }
                             })
                             .unwrap_or_else(|| "Unable to play this video stream".to_string());
-                        playback_error.set(Some(msg));
+                        if is_direct {
+                            is_buffering.set(false);
+                            playback_error.set(Some(msg));
+                            return;
+                        }
+                        // The element cannot read the status of a transcode the server refused
+                        // (a 503 surfaces as an unsupported source): ask the server whether a
+                        // limit refused this stream, with the spinner on meanwhile.
+                        is_buffering.set(true);
+                        let started = *stream_started_ms.borrow();
+                        let auth = auth.clone();
+                        let stream_started_ms = stream_started_ms.clone();
+                        let is_buffering = is_buffering.clone();
+                        let playback_error = playback_error.clone();
+                        spawn_local(async move {
+                            let refusal = api::fetch_transcode_limits(&auth)
+                                .await
+                                .ok()
+                                .and_then(|limits| limits.last_refusal);
+                            // Another stream started meanwhile, with errors of its own.
+                            if *stream_started_ms.borrow() != started {
+                                return;
+                            }
+                            let msg = match refusal {
+                                Some(r)
+                                    if refusal_explains_failure(
+                                        r.seconds_ago,
+                                        js_sys::Date::now() - started,
+                                    ) =>
+                                {
+                                    transcode_limit_message(&r.limit, r.max)
+                                }
+                                _ => msg,
+                            };
+                            is_buffering.set(false);
+                            playback_error.set(Some(msg));
+                        });
                     }
                 })}
                 onclick={Callback::from({
@@ -2089,11 +2225,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
             {
                 if active_subtitle.is_some() && !sub_cues.is_empty() {
-                    let stream_time = if is_direct {
-                        *current_time
-                    } else {
-                        (*current_time - *base_offset).max(0.0)
-                    };
+                    let stream_time =
+                        (*current_time - element_time_offset(is_direct, *base_offset)).max(0.0);
                     let cue_t = stream_time - *sub_offset_secs;
                     let active_texts: Vec<&str> = sub_cues
                         .iter()
@@ -2217,31 +2350,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     } else {
                         format!("Skip {}", seg.segment_type)
                     };
+                    let skip_hovered = skip_hovered.clone();
                     html! {
-                        <div class={classes!("jf-skip-segment-wrap", (*osd_visible).then_some("jf-skip-osd-visible"))}>
-                            <button
-                                class="jf-skip-segment-btn"
-                                onclick={Callback::from(move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    skip_cb.emit(seg_for_skip.clone());
-                                })}
-                            >
-                                <span>{label}</span>
-                                {icons::skip_next(18)}
-                            </button>
-                            <button
-                                class="jf-skip-segment-dismiss"
-                                title="Dismiss"
-                                onclick={Callback::from(move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    let mut next = (*dismissed).clone();
-                                    if !next.contains(&seg_id_dismiss) {
-                                        next.push(seg_id_dismiss.clone());
-                                        dismissed.set(next);
-                                    }
-                                })}
-                            >{"×"}</button>
-                        </div>
+                        <SkipSegmentButton
+                            label={label}
+                            on_skip={Callback::from(move |()| skip_cb.emit(seg_for_skip.clone()))}
+                            on_dismiss={Callback::from(move |()| {
+                                let mut next = (*dismissed).clone();
+                                if !next.contains(&seg_id_dismiss) {
+                                    next.push(seg_id_dismiss.clone());
+                                    dismissed.set(next);
+                                }
+                            })}
+                            on_hover={Callback::from(move |inside: bool| skip_hovered.set(inside))}
+                        />
                     }
                 } else {
                     html! {}
@@ -2412,6 +2534,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             </div>
                             <div>{format!("Player: Html Video Player ({play_method})")}</div>
                             <div>{format!("Stream type: {stream_type}")}</div>
+                            if !casting {
+                                <div>{format!(
+                                    "Loaded ahead: {:.0} s",
+                                    loaded_ahead_secs(drawn_loaded, *current_time, *duration_secs)
+                                )}</div>
+                            }
                             <div>{format!("Quality: {}", quality.summary_label())}</div>
                             <div>{format!("Aspect ratio: {}", aspect.label())}</div>
                             <div>{format!("Subtitle offset: {}", format_offset(*sub_offset_secs))}</div>
@@ -2735,8 +2863,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         step="any"
                         value={displayed_time.to_string()}
                         style={format!(
-                            "--jf-range-frac:{:.5};",
-                            (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0)
+                            "--jf-range-frac:{:.5};--jf-range-loaded:{};",
+                            (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0),
+                            loaded_gradient_css(drawn_loaded)
                         )}
                         oninput={on_scrubber_input}
                         onchange={on_scrubber_change}
@@ -3213,6 +3342,38 @@ mod tests {
         assert!(should_clear_buffering_on_timeupdate(2, false, 1.25, 1.0));
         assert!(should_clear_buffering_on_timeupdate(4, false, 0.0, 0.0));
         assert!(!should_clear_buffering_on_timeupdate(1, true, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_refused_transcode_names_the_limit_instead_of_an_unsupported_format() {
+        // The stream was asked for 10.5 s ago and refused after its 10 s wait for a slot.
+        assert!(refusal_explains_failure(0.4, 10_500.0));
+        // Up to 2 s more for the network and clocks.
+        assert!(refusal_explains_failure(12.0, 10_500.0));
+        // A refusal from before this stream was asked for was another stream's.
+        assert!(!refusal_explains_failure(13.0, 10_500.0));
+        assert!(!refusal_explains_failure(f64::NAN, 10_500.0));
+        assert!(!refusal_explains_failure(-1.0, 10_500.0));
+
+        let msg = transcode_limit_message("max_transcodes_per_user", 3);
+        assert_eq!(
+            msg,
+            "You are already playing 3 videos that need transcoding, the most one account may \
+             play at once. Stop one of them, or ask the server admin to raise \
+             max_transcodes_per_user."
+        );
+        let msg = transcode_limit_message("max_remuxes_per_user", 1);
+        assert!(msg.starts_with("You are already playing 1 video that needs remuxing"), "{msg}");
+        assert!(msg.ends_with("raise max_remuxes_per_user."), "{msg}");
+        for (limit, n) in [("max_transcodes", 4), ("max_remuxes", 16)] {
+            let msg = transcode_limit_message(limit, n);
+            assert!(msg.starts_with("The server is already "), "{msg}");
+            assert!(msg.contains(&format!(" {n} videos")), "{msg}");
+            assert!(msg.ends_with(&format!("raise {limit}.")), "{msg}");
+        }
+        let msg = transcode_limit_message("max_something_new", 2);
+        assert!(msg.contains("max_something_new") && msg.contains('2'), "{msg}");
+        assert!(!msg.contains("not supported"));
     }
 
     #[test]

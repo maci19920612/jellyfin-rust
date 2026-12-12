@@ -265,3 +265,41 @@ async fn a_migration_interrupted_after_storing_the_settings_strips_the_blob_late
     assert_eq!(admin["min_resume_pct"], 7);
     assert!(admin.get("trickplay_image_interval").is_none() && admin.get("trickplay_tile_width").is_none(), "{admin}");
 }
+
+#[tokio::test]
+async fn library_trickplay_switches_and_segment_options_keep_each_other() {
+    let h = TestHarness::new("tp_libopts_segments").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let lib = h.state.db.create_library("Shows", "tvshows", &[]).await.unwrap();
+    let save = |options: Value| {
+        let body = json!({ "Id": lib.id, "LibraryOptions": options });
+        let h = &h;
+        let token = &token;
+        async move { h.json_req(Method::POST, "/Library/VirtualFolders/LibraryOptions", Some(token), Some(body)).await.0 }
+    };
+
+    let switches = json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true });
+    assert_eq!(save(switches).await, StatusCode::NO_CONTENT);
+    let patterns = json!({ "Intro": "^opening$", "Outro": "", "Recap": "", "Preview": "", "Commercial": "" });
+    let segments = json!({ "DisabledMediaSegmentProviders": ["Chapter Names"], "ChapterSegmentPatterns": patterns });
+    assert_eq!(save(segments).await, StatusCode::NO_CONTENT);
+
+    // Saving the segment options kept the switches.
+    let opts = library_options(&h, &token, "Shows").await;
+    assert_eq!(opts["EnableTrickplayImageExtraction"], true, "{opts}");
+    assert_eq!(opts["SaveTrickplayWithMedia"], true, "{opts}");
+
+    // Saving only the three switches, as the web client's trickplay settings do, keeps the
+    // segment options.
+    let switches = json!({
+        "EnableTrickplayImageExtraction": true,
+        "ExtractTrickplayImagesDuringLibraryScan": true,
+        "SaveTrickplayWithMedia": true
+    });
+    assert_eq!(save(switches).await, StatusCode::NO_CONTENT);
+    let opts = library_options(&h, &token, "Shows").await;
+    assert_eq!(opts["ExtractTrickplayImagesDuringLibraryScan"], true, "{opts}");
+    assert_eq!(opts["EnableTrickplayImageExtraction"], true, "{opts}");
+    assert_eq!(opts["DisabledMediaSegmentProviders"], json!(["Chapter Names"]), "{opts}");
+    assert_eq!(opts["ChapterSegmentPatterns"]["Intro"], "^opening$", "{opts}");
+}

@@ -1118,19 +1118,16 @@ button,
   word-wrap: break-word;
 }
 
+/* The Skip button: in the OSD layer above .jf-osd-bottom (z-index 80), just above the control
+   rows, at the same place whether the control bar is shown or not. */
 .jf-skip-segment-wrap {
   position: absolute;
-  right: 32px;
-  bottom: 36px;
+  right: max(32px, env(safe-area-inset-right, 0px));
+  bottom: calc(96px + env(safe-area-inset-bottom, 0px));
   display: flex;
   align-items: center;
   gap: 6px;
-  z-index: 60;
-  transition: bottom 0.22s ease-out;
-}
-
-.jf-skip-segment-wrap.jf-skip-osd-visible {
-  bottom: 124px;
+  z-index: 85;
 }
 
 .jf-skip-segment-btn {
@@ -1388,6 +1385,16 @@ button,
   pointer-events: none;
 }
 
+/* The control bar's transparent top padding lets clicks through to what is under it; its rows
+   take them while it is shown. */
+.jf-osd-bottom {
+  pointer-events: none;
+}
+
+.jf-osd-bottom:not(.jf-osd-hidden) > * {
+  pointer-events: auto;
+}
+
 .jf-scrubber-row {
   display: flex;
   align-items: center;
@@ -1474,6 +1481,27 @@ button,
   background: var(--accent, #00a4dc);
   border: none;
   cursor: pointer;
+}
+
+/* The seek bar also draws what the video element has loaded: --jf-range-loaded is a gradient
+   the player builds at the same thumb positions as the fill, or none. Layers from the top:
+   played, loaded, unloaded. No transition, which would lag behind the thumb. Firefox paints
+   its track over the input's background, so the seek bar's track is transparent there. */
+.jf-range.jf-scrubber {
+  --jf-range-loaded-color: rgba(255, 255, 255, 0.5);
+  background:
+    linear-gradient(
+      to right,
+      var(--accent, #00a4dc) 0%,
+      var(--accent, #00a4dc) var(--jf-range-fill, 0%),
+      transparent var(--jf-range-fill, 0%)
+    ),
+    var(--jf-range-loaded, none),
+    rgba(255, 255, 255, 0.2);
+}
+
+.jf-range.jf-scrubber::-moz-range-track {
+  background: transparent;
 }
 
 .jf-controls-row {
@@ -3062,12 +3090,8 @@ button,
   }
 
   .jf-skip-segment-wrap {
-    right: 14px;
-    bottom: 24px;
-  }
-
-  .jf-skip-segment-wrap.jf-skip-osd-visible {
-    bottom: 150px;
+    right: max(14px, env(safe-area-inset-right, 0px));
+    bottom: calc(140px + env(safe-area-inset-bottom, 0px));
   }
 
   .jf-skip-segment-btn {
@@ -3320,6 +3344,15 @@ button,
 .jf-provider-move .jf-icon-btn:disabled {
   opacity: 0.3;
   cursor: default;
+}
+
+/* Library editor: media segments */
+.jf-segments-toggle {
+  margin: 4px 0 12px;
+}
+
+.jf-segment-pattern {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 /* Detail page: links to other sites */

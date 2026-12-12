@@ -8,13 +8,14 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use http::{header, HeaderMap, StatusCode};
 use jf_auth::stream_token::{StreamScope, ITEM_TOKEN_TTL};
+use jf_db::UserRow;
 use jf_db::new_id;
 use jf_media::{
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
     shift_vtt_timestamps, HlsParams, SessionDenied, SessionRequester, TranscodeError,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::dto::{build_media_source, PlaybackInfoResponseDto, StreamTokenDto};
@@ -38,6 +39,7 @@ pub fn routes() -> Router<AppState> {
             get(hls_file),
         )
         .route("/Videos/ActiveEncodings", delete(stop_active_encoding))
+        .route("/Videos/TranscodeLimits", get(transcode_limits))
         .route(
             "/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
             get(get_subtitle),
@@ -77,16 +79,36 @@ struct StopEncodingQuery {
 
 fn transcode_error(e: TranscodeError) -> ApiError {
     match e {
-        TranscodeError::Busy => ApiError::ServiceUnavailable(
-            "All transcode slots are busy, try again shortly".to_string(),
-        ),
+        TranscodeError::Busy(limit) => ApiError::ServiceUnavailable(format!(
+            "Transcode limit reached: {limit}. Stop another stream, or ask the admin to raise {}",
+            limit.setting()
+        )),
         // A 404 makes the player restart with a new play session.
         TranscodeError::JobFailed => ApiError::NotFound(
             "The transcode of this play session failed, start a new one".to_string(),
         ),
         TranscodeError::Denied(denied) => session_denied(denied),
+        // Stopped, for example while it waited for its first segment: as for a failed job.
+        TranscodeError::SessionNotFound => ApiError::NotFound(
+            "The play session was stopped, start a new one".to_string(),
+        ),
         other => ApiError::Internal(anyhow::anyhow!(other)),
     }
+}
+
+/// [`transcode_error`] for a stream `user` asked for. A limit that refused it is logged with the
+/// user's name, so the admin can tell who hit which limit.
+fn stream_error(user: &UserRow, e: TranscodeError) -> ApiError {
+    if let TranscodeError::Busy(limit) = &e {
+        tracing::warn!(
+            user = %user.name,
+            user_id = %user.id,
+            limit = limit.setting(),
+            max = limit.max,
+            "stream refused: {limit}"
+        );
+    }
+    transcode_error(e)
 }
 
 /// Another item's play session does not exist for this item; another user's is forbidden.
@@ -104,11 +126,15 @@ async fn playback_info(
 ) -> Result<Json<PlaybackInfoResponseDto>, ApiError> {
     let item = state.get_accessible_item(&auth.user, &item_id).await?;
 
-    let media_sources = if item.path.is_some() {
+    let mut media_sources = if item.path.is_some() {
         vec![build_media_source(&item, auth.user.is_admin)]
     } else {
         vec![]
     };
+    if !media_sources.is_empty() {
+        let has_segments = !crate::segments::item_segments(&state, &item).await?.is_empty();
+        media_sources.iter_mut().for_each(|s| s.has_segments = has_segments);
+    }
 
     Ok(Json(PlaybackInfoResponseDto {
         media_sources,
@@ -182,7 +208,7 @@ async fn transcode_fmp4(
             q.audio_stream_index,
         )
         .await
-        .map_err(transcode_error)?;
+        .map_err(|e| stream_error(&user, e))?;
 
     let stream = ReceiverStream::new(rx);
     Ok(Response::builder()
@@ -333,7 +359,7 @@ async fn hls_file(
             .transcode
             .ensure_hls_session_for(&play_session_id, &who, &input_path, &params)
             .await
-            .map_err(transcode_error)?;
+            .map_err(|e| stream_error(&user, e))?;
     }
 
     // Only segment requests keep a session alive and move the client position its transcode
@@ -455,6 +481,69 @@ async fn stop_active_encoding(
             .map_err(|_| ApiError::Forbidden)?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// One kind of stream (transcodes or remuxes) of `GET /Videos/TranscodeLimits`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct SlotUsageDto {
+    /// The caller's streams of this kind.
+    running: usize,
+    max_per_user: usize,
+    /// The server's limit for all users together.
+    max: usize,
+    /// Whether a new stream of this kind would get a slot at once.
+    can_start: bool,
+}
+
+impl From<jf_media::SlotUsage> for SlotUsageDto {
+    fn from(u: jf_media::SlotUsage) -> Self {
+        Self {
+            running: u.running,
+            max_per_user: u.max_per_user,
+            max: u.max,
+            can_start: u.can_start,
+        }
+    }
+}
+
+/// The last stream a limit refused the caller, in the last 10 minutes.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RefusalDto {
+    /// The limit's setting, such as `max_transcodes_per_user`.
+    limit: &'static str,
+    /// The limit's value.
+    max: usize,
+    /// The caller's own limit, rather than the server's.
+    per_user: bool,
+    seconds_ago: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct TranscodeLimitsDto {
+    transcodes: SlotUsageDto,
+    remuxes: SlotUsageDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_refusal: Option<RefusalDto>,
+}
+
+/// The caller's transcodes and remuxes, the limits on them, and the last stream a limit
+/// refused them. A `<video>` element cannot read the `503` of a refused stream, so a player
+/// whose stream failed asks here why.
+async fn transcode_limits(auth: AuthUser, State(state): State<AppState>) -> Json<TranscodeLimitsDto> {
+    let usage = state.transcode.usage(&auth.user.id);
+    Json(TranscodeLimitsDto {
+        transcodes: usage.transcodes.into(),
+        remuxes: usage.remuxes.into(),
+        last_refusal: usage.last_refusal.map(|r| RefusalDto {
+            limit: r.limit.setting(),
+            max: r.limit.max,
+            per_user: r.limit.per_user,
+            seconds_ago: r.ago.as_secs_f64(),
+        }),
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -603,6 +692,13 @@ mod playlist_tests {
     const NORMAL: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n\
         #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.000000,\nseg_00000.ts\n\
         #EXT-X-DISCONTINUITY\n#EXTINF:3.5,\nseg_00001.ts\n#EXT-X-ENDLIST\n";
+
+    #[test]
+    fn a_stopped_play_session_is_not_found() {
+        // The player starts over with a new session on a 404, not on a 500.
+        let e = super::transcode_error(jf_media::TranscodeError::SessionNotFound);
+        assert!(matches!(e, crate::error::ApiError::NotFound(_)), "{e:?}");
+    }
 
     #[test]
     fn a_normal_playlist_only_gains_tokens() {

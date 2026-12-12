@@ -26,6 +26,7 @@ pub mod methods {
     pub const IMAGES_LIST: &str = "images.list";
     pub const EPISODES_LIST: &str = "episodes.list";
     pub const TASKS_RUN: &str = "tasks.run";
+    pub const SEGMENTS_GET: &str = "segments.get";
     pub const CANCEL: &str = "$/cancelRequest";
     pub const PROGRESS: &str = "$/progress";
     pub const LOG: &str = "$/log";
@@ -224,6 +225,8 @@ pub enum Capability {
     Images,
     EpisodeList,
     Tasks,
+    /// `segments.get`: intros, credits and other segments of episodes and movies.
+    Segments,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -595,10 +598,114 @@ pub struct CancelParams {
     pub id: Id,
 }
 
+/// Ticks (100 ns) per second, the unit of every time in the protocol.
+pub const TICKS_PER_SECOND: i64 = 10_000_000;
+
+/// Seconds as ticks, rounded to the nearest tick.
+pub fn seconds_to_ticks(seconds: f64) -> i64 {
+    (seconds * TICKS_PER_SECOND as f64).round() as i64
+}
+
+/// The kinds of media segments, as upstream Jellyfin names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SegmentType {
+    #[default]
+    Unknown,
+    Commercial,
+    Preview,
+    Recap,
+    Outro,
+    Intro,
+}
+
+impl SegmentType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SegmentType::Unknown => "Unknown",
+            SegmentType::Commercial => "Commercial",
+            SegmentType::Preview => "Preview",
+            SegmentType::Recap => "Recap",
+            SegmentType::Outro => "Outro",
+            SegmentType::Intro => "Intro",
+        }
+    }
+}
+
+/// A chapter of the item's file.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChapterMarker {
+    pub start_ticks: i64,
+    pub name: String,
+}
+
+/// What the server knows about the item it asks for segments of.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentsParams {
+    pub kind: ItemKind,
+    #[serde(default)]
+    pub lookup: Lookup,
+    /// The file's duration, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_ticks: Option<i64>,
+    /// The file's chapters, by start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chapters: Vec<ChapterMarker>,
+}
+
+/// One segment of the item: a type and where it starts and ends.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentInfo {
+    #[serde(rename = "type")]
+    pub segment_type: SegmentType,
+    pub start_ticks: i64,
+    pub end_ticks: i64,
+}
+
+impl SegmentInfo {
+    /// A segment from `start` to `end` seconds.
+    pub fn from_seconds(segment_type: SegmentType, start: f64, end: f64) -> SegmentInfo {
+        SegmentInfo { segment_type, start_ticks: seconds_to_ticks(start), end_ticks: seconds_to_ticks(end) }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SegmentsResult {
+    pub segments: Vec<SegmentInfo>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn segments_use_upstream_type_names_and_ticks() {
+        let seg = SegmentInfo::from_seconds(SegmentType::Intro, 20.0, 50.5);
+        assert_eq!(
+            serde_json::to_value(&seg).unwrap(),
+            json!({ "type": "Intro", "startTicks": 200_000_000i64, "endTicks": 505_000_000i64 })
+        );
+        let back: SegmentsResult =
+            serde_json::from_value(json!({ "segments": [{ "type": "Outro", "startTicks": 1, "endTicks": 2 }] })).unwrap();
+        assert_eq!(back.segments[0].segment_type, SegmentType::Outro);
+        assert_eq!(serde_json::to_value(Capability::Segments).unwrap(), json!("segments"));
+        assert_eq!(seconds_to_ticks(1.5), 15_000_000);
+    }
+
+    #[test]
+    fn segments_params_omit_what_is_unknown() {
+        let p = SegmentsParams { kind: ItemKind::Movie, lookup: Lookup::default(), runtime_ticks: None, chapters: vec![] };
+        assert_eq!(serde_json::to_value(&p).unwrap(), json!({ "kind": "Movie", "lookup": { "name": "" } }));
+        let p: SegmentsParams = serde_json::from_value(json!({
+            "kind": "Episode", "runtimeTicks": 10, "chapters": [{ "startTicks": 0, "name": "Intro" }]
+        }))
+        .unwrap();
+        assert_eq!(p.chapters, [ChapterMarker { start_ticks: 0, name: "Intro".into() }]);
+    }
 
     #[test]
     fn item_metadata_omits_empty_fields() {
