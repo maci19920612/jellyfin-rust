@@ -246,3 +246,22 @@ async fn fresh_server_migration_stores_defaults() {
     assert_eq!(cfg["TrickplayOptions"]["Interval"], 10000);
     assert!(h.state.db.get_config("trickplay_options").await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn a_migration_interrupted_after_storing_the_settings_strips_the_blob_later() {
+    let h = TestHarness::new("tp_migrate_interrupted").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let db = &h.state.db;
+    // As a start that stopped after storing the typed settings: the blob still has its values.
+    let stored = jf_api::trickplay::TrickplayOptions { interval: 5000, ..Default::default() };
+    jf_api::trickplay::settings::save(db, &stored).await.unwrap();
+    let blob = json!({ "min_resume_pct": 7, "trickplay_image_interval": 5000, "trickplay_tile_width": 8 });
+    db.set_config("admin_config_json", &blob.to_string()).await.unwrap();
+
+    assert!(!jf_api::trickplay::settings::migrate_admin_config(db).await.unwrap());
+    let cfg = configuration(&h, &token).await;
+    assert_eq!(cfg["TrickplayOptions"]["Interval"], 5000);
+    let admin = &cfg["AdminConfig"];
+    assert_eq!(admin["min_resume_pct"], 7);
+    assert!(admin.get("trickplay_image_interval").is_none() && admin.get("trickplay_tile_width").is_none(), "{admin}");
+}

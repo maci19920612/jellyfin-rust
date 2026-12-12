@@ -328,18 +328,28 @@ fn library_from_admin_config(settings: &Value) -> LibraryTrickplay {
 
 /// Moves the trickplay values the dashboard saved in the old `AdminConfig` blob into the typed
 /// settings, once: when no typed options are stored yet. Each library's switches (the blob keys
-/// them by library name) go into its options, and the blob loses its trickplay values. Returns
-/// whether it ran.
+/// them by library name) go into its options, then the typed options are stored, and only then
+/// does the blob lose its trickplay values, so an interrupted start loses nothing (a later one
+/// strips what is left). Returns whether it moved them.
 pub async fn migrate_admin_config(db: &Db) -> Result<bool, sqlx::Error> {
-    if db.get_config(CONFIG_KEY).await?.is_some() {
-        return Ok(false);
-    }
     let raw = db.get_config(ADMIN_CONFIG_KEY).await?;
     let mut blob: Value = raw
         .as_deref()
         .and_then(|r| serde_json::from_str(r).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| Value::Object(Map::new()));
+    let moved = db.get_config(CONFIG_KEY).await?.is_none();
+    if moved {
+        move_admin_config(db, &blob, raw.is_some()).await?;
+    }
+    if strip_admin_trickplay(&mut blob) {
+        db.set_config(ADMIN_CONFIG_KEY, &blob.to_string()).await?;
+    }
+    Ok(moved)
+}
+
+/// Stores the typed options and each library's switches from the `AdminConfig` blob.
+async fn move_admin_config(db: &Db, blob: &Value, had_blob: bool) -> Result<(), sqlx::Error> {
     let options = options_from_admin_config(blob.as_object().expect("an object"));
 
     if let Some(per_library) = blob.get("library_settings").and_then(Value::as_object) {
@@ -365,15 +375,11 @@ pub async fn migrate_admin_config(db: &Db) -> Result<bool, sqlx::Error> {
             info!(library = %library.name, "moved the library's trickplay switches into its options");
         }
     }
-    if strip_admin_trickplay(&mut blob) {
-        db.set_config(ADMIN_CONFIG_KEY, &blob.to_string()).await?;
-    }
-    // Last, so an interrupted migration runs again.
     save(db, &options).await?;
-    if raw.is_some() {
+    if had_blob {
         info!("moved the dashboard's trickplay settings into the server's trickplay options");
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
