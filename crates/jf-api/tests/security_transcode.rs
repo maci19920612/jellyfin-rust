@@ -60,6 +60,12 @@ fn assert_busy(status: StatusCode, headers: &http::HeaderMap, body: &[u8], limit
     );
 }
 
+/// `GET /Videos/TranscodeLimits` as the user of `token`.
+async fn limits_of(h: &TestHarness, token: &str) -> (StatusCode, Value) {
+    h.json_req(Method::GET, "/Videos/TranscodeLimits", Some(token), None)
+        .await
+}
+
 /// Adds user `name` and signs them in.
 async fn add_user(h: &TestHarness, admin_tok: &str, name: &str) -> String {
     let (st, _) = h
@@ -164,11 +170,35 @@ async fn busy_returns_503_with_retry_after() {
         .unwrap();
     assert_eq!(held.status(), StatusCode::OK);
 
+    let (st, v) = limits_of(&h, &admin_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        v["Remuxes"],
+        json!({ "Running": 1, "MaxPerUser": 6, "Max": 1, "CanStart": false })
+    );
+    assert_eq!(
+        v["Transcodes"],
+        json!({ "Running": 0, "MaxPerUser": 3, "Max": 1, "CanStart": true })
+    );
+    assert!(v.get("LastRefusal").is_none(), "{v}");
+
     // Bob waits for a slot, then gets a clean 503.
     let started = Instant::now();
     let (st, headers, body) = h.send(get("/Videos/clip1/transcode.mp4", &bob_tok)).await;
     assert_busy(st, &headers, &body, "max_remuxes", "fMP4 remux");
     assert!(started.elapsed() < Duration::from_secs(5));
+    // His player, which only sees its stream fail, can ask why.
+    let (st, v) = limits_of(&h, &bob_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    let refusal = &v["LastRefusal"];
+    assert_eq!(refusal["Limit"], json!("max_remuxes"), "{v}");
+    assert_eq!((&refusal["Max"], &refusal["PerUser"]), (&json!(1), &json!(false)));
+    let ago = refusal["SecondsAgo"].as_f64().expect("SecondsAgo");
+    assert!((0.0..5.0).contains(&ago), "{ago}");
+    assert_eq!(v["Remuxes"]["Running"], json!(0));
+    assert!(limits_of(&h, &admin_tok).await.1.get("LastRefusal").is_none());
+    let (st, _) = h.json_req(Method::GET, "/Videos/TranscodeLimits", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // A remux holds no transcode slot: Bob's HLS session gets the only one, and keeps it while
     // its transcode waits for Bob's player.
@@ -180,6 +210,8 @@ async fn busy_returns_503_with_retry_after() {
         .send(get("/Videos/clip1/hls/adminsession1/main.m3u8", &admin_tok))
         .await;
     assert_busy(st, &headers, &body, "max_transcodes", "HLS");
+    let (_, v) = limits_of(&h, &admin_tok).await;
+    assert_eq!(v["LastRefusal"]["Limit"], json!("max_transcodes"), "{v}");
     // An fMP4 stream that encodes the video takes a transcode slot as well.
     let (st, headers, body) = h
         .send(get("/Videos/clip1/transcode.mp4?maxHeight=144", &admin_tok))

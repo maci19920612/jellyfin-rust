@@ -15,7 +15,7 @@ use jf_media::{
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
     shift_vtt_timestamps, HlsParams, SessionDenied, SessionRequester, TranscodeError,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::dto::{build_media_source, PlaybackInfoResponseDto, StreamTokenDto};
@@ -39,6 +39,7 @@ pub fn routes() -> Router<AppState> {
             get(hls_file),
         )
         .route("/Videos/ActiveEncodings", delete(stop_active_encoding))
+        .route("/Videos/TranscodeLimits", get(transcode_limits))
         .route(
             "/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
             get(get_subtitle),
@@ -476,6 +477,69 @@ async fn stop_active_encoding(
             .map_err(|_| ApiError::Forbidden)?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// One kind of stream (transcodes or remuxes) of `GET /Videos/TranscodeLimits`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct SlotUsageDto {
+    /// The caller's streams of this kind.
+    running: usize,
+    max_per_user: usize,
+    /// The server's limit for all users together.
+    max: usize,
+    /// Whether a new stream of this kind would get a slot at once.
+    can_start: bool,
+}
+
+impl From<jf_media::SlotUsage> for SlotUsageDto {
+    fn from(u: jf_media::SlotUsage) -> Self {
+        Self {
+            running: u.running,
+            max_per_user: u.max_per_user,
+            max: u.max,
+            can_start: u.can_start,
+        }
+    }
+}
+
+/// The last stream a limit refused the caller, in the last 10 minutes.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct RefusalDto {
+    /// The limit's setting, such as `max_transcodes_per_user`.
+    limit: &'static str,
+    /// The limit's value.
+    max: usize,
+    /// The caller's own limit, rather than the server's.
+    per_user: bool,
+    seconds_ago: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct TranscodeLimitsDto {
+    transcodes: SlotUsageDto,
+    remuxes: SlotUsageDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_refusal: Option<RefusalDto>,
+}
+
+/// The caller's transcodes and remuxes, the limits on them, and the last stream a limit
+/// refused them. A `<video>` element cannot read the `503` of a refused stream, so a player
+/// whose stream failed asks here why.
+async fn transcode_limits(auth: AuthUser, State(state): State<AppState>) -> Json<TranscodeLimitsDto> {
+    let usage = state.transcode.usage(&auth.user.id);
+    Json(TranscodeLimitsDto {
+        transcodes: usage.transcodes.into(),
+        remuxes: usage.remuxes.into(),
+        last_refusal: usage.last_refusal.map(|r| RefusalDto {
+            limit: r.limit.setting(),
+            max: r.limit.max,
+            per_user: r.limit.per_user,
+            seconds_ago: r.ago.as_secs_f64(),
+        }),
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]

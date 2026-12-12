@@ -17,8 +17,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::hwaccel::{self, HwAccel, HwDevices, HwFrames};
 use crate::limits::{
-    LimitReached, ReleaseOnDrop, SharedSlot, StreamKind, TranscodeLimits, TranscodeSlot,
-    TranscodeSlots,
+    LimitReached, Refusals, ReleaseOnDrop, SharedSlot, StreamKind, TranscodeLimits,
+    TranscodeSlot, TranscodeSlots, TranscodeUsage,
 };
 use crate::probe::ensure_ffmpeg_init;
 use crate::worker::{HlsJob, WorkerProcess, WorkerRequest};
@@ -281,6 +281,7 @@ pub struct TranscodeManager {
     limits: TranscodeLimits,
     slots: TranscodeSlots,
     remux_slots: TranscodeSlots,
+    refusals: Refusals,
     sessions: Arc<Mutex<HashMap<String, ActiveTranscode>>>,
 }
 
@@ -301,8 +302,35 @@ impl TranscodeManager {
             hwaccel_device: None,
             slots: TranscodeSlots::new(&limits, StreamKind::Transcode),
             remux_slots: TranscodeSlots::new(&limits, StreamKind::Remux),
+            refusals: Refusals::default(),
             limits,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Takes a slot of `kind` for `owner_user_id`, see [`Self::acquire_slot`] and
+    /// [`Self::acquire_remux_slot`]. A refusal is remembered for [`Self::usage`].
+    async fn take_slot(
+        &self,
+        owner_user_id: &str,
+        kind: StreamKind,
+    ) -> Result<TranscodeSlot, TranscodeError> {
+        let taken = match kind {
+            StreamKind::Transcode => self.acquire_slot(owner_user_id).await,
+            StreamKind::Remux => self.acquire_remux_slot(owner_user_id).await,
+        };
+        if let Err(TranscodeError::Busy(limit)) = &taken {
+            self.refusals.note(owner_user_id, *limit);
+        }
+        taken
+    }
+
+    /// What `user_id` runs, the limits on it, and the last stream a limit refused them.
+    pub fn usage(&self, user_id: &str) -> TranscodeUsage {
+        TranscodeUsage {
+            transcodes: self.slots.usage(user_id),
+            remuxes: self.remux_slots.usage(user_id),
+            last_refusal: self.refusals.last(user_id),
         }
     }
 
@@ -520,7 +548,7 @@ impl TranscodeManager {
         // Set when the session is stopped; the job below takes `cancel` itself.
         let stopped = cancel.clone();
         if let Some((slot, client_segment, segment_requested)) = new_job {
-            match self.acquire_slot(owner_user_id).await {
+            match self.take_slot(owner_user_id, StreamKind::Transcode).await {
                 Ok(taken) => slot.hold(taken),
                 Err(e) => {
                     failed.store(true, Ordering::SeqCst);
@@ -646,11 +674,12 @@ impl TranscodeManager {
         video_bitrate: Option<u32>,
         audio_stream_index: Option<usize>,
     ) -> Result<mpsc::Receiver<Result<Bytes, std::io::Error>>, TranscodeError> {
-        let slot = if fmp4_copies_video(copy_video, max_height, video_bitrate) {
-            self.acquire_remux_slot(owner_user_id).await?
+        let kind = if fmp4_copies_video(copy_video, max_height, video_bitrate) {
+            StreamKind::Remux
         } else {
-            self.acquire_slot(owner_user_id).await?
+            StreamKind::Transcode
         };
+        let slot = self.take_slot(owner_user_id, kind).await?;
         let in_path = input_path.to_path_buf();
         if let Some(exe) = crate::worker::worker_executable() {
             let request = WorkerRequest::Fmp4 {
@@ -2710,6 +2739,7 @@ pub(crate) fn run_hls_transcode_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::SlotUsage;
 
     #[test]
     fn builds_valid_master_playlist() {
@@ -3137,6 +3167,49 @@ mod tests {
 
         mgr.cleanup_all().await;
         drop((held, src));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn usage_reports_running_streams_limits_and_the_last_refusal() {
+        let dir = limits_test_dir("usage");
+        let clip = make_blocking_clip(&dir);
+        let limits = TranscodeLimits {
+            per_user: 2,
+            global: 3,
+            remux_per_user: 1,
+            remux_global: 5,
+            slot_wait: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mgr = TranscodeManager::with_limits(dir.join("t"), HwAccel::None, limits);
+        let idle = SlotUsage { running: 0, max_per_user: 2, max: 3, can_start: true };
+        let fresh = TranscodeUsage {
+            transcodes: idle,
+            remuxes: SlotUsage { running: 0, max_per_user: 1, max: 5, can_start: true },
+            last_refusal: None,
+        };
+        assert_eq!(mgr.usage("userA"), fresh);
+
+        let held = start_remux(&mgr, "userA", &clip).await.unwrap();
+        let usage = mgr.usage("userA");
+        assert_eq!(usage.transcodes, idle);
+        assert_eq!(
+            usage.remuxes,
+            SlotUsage { running: 1, max_per_user: 1, max: 5, can_start: false }
+        );
+        assert_eq!(usage.last_refusal, None);
+
+        let res = start_remux(&mgr, "userA", &clip).await;
+        assert!(matches!(res, Err(TranscodeError::Busy(_))), "got {res:?}");
+        let refusal = mgr.usage("userA").last_refusal.expect("the refusal is reported");
+        let remuxes = LimitReached { kind: StreamKind::Remux, per_user: true, max: 1 };
+        assert_eq!(refusal.limit, remuxes);
+        assert!(refusal.ago < Duration::from_secs(2), "{:?}", refusal.ago);
+        // Only to the user it refused.
+        assert_eq!(mgr.usage("userB"), fresh);
+
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

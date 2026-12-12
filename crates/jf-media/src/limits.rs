@@ -105,6 +105,83 @@ impl fmt::Display for LimitReached {
     }
 }
 
+/// How long the last refusal of a user is reported, see [`Refusals`].
+const REMEMBER_REFUSAL: Duration = Duration::from_secs(600);
+
+type RefusalTable = HashMap<String, (Instant, LimitReached)>;
+
+/// The streams of one kind a user runs, the limits on them, and whether there is room for one
+/// more right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotUsage {
+    /// The user's streams of this kind that hold a slot (or wait for a global one).
+    pub running: usize,
+    pub max_per_user: usize,
+    /// The server's limit for all users together.
+    pub max: usize,
+    /// Whether a new stream of this kind would get a slot at once.
+    pub can_start: bool,
+}
+
+/// A user's transcodes and remuxes, and the last stream a limit refused them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TranscodeUsage {
+    pub transcodes: SlotUsage,
+    pub remuxes: SlotUsage,
+    /// The latest refusal of the last 10 minutes.
+    pub last_refusal: Option<Refusal>,
+}
+
+/// A stream a limit refused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Refusal {
+    pub limit: LimitReached,
+    /// How long ago.
+    pub ago: Duration,
+}
+
+/// The last refusal of each user, so a player that only saw its stream fail can ask why (a
+/// `<video>` element cannot read a `503`). Refusals are reported for [`REMEMBER_REFUSAL`];
+/// older ones are dropped whenever another is added, so the table holds at most one entry per
+/// user who was refused in that time.
+#[derive(Clone)]
+pub(crate) struct Refusals {
+    table: Arc<Mutex<RefusalTable>>,
+    keep: Duration,
+}
+
+impl Default for Refusals {
+    fn default() -> Self {
+        Self::keeping(REMEMBER_REFUSAL)
+    }
+}
+
+impl Refusals {
+    fn keeping(keep: Duration) -> Self {
+        Self {
+            table: Arc::default(),
+            keep,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RefusalTable> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn note(&self, user_id: &str, limit: LimitReached) {
+        let mut table = self.lock();
+        table.retain(|_, (at, _)| at.elapsed() < self.keep);
+        table.insert(user_id.to_string(), (Instant::now(), limit));
+    }
+
+    pub(crate) fn last(&self, user_id: &str) -> Option<Refusal> {
+        let table = self.lock();
+        let (at, limit) = table.get(user_id)?;
+        let ago = at.elapsed();
+        (ago < self.keep).then_some(Refusal { limit: *limit, ago })
+    }
+}
+
 /// The global and per-user permits of one running transcode. Dropping it frees both.
 #[derive(Debug)]
 pub(crate) struct TranscodeSlot {
@@ -185,6 +262,22 @@ impl TranscodeSlots {
         })
     }
 
+    /// What `user_id` runs of this kind of stream. Looks the user up without adding them.
+    pub(crate) fn usage(&self, user_id: &str) -> SlotUsage {
+        let available = self
+            .users
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(user_id)
+            .map_or(self.per_user, |sem| sem.available_permits());
+        SlotUsage {
+            running: self.per_user.saturating_sub(available),
+            max_per_user: self.per_user,
+            max: self.max_global,
+            can_start: available > 0 && self.global.available_permits() > 0,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn in_use(&self, user_id: &str) -> usize {
         self.per_user - self.user_semaphore(user_id).available_permits()
@@ -243,6 +336,28 @@ mod tests {
         let limits = TranscodeLimits::default();
         assert_eq!((limits.per_user, limits.global), (3, 4));
         assert_eq!((limits.remux_per_user, limits.remux_global), (6, 16));
+    }
+
+    #[test]
+    fn a_refusal_is_reported_to_its_user_for_a_while() {
+        let refusals = Refusals::keeping(Duration::from_millis(200));
+        let limit = LimitReached {
+            kind: StreamKind::Remux,
+            per_user: true,
+            max: 6,
+        };
+        refusals.note("userA", limit);
+        let reported = refusals.last("userA").expect("userA's refusal");
+        assert_eq!(reported.limit, limit);
+        assert!(reported.ago < Duration::from_millis(200));
+        assert_eq!(refusals.last("userB"), None);
+
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(refusals.last("userA"), None);
+        // Old entries go when another one is added.
+        refusals.note("userB", limit);
+        assert_eq!(refusals.lock().len(), 1);
+        assert!(refusals.last("userB").is_some());
     }
 
     #[test]
