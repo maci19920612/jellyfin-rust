@@ -3325,6 +3325,15 @@ button,
   cursor: default;
 }
 
+/* Library editor: media segments */
+.jf-segments-toggle {
+  margin: 4px 0 12px;
+}
+
+.jf-segment-pattern {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 /* Detail page: links to other sites */
 .jf-detail-links {
   display: flex;
