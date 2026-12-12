@@ -753,6 +753,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let seek_generation = use_state(|| 0u64);
     let current_time = use_state(|| *base_offset);
     let scrubbing_time = use_state(|| Option::<f64>::None);
+    // Trickplay preview: the sheets to use, and the position (0–1) under a mouse or pen.
+    let trickplay = use_state(|| crate::trickplay::for_item(&props.item, crate::trickplay::screen_device_px()));
+    let scrub_hover = use_state(|| Option::<f64>::None);
+    let scrub_row_ref = use_node_ref();
     let duration_secs = use_state(|| {
         props
             .item
@@ -1337,6 +1341,26 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    // Touch shows the preview only while dragging, which `scrubbing_time` follows.
+    let on_scrub_hover = {
+        let scrub_hover = scrub_hover.clone();
+        Callback::from(move |e: PointerEvent| {
+            if e.pointer_type() == "touch" {
+                return;
+            }
+            let over_scrubber = e
+                .target_dyn_into::<HtmlInputElement>()
+                .filter(|input| input.class_name().split_whitespace().any(|c| c == "jf-scrubber"));
+            scrub_hover.set(over_scrubber.map(|input| {
+                crate::trickplay::frac_at(f64::from(e.offset_x()), f64::from(input.offset_width()))
+            }));
+        })
+    };
+    let on_scrub_leave = {
+        let scrub_hover = scrub_hover.clone();
+        Callback::from(move |_: PointerEvent| scrub_hover.set(None))
+    };
+
     let on_scrubber_blur = {
         let scrubbing_time = scrubbing_time.clone();
         Callback::from(move |_| {
@@ -1748,6 +1772,26 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
     let remaining = (*duration_secs - displayed_time).max(0.0);
+    let trickplay_html = match (*trickplay).as_ref() {
+        Some(tp) => {
+            let duration = duration_secs.max(1.0);
+            let preview = (*scrubbing_time)
+                .map(|secs| (secs, secs / duration))
+                .or_else(|| (*scrub_hover).map(|frac| (frac * duration, frac)));
+            let token = props.auth.image_token.as_deref();
+            let bubble = preview.map(|(secs, frac)| {
+                let layout = crate::trickplay::measure(&scrub_row_ref);
+                crate::trickplay::bubble(tp, secs, frac, format_hms(secs), layout, token)
+            });
+            html! {
+                <>
+                    { bubble.unwrap_or_default() }
+                    { crate::trickplay::preload(tp, *current_time, token) }
+                </>
+            }
+        }
+        None => html! {},
+    };
     let ends_at = format_ends_at(remaining);
     let video_key = format!("{}:{}", stream_url.as_deref().unwrap_or(""), *seek_generation);
     let osd_cls = if *osd_visible { "" } else { "jf-osd-hidden" };
@@ -2681,7 +2725,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     move |_| osd_hovered.set(false)
                 })}
             >
-                <div class="jf-scrubber-row">
+                <div class="jf-scrubber-row" ref={scrub_row_ref.clone()} onpointermove={on_scrub_hover} onpointerleave={on_scrub_leave}>
                     <span class="jf-time-label">{format_hms(displayed_time)}</span>
                     <input
                         type="range"
@@ -2699,6 +2743,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         onblur={on_scrubber_blur}
                     />
                     <span class="jf-time-label right">{format!("-{}", format_hms(remaining))}</span>
+                    {trickplay_html}
                 </div>
                 <div class="jf-controls-row">
                     <div class="jf-controls-group jf-controls-primary">

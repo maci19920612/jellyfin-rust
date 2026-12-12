@@ -12,6 +12,7 @@ mod player;
 mod plugins_page;
 mod router;
 mod settings;
+mod trickplay;
 mod trickplay_settings;
 
 fn main() {

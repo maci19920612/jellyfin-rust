@@ -3644,3 +3644,41 @@ button.jf-cast-card:focus-visible {
   gap: 8px;
   margin-top: 14px;
 }
+
+/* Trickplay preview over the seek bar (src/trickplay.rs): a bubble of its own, placed over the
+   scrubber's thumb; the scrubber itself is unchanged. */
+.jf-scrubber-row {
+  position: relative;
+}
+
+.jf-trickplay-bubble {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 6px;
+  background: rgba(16, 16, 16, 0.92);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+  z-index: 5;
+}
+
+.jf-trickplay-frame {
+  border-radius: 3px;
+  background-color: #000;
+  background-repeat: no-repeat;
+}
+
+.jf-trickplay-time {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+}
+
+.jf-trickplay-preload {
+  display: none;
+}

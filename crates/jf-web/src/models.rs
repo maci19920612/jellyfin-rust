@@ -329,6 +329,9 @@ pub struct BaseItemDto {
     pub tags: Vec<String>,
     #[serde(default)]
     pub is_missing: bool,
+    /// The video's trickplay sheets: `{mediaSourceId: {width: info}}`.
+    #[serde(default)]
+    pub trickplay: Option<HashMap<String, HashMap<String, TrickplayInfoDto>>>,
 }
 
 /// Whether the item has a file to play: missing-episode placeholders (`LocationType: Virtual`,
@@ -871,4 +874,18 @@ mod tests {
         assert!((ep.progress_pct() - 25.0).abs() < 0.01);
         assert_eq!(ep.runtime_minutes_label().as_deref(), Some("1h 0m"));
     }
+}
+
+/// One width of a video's trickplay sheets (`BaseItemDto.Trickplay`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct TrickplayInfoDto {
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub thumbnail_count: u32,
+    /// Milliseconds between two frames.
+    pub interval: u32,
+    pub bandwidth: u32,
 }
