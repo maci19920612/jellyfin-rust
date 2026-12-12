@@ -160,8 +160,8 @@ Rust version.
    ```
 
 2. Restart the server. Its log lists the plugin (`discovered plugin plugin=Example (Python)`).
-3. Open **Dashboard → Plugins**: *Example (Python)* is *Active*. Open **Settings**, change the
-   greeting and save.
+3. Open **Dashboard → Plugins**: *Example (Python)* is *Disabled*, as every new plugin is. Press
+   **Enable**, then open **Settings**, change the greeting and save.
 4. In **Dashboard → Libraries**, edit a movie library. Under **Metadata downloaders** the plugin is
    listed after TheMovieDb; move it to the top (or turn TheMovieDb off).
 5. Add a movie file named `Example Movie (2008).mkv` to the library, scan it, and open it: the
