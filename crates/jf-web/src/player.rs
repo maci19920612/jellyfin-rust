@@ -2731,7 +2731,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         style={format!(
                             "--jf-range-frac:{:.5};--jf-range-loaded:{};",
                             (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0),
-                            loaded_gradient_css(loaded_for(&loaded, *seek_generation))
+                            loaded_gradient_css(loaded_for(&loaded, *seek_generation, cast_device.is_some()))
                         )}
                         oninput={on_scrubber_input}
                         onchange={on_scrubber_change}

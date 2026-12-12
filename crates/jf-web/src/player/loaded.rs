@@ -93,9 +93,10 @@ pub(super) struct LoadedBar {
 }
 
 /// The fractions to draw for the current seek `generation`: none of an element whose stream a
-/// seek, a quality or an audio change has replaced, whatever order its events arrived in.
-pub(super) fn loaded_for(bar: &LoadedBar, generation: u64) -> &[(f64, f64)] {
-    if bar.generation == generation { &bar.fracs } else { &[] }
+/// seek, a quality or an audio change has replaced, whatever order its events arrived in, and
+/// none while casting, when the local element is paused and says nothing about the receiver.
+pub(super) fn loaded_for(bar: &LoadedBar, generation: u64, casting: bool) -> &[(f64, f64)] {
+    if bar.generation == generation && !casting { &bar.fracs } else { &[] }
 }
 
 /// The element's buffered ranges; a range whose bounds can't be read is left out.
@@ -207,8 +208,15 @@ mod tests {
     #[test]
     fn ranges_of_an_older_generation_are_not_drawn() {
         let bar = LoadedBar { generation: 3, fracs: vec![(0.1, 0.2)] };
-        assert_eq!(loaded_for(&bar, 3), &[(0.1, 0.2)]);
-        assert!(loaded_for(&bar, 4).is_empty());
-        assert!(loaded_for(&LoadedBar::default(), 1).is_empty());
+        assert_eq!(loaded_for(&bar, 3, false), &[(0.1, 0.2)]);
+        assert!(loaded_for(&bar, 4, false).is_empty());
+        assert!(loaded_for(&LoadedBar::default(), 1, false).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_drawn_while_casting() {
+        // The local element is paused; its ranges say nothing about the receiver.
+        let bar = LoadedBar { generation: 3, fracs: vec![(0.1, 0.2)] };
+        assert!(loaded_for(&bar, 3, true).is_empty());
     }
 }
