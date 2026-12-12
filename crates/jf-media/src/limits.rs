@@ -12,10 +12,15 @@ use crate::transcode::TranscodeError;
 
 #[derive(Debug, Clone)]
 pub struct TranscodeLimits {
-    /// Most transcodes (HLS and fMP4) one user may run at once.
+    /// Most transcodes (HLS, and fMP4 that encodes the video again) one user may run at once.
     pub per_user: usize,
     /// Most transcodes the server runs at once.
     pub global: usize,
+    /// Most remuxes (fMP4 streams that copy the video and convert only the audio) one user
+    /// may run at once. Remuxes have slots of their own and never take a transcode slot.
+    pub remux_per_user: usize,
+    /// Most remuxes the server runs at once.
+    pub remux_global: usize,
     /// How long a new transcode waits for a free slot before it is refused as busy.
     pub slot_wait: Duration,
     /// HLS sessions not accessed for this long are stopped.
@@ -33,6 +38,8 @@ impl Default for TranscodeLimits {
         Self {
             per_user: 2,
             global: 4,
+            remux_per_user: 6,
+            remux_global: 16,
             slot_wait: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
             reap_interval: Duration::from_secs(30),
@@ -47,6 +54,8 @@ impl Default for TranscodeLimits {
 pub enum StreamKind {
     /// A stream whose video is encoded again.
     Transcode,
+    /// An fMP4 stream whose video is copied as it is; only the audio is converted.
+    Remux,
 }
 
 /// The limit that refused a new stream: it waited `slot_wait` for a slot in vain.
@@ -65,6 +74,8 @@ impl LimitReached {
         match (self.kind, self.per_user) {
             (StreamKind::Transcode, true) => "max_transcodes_per_user",
             (StreamKind::Transcode, false) => "max_transcodes",
+            (StreamKind::Remux, true) => "max_remuxes_per_user",
+            (StreamKind::Remux, false) => "max_remuxes",
         }
     }
 }
@@ -73,13 +84,15 @@ impl fmt::Display for LimitReached {
     /// For example "this user is already running 3 transcodes (max_transcodes_per_user)".
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let who = if self.per_user { "this user" } else { "the server" };
-        let what = match self.kind {
-            StreamKind::Transcode => "transcode",
+        let what = match (self.kind, self.max == 1) {
+            (StreamKind::Transcode, true) => "transcode",
+            (StreamKind::Transcode, false) => "transcodes",
+            (StreamKind::Remux, true) => "remux",
+            (StreamKind::Remux, false) => "remuxes",
         };
-        let plural = if self.max == 1 { "" } else { "s" };
         write!(
             f,
-            "{who} is already running {} {what}{plural} ({})",
+            "{who} is already running {} {what} ({})",
             self.max,
             self.setting()
         )
@@ -93,7 +106,7 @@ pub(crate) struct TranscodeSlot {
     _user: OwnedSemaphorePermit,
 }
 
-/// Hands out transcode slots: a global semaphore plus one semaphore per user.
+/// Hands out the slots of one kind of stream: a global semaphore plus one semaphore per user.
 #[derive(Clone)]
 pub(crate) struct TranscodeSlots {
     kind: StreamKind,
@@ -104,12 +117,17 @@ pub(crate) struct TranscodeSlots {
 }
 
 impl TranscodeSlots {
-    pub(crate) fn new(limits: &TranscodeLimits) -> Self {
+    /// The slots `limits` sets for streams of `kind`.
+    pub(crate) fn new(limits: &TranscodeLimits, kind: StreamKind) -> Self {
+        let (per_user, global) = match kind {
+            StreamKind::Transcode => (limits.per_user, limits.global),
+            StreamKind::Remux => (limits.remux_per_user, limits.remux_global),
+        };
         Self {
-            kind: StreamKind::Transcode,
-            per_user: limits.per_user,
-            max_global: limits.global,
-            global: Arc::new(Semaphore::new(limits.global)),
+            kind,
+            per_user,
+            max_global: global,
+            global: Arc::new(Semaphore::new(global)),
             users: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -223,6 +241,17 @@ mod tests {
         };
         assert_eq!(limit(true, 3).setting(), "max_transcodes_per_user");
         assert_eq!(limit(false, 4).setting(), "max_transcodes");
+        let remux = |per_user, max| LimitReached {
+            kind: StreamKind::Remux,
+            per_user,
+            max,
+        };
+        assert_eq!(remux(true, 6).setting(), "max_remuxes_per_user");
+        assert_eq!(remux(false, 16).setting(), "max_remuxes");
+        assert_eq!(
+            remux(true, 6).to_string(),
+            "this user is already running 6 remuxes (max_remuxes_per_user)"
+        );
         assert_eq!(
             limit(true, 3).to_string(),
             "this user is already running 3 transcodes (max_transcodes_per_user)"

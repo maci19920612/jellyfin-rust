@@ -403,8 +403,11 @@ async fn worker_crash_fails_job_not_process() {
     use_worker();
     let dir = test_dir("crash");
     let clip = make_clip(&dir, 3);
+    // One slot of each kind: the remuxes below take the remux slot, the HLS session the
+    // transcode slot.
     let limits = TranscodeLimits {
         per_user: 1,
+        remux_per_user: 1,
         slot_wait: Duration::from_millis(200),
         ..Default::default()
     };

@@ -13,15 +13,16 @@ use tower::ServiceExt;
 
 use common::{ffmpeg_bin, mk_item_row, ScratchDir, TestHarness};
 
-/// Writes a 4 s H.264 + AAC clip with a keyframe on every frame. Remuxed to fMP4 that is one
+/// Writes a 20 s H.264 + AAC clip with a keyframe on every frame. Remuxed to fMP4 that is one
 /// fragment per frame, more than the stream channel buffers, so a stream nobody reads keeps
-/// its transcode slot.
+/// its slot. An HLS transcode of it with `max_ahead_segments: 1` stops after two of its five
+/// segments to wait for the player, so it keeps its slot too.
 fn make_blocking_clip(path: &std::path::Path) {
     let status = std::process::Command::new(ffmpeg_bin())
         .args([
             "-y", "-loglevel", "error",
-            "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240:rate=25",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-f", "lavfi", "-i", "testsrc=duration=20:size=320x240:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "1",
             "-c:a", "aac", "-shortest",
         ])
@@ -64,6 +65,8 @@ async fn busy_returns_503_with_retry_after() {
     let mut h = TestHarness::new("transcode_busy").await;
     h.state = h.state.clone().with_transcode_limits(TranscodeLimits {
         global: 1,
+        remux_global: 1,
+        max_ahead_segments: 1,
         slot_wait: Duration::from_millis(200),
         ..Default::default()
     });
@@ -107,7 +110,8 @@ async fn busy_returns_503_with_retry_after() {
     item.media_streams_json = serde_json::to_string(&probed.streams).unwrap();
     h.state.db.upsert_item(&item).await.unwrap();
 
-    // The admin takes the only slot and keeps the stream open without reading it.
+    // The admin takes the only remux slot (the clip's H.264 is copied) and keeps the stream
+    // open without reading it.
     let held = h
         .app
         .clone()
@@ -119,18 +123,30 @@ async fn busy_returns_503_with_retry_after() {
     // Bob waits for a slot, then gets a clean 503.
     let started = Instant::now();
     let (st, headers, body) = h.send(get("/Videos/clip1/transcode.mp4", &bob_tok)).await;
-    assert_busy(st, &headers, &body, "max_transcodes", "fMP4");
+    assert_busy(st, &headers, &body, "max_remuxes", "fMP4 remux");
     assert!(started.elapsed() < Duration::from_secs(5));
 
-    let (st, headers, body) = h
+    // A remux holds no transcode slot: Bob's HLS session gets the only one, and keeps it while
+    // its transcode waits for Bob's player.
+    let (st, _, _) = h
         .send(get("/Videos/clip1/hls/bobsession1/main.m3u8", &bob_tok))
         .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, headers, body) = h
+        .send(get("/Videos/clip1/hls/adminsession1/main.m3u8", &admin_tok))
+        .await;
     assert_busy(st, &headers, &body, "max_transcodes", "HLS");
+    // An fMP4 stream that encodes the video takes a transcode slot as well.
+    let (st, headers, body) = h
+        .send(get("/Videos/clip1/transcode.mp4?maxHeight=144", &admin_tok))
+        .await;
+    assert_busy(st, &headers, &body, "max_transcodes", "fMP4 transcode");
 
     // Direct play is not a transcode and is not limited.
     let (st, _, _) = h.send(get("/Videos/clip1/stream", &bob_tok)).await;
     assert_eq!(st, StatusCode::OK);
 
+    h.state.transcode.cleanup_all().await;
     drop(held);
 }
 
