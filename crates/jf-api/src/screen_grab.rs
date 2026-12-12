@@ -141,7 +141,7 @@ pub async fn migrate(state: &AppState) -> Option<usize> {
             };
             let video = item.path.as_deref().and_then(|p| state.resolve_media_file(p).ok());
             if let Some(video) = video.filter(|v| v.is_file()) {
-                if jf_media::extract_thumbnail_jpeg(&video, &path).await {
+                if jf_media::extract_thumbnail_jpeg_in_background(&video, &path).await {
                     redone += 1;
                 }
             }

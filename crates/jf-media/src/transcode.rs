@@ -760,8 +760,26 @@ pub fn build_master_playlist_with_codecs(
     )
 }
 
+/// The video's thumbnail (see [`crate::screen_grab`]) written to `output_path`, in one of the
+/// image jobs' slots. False when there is none.
 pub async fn extract_thumbnail_jpeg(media_path: &Path, output_path: &Path) -> bool {
-    let _permit = match image_job_semaphore().clone().acquire_owned().await {
+    grab_in_slot(image_job_semaphore(), media_path, output_path).await
+}
+
+/// One grab at a time for background work (taking old thumbnails again), outside the image jobs'
+/// slots, so resizes and grabs for the pages people look at never wait behind it.
+fn background_grab_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(1)))
+}
+
+/// [`extract_thumbnail_jpeg`] for background work, in a slot of its own.
+pub async fn extract_thumbnail_jpeg_in_background(media_path: &Path, output_path: &Path) -> bool {
+    grab_in_slot(background_grab_semaphore(), media_path, output_path).await
+}
+
+async fn grab_in_slot(slots: &Arc<Semaphore>, media_path: &Path, output_path: &Path) -> bool {
+    let _permit = match slots.clone().acquire_owned().await {
         Ok(p) => p,
         Err(_) => return false,
     };
@@ -2582,6 +2600,18 @@ pub(crate) fn run_hls_transcode_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_grabs_do_not_wait_for_the_image_job_slots() {
+        let _held = image_job_semaphore().clone().acquire_many_owned(2).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-bg-grab-{}", uuid::Uuid::new_v4().simple()));
+        let done = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            extract_thumbnail_jpeg_in_background(&dir.join("missing.mkv"), &dir.join("x.jpg")),
+        )
+        .await;
+        assert_eq!(done, Ok(false));
+    }
 
     #[test]
     fn builds_valid_master_playlist() {
