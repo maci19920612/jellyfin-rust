@@ -25,6 +25,10 @@ impl PluginSource {
     }
 }
 
+/// The status a plugin gets when the server first finds it, or finds it again after it was
+/// missing, wherever it is installed: it does not run until an admin enables it.
+const NEW_PLUGIN_STATUS: &str = "Disabled";
+
 /// A plugin folder with a readable manifest.
 #[derive(Debug, Clone)]
 pub struct DiscoveredPlugin {
@@ -126,7 +130,7 @@ fn check_entry(dir: &Path, entry: &str) -> Option<String> {
     None
 }
 
-/// Records `found` in the database: new plugins start `Active`, known ones keep their status
+/// Records `found` in the database: new plugins start `Disabled`, known ones keep their status
 /// and settings, plugins with problems become `Malfunctioned` with the problems as their error,
 /// a `Malfunctioned` plugin without problems is given another try, and plugins no longer on
 /// disk become `NotFound`.
@@ -139,7 +143,7 @@ pub async fn sync_registry(db: &Db, found: &[DiscoveredPlugin]) -> anyhow::Resul
             name: m.name.clone(),
             version: m.version.clone(),
             description: m.description.clone(),
-            status: "Active".into(),
+            status: NEW_PLUGIN_STATUS.into(),
             entry_path: Some(plugin.entry_path().to_string_lossy().into_owned()),
             config_json: "{}".into(),
             manifest_json: serde_json::to_string(m)?,
@@ -287,6 +291,57 @@ mod tests {
         sync_registry(&db, &discover(None, &user)).await.unwrap();
         let row = db.get_plugin(ID).await.unwrap().unwrap();
         assert_eq!((row.status.as_str(), row.last_error), ("Active", None));
+    }
+
+    #[tokio::test]
+    async fn new_plugins_start_disabled_wherever_they_come_from() {
+        const USER_ID: &str = "0f7c1e52-3b4a-4c55-9a6e-2d8b7f1e0a93";
+        let db = jf_db::connect_in_memory().await.unwrap();
+        let (bundled, user) = (temp_dir("default-bundled"), temp_dir("default-user"));
+        write_plugin(&bundled, "shipped", &manifest(ID, 1));
+        write_plugin(&user, "installed", &manifest(USER_ID, 1));
+        sync_registry(&db, &discover(Some(&bundled), &user)).await.unwrap();
+        let shipped = db.get_plugin(ID).await.unwrap().unwrap();
+        assert_eq!((shipped.source.as_str(), shipped.status.as_str()), ("bundled", "Disabled"));
+        let installed = db.get_plugin(USER_ID).await.unwrap().unwrap();
+        assert_eq!((installed.source.as_str(), installed.status.as_str()), ("user", "Disabled"));
+    }
+
+    #[tokio::test]
+    async fn an_enabled_bundled_plugin_stays_enabled() {
+        let db = jf_db::connect_in_memory().await.unwrap();
+        let (bundled, user) = (temp_dir("kept-bundled"), temp_dir("kept-user"));
+        write_plugin(&bundled, "shipped", &manifest(ID, 1));
+        sync_registry(&db, &discover(Some(&bundled), &user)).await.unwrap();
+        assert!(db.set_plugin_status(ID, "Active").await.unwrap());
+        sync_registry(&db, &discover(Some(&bundled), &user)).await.unwrap();
+        assert_eq!(db.get_plugin(ID).await.unwrap().unwrap().status, "Active");
+    }
+
+    #[tokio::test]
+    async fn a_returning_bundled_plugin_does_not_start_by_itself() {
+        let db = jf_db::connect_in_memory().await.unwrap();
+        let (bundled, user) = (temp_dir("back-bundled"), temp_dir("back-user"));
+        write_plugin(&bundled, "shipped", &manifest(ID, 1));
+        sync_registry(&db, &discover(Some(&bundled), &user)).await.unwrap();
+        sync_registry(&db, &discover(None, &user)).await.unwrap();
+        assert_eq!(db.get_plugin(ID).await.unwrap().unwrap().status, "NotFound");
+        sync_registry(&db, &discover(Some(&bundled), &user)).await.unwrap();
+        assert_eq!(db.get_plugin(ID).await.unwrap().unwrap().status, "Disabled");
+    }
+
+    #[tokio::test]
+    async fn a_returning_installed_plugin_does_not_start_by_itself() {
+        let db = jf_db::connect_in_memory().await.unwrap();
+        let user = temp_dir("back-installed");
+        let dir = write_plugin(&user, "example", &manifest(ID, 1));
+        sync_registry(&db, &discover(None, &user)).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        sync_registry(&db, &discover(None, &user)).await.unwrap();
+        assert_eq!(db.get_plugin(ID).await.unwrap().unwrap().status, "NotFound");
+        write_plugin(&user, "example", &manifest(ID, 1));
+        sync_registry(&db, &discover(None, &user)).await.unwrap();
+        assert_eq!(db.get_plugin(ID).await.unwrap().unwrap().status, "Disabled");
     }
 
     #[tokio::test]

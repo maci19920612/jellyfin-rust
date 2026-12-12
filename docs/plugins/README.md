@@ -38,7 +38,7 @@ jellyfin-rust is not a .NET program and cannot load them. Copying a Jellyfin plu
 
 | Jellyfin plugin | In jellyfin-rust |
 | --- | --- |
-| TheTVDB | Rewritten as a jellyfin-rust plugin and shipped with the server ([`plugins/tvdb`](../../plugins/tvdb)). It needs your own TheTVDB API key. |
+| TheTVDB | Rewritten as a jellyfin-rust plugin ([`plugins/tvdb`](../../plugins/tvdb)); not installed by default. It needs your own TheTVDB API key. |
 | TMDb | Built into the server (`--tmdb-api-key`); not a plugin. |
 | Jellyfin Enhanced | Not available. It changes the web client and adds server endpoints, which plugins cannot do. |
 | Intro Skipper | Not available. It analyses the audio and video of media files, which plugins cannot read. |
@@ -53,12 +53,25 @@ jellyfin-rust is not a .NET program and cannot load them. Copying a Jellyfin plu
    `/path/to/appData/plugins/<name>/` (`/config/plugins/<name>/` in the Docker image).
 3. Make sure the entry is executable: `chmod +x /path/to/appData/plugins/<name>/<entry>`.
 4. Restart the server. Plugins are found when the server starts.
-5. Open **Dashboard → Plugins**. The plugin should be listed as *Active*, or *Not configured* if it
-   needs settings first (for example an API key): open **Settings**, fill them in and save.
+5. Open **Dashboard → Plugins** and press **Enable** on the plugin's card. A new plugin is listed
+   as *Disabled*: it does not run or reach the network until an admin turns it on. Once enabled it
+   starts right away; no restart is needed.
+6. If the card then shows *Not configured* (for example an API key is missing), open **Settings**,
+   fill them in and save. Enable the plugin before you enter an API key: only a running plugin can
+   check the key before it is saved.
 
-**Bundled plugins** ship with the server and live in a read-only directory: `<server exe
-dir>/plugins` by default, `/usr/lib/jellyfin-rust/plugins` in the Docker image, or wherever
-`--bundled-plugins-dir` / `JF_BUNDLED_PLUGINS_DIR` points. They cannot be uninstalled, only
+The server remembers the choice: an enabled plugin stays enabled across restarts and updates, and
+**Disable** turns it off again. Without the web UI, an admin's access token or an API key
+(**Dashboard → API Keys**) can do the same; `GET /Plugins` lists each plugin's `Id` and `Version`:
+
+```sh
+curl -X POST -H "X-Emby-Token: <API key>" http://<server>:8096/Plugins/<Id>/<Version>/Enable
+```
+
+**Bundled plugins** live in a read-only directory that comes with the server: `<server exe
+dir>/plugins` when it exists, or wherever `--bundled-plugins-dir` / `JF_BUNDLED_PLUGINS_DIR`
+points. The Docker image and `start.sh` ship none; the option is for packaging a server together
+with plugins. Bundled plugins start *Disabled* like any other, and cannot be uninstalled, only
 disabled. To update one, install the newer version into `appData/plugins`: when both directories
 hold a plugin with the same `id`, the copy in `appData/plugins` is used.
 
@@ -70,9 +83,9 @@ Dashboard → Plugins lists every plugin with its status:
 | --- | --- |
 | Active | Running and ready. |
 | Not configured | Running, but the plugin says it cannot work yet; its message says why (for example "API key missing"). Open Settings. |
-| Disabled | Turned off by an admin. Its settings are kept. |
+| Disabled | Turned off by an admin, or a new plugin nobody has enabled yet. Its settings are kept. Press Enable to start it. |
 | Malfunctioned | Its manifest is invalid, it could not be started, or it crashed three times within ten minutes. The card shows the reason and the plugin's last output. Fix the cause and press Enable. |
-| Missing | It was installed before, but its folder is gone. Its settings are kept in case it comes back. |
+| Missing | It was installed before, but its folder is gone. Its settings are kept in case it comes back; it then starts *Disabled* again. |
 
 - **Settings** opens a form built from the plugin's manifest. Secret settings (API keys, PINs) are
   never sent back to the browser: the form only shows whether one is set. Leave the field empty to

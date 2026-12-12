@@ -66,7 +66,7 @@ docker compose up -d
 - `/config` is mounted read-write (`${JF_APP_DATA_DIR:-./app_data}`).
 - `/media` is mounted writable (`${JF_MEDIA_DIR:-~/Downloads}:/media`) so that deleting an item can delete its files. The server writes nothing else there; add `:ro` to keep it read-only if you never delete from jellyfin-rust (deletes then fail with an error). For deletes to work, the container's user (`uid=1000`) needs write access to the media files and their folders.
 - The container runs as non-root user `jellyfin` (`uid=1000`, `gid=1000`) with a built-in `/health` healthcheck.
-- The image bundles the TheTVDB plugin in `/usr/lib/jellyfin-rust/plugins` (`JF_BUNDLED_PLUGINS_DIR`); it stays *Not configured* until you enter your own TheTVDB API key under **Dashboard → Plugins**.
+- The image ships no plugins. To add TheTVDB, run `docker build --target plugin-tvdb --output type=local,dest=./app_data/plugins .` (it writes `app_data/plugins/tvdb`) and `docker compose restart`. A new plugin starts **disabled** and contacts nothing until you turn it on: open **Dashboard → Plugins**, press **Enable** on its card, then open **Settings** and enter your own TheTVDB API key (see [plugins/tvdb](plugins/tvdb/README.md)).
 - For Linux Intel/AMD hardware transcoding, set `JF_HWACCEL=vaapi` (or `qsv` for Intel Quick Sync), uncomment the `/dev/dri:/dev/dri` device mapping and the `group_add` entry in `docker-compose.yml`, and set `JF_RENDER_GID` to the id of the host group that owns `/dev/dri/renderD*` (`getent group render | cut -d: -f3`). On a machine with more than one GPU, pick one with `JF_HWACCEL_DEVICE`. See *Hardware transcoding* below.
 
 To stop the container:
@@ -85,11 +85,13 @@ docker compose down
 # release-v12.4/docker-compose.yml           this docker-compose.yml without its build: section
 ```
 
-The version and image name come from the `image:` line in `docker-compose.yml`. Rebuilding replaces only those three files. On the host, run `./import-and-start.sh --media /path/to/your/media` from the copied folder; `--help` lists the options. It keeps `app_data` next to itself unless you pass `--app-data`. Building for another platform runs under emulation and takes noticeably longer.
+The version and image name come from the `image:` line in `docker-compose.yml`. Rebuilding replaces only those three files (and `plugins/<name>` for each `--plugin`). On the host, run `./import-and-start.sh --media /path/to/your/media` from the copied folder; `--help` lists the options. It keeps `app_data` next to itself unless you pass `--app-data`. Building for another platform runs under emulation and takes noticeably longer.
+
+The image has no plugins. `./build-release.sh --plugin tvdb` also builds the TheTVDB plugin for the same platform into `release-v12.4/plugins/tvdb`. To install it on the host, copy that folder into `app_data/plugins/`, run `docker compose restart`, and press **Enable** on its card in **Dashboard → Plugins**.
 
 ### Option 2: `start.sh` Helper Script (Local Native)
 
-`start.sh` builds the WASM frontend, the release `jf-server` binary and the bundled TheTVDB plugin (staged in `target/release/bundled-plugins` and passed as `--bundled-plugins-dir`), validates that `appData` and `media` do not overlap, and starts the server on port `8096` by default:
+`start.sh` builds the WASM frontend and the release `jf-server` binary (no plugins; [plugins/tvdb](plugins/tvdb/README.md#installing) shows how to add TheTVDB), validates that `appData` and `media` do not overlap, and starts the server on port `8096` by default:
 
 ```bash
 ./start.sh
@@ -208,7 +210,7 @@ Configuration values are loaded in the following precedence order (highest prior
 | `--data-dir <path>` | `JF_DATA_DIR` | `data_dir` | `./app_data` (`/config` in Docker) | Writable `appData` directory for SQLite DB, image resize cache, thumbnails, metadata, plugins, and transcodes |
 | `--media-dir <path>` | `JF_MEDIA_DIR` | `media_dir` | `~/Downloads` (fallback `./media`, `/media` in Docker) | Root directory exposed to the library Directory Chooser; all library paths are strictly confined inside this directory. The server only reads it, except that deleting an item deletes its files. Must be a different directory from `--data-dir` (startup aborts if both resolve to the same directory); either may lie inside the other. Media files are checked again when opened: one that resolves outside the media dir, or into the data dir, is refused with `404` and logged at WARN |
 | `--web-dir <path>` | `JF_WEB_DIR` | `web_dir` | Auto-detected `crates/jf-web/dist` | Directory containing the compiled Trunk WASM frontend |
-| `--bundled-plugins-dir <path>` | `JF_BUNDLED_PLUGINS_DIR` | `bundled_plugins_dir` | `<exe dir>/plugins` when it exists | Read-only directory of plugins shipped with the server. A plugin in `appData/plugins` with the same id takes precedence |
+| `--bundled-plugins-dir <path>` | `JF_BUNDLED_PLUGINS_DIR` | `bundled_plugins_dir` | `<exe dir>/plugins` when it exists | Optional read-only directory of plugins packaged with the server; the Docker image and `start.sh` ship none. A plugin in `appData/plugins` with the same id takes precedence |
 | `--hwaccel <mode>` | `JF_HWACCEL` | `hwaccel` | `none` (`videotoolbox` in `start.sh`) | Hardware transcoding backend: `none` (`libx264`), `videotoolbox` (macOS), `vaapi` (Linux Intel/AMD), `nvenc` (NVIDIA), `qsv` (Intel Quick Sync). Checked at startup, see *Hardware transcoding* below. An unknown value is logged at ERROR and means `none` |
 | `--hwaccel-device <device>` | `JF_HWACCEL_DEVICE` | `hwaccel_device` | *(the backend's first device)* | GPU for hardware transcoding: a DRM render node for `vaapi` and `qsv` (`/dev/dri/renderD129`, or a stable name such as `/dev/dri/by-path/pci-0000:00:02.0-render`), a CUDA device index for `nvenc` (`1`). Ignored, with a WARN, for `videotoolbox` and `none` |
 | `--tmdb-api-key <key>` | `JF_TMDB_API_KEY` | `tmdb_api_key` | *(none)* | Optional TMDB API key for online movie/show metadata lookups |
@@ -304,10 +306,13 @@ lists the plugins and shows their settings forms.
 
 **Jellyfin's .NET plugins do not load** — TheTVDB, Jellyfin Enhanced, Intro Skipper, Trakt and the
 rest are .NET assemblies for Jellyfin's own server. TheTVDB has been rewritten as a jellyfin-rust
-plugin and ships with the server ([plugins/tvdb](plugins/tvdb/README.md): it needs your own
-TheTVDB API key); the others are not available.
+plugin, not installed by default ([plugins/tvdb](plugins/tvdb/README.md): build and install it,
+enable it and enter your own TheTVDB API key); the others are not available.
 
-- Install a plugin: copy its folder to `appData/plugins/<name>/` and restart the server.
+- Install a plugin: copy its folder to `appData/plugins/<name>/` and restart the server. The Docker
+  image and `start.sh` ship no plugins.
+- A new plugin starts disabled: press **Enable** on its card in **Dashboard → Plugins**. The server
+  remembers the choice across restarts and updates.
 - [docs/plugins/README.md](docs/plugins/README.md): what plugins can do, installing, managing,
   the sandbox, troubleshooting.
 - [docs/plugins/writing-a-plugin.md](docs/plugins/writing-a-plugin.md): build a plugin in Python or

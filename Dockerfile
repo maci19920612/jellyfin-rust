@@ -25,9 +25,9 @@ COPY crates/jf-web/ ./
 RUN trunk build --release
 
 # ---------------------------------------------------------------------------
-# Stage 2: Build the native jf-server binary linked against libav* (FFmpeg 7)
+# Stage 2: The Rust workspace and FFmpeg 7 headers, shared by the server and plugin builds
 # ---------------------------------------------------------------------------
-FROM rust:1-trixie AS server-builder
+FROM rust:1-trixie AS rust-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -49,11 +49,30 @@ COPY migrations ./migrations
 COPY crates ./crates
 COPY plugins ./plugins
 
-RUN cargo build --release --bin jf-server \
-    && cargo build --release -p jellyfin-rust-plugin-tvdb
+# ---------------------------------------------------------------------------
+# Stage 3: Build the native jf-server binary linked against libav* (FFmpeg 7)
+# ---------------------------------------------------------------------------
+FROM rust-builder AS server-builder
+
+RUN cargo build --release --bin jf-server
 
 # ---------------------------------------------------------------------------
-# Stage 3: Minimal Debian Trixie runtime with native libav* shared libraries
+# Optional: the TheTVDB plugin as a folder to copy into appData/plugins. The image ships no
+# plugins and a plain build skips these stages; export the folder with
+#   docker build --target plugin-tvdb --output type=local,dest=<dir> .
+# which writes <dir>/tvdb (build-release.sh --plugin tvdb does this).
+# ---------------------------------------------------------------------------
+FROM rust-builder AS plugin-tvdb-builder
+
+RUN cargo build --release -p jellyfin-rust-plugin-tvdb
+
+FROM scratch AS plugin-tvdb
+
+COPY --from=plugin-tvdb-builder /app/target/release/jellyfin-rust-plugin-tvdb /tvdb/
+COPY plugins/tvdb/plugin.json plugins/tvdb/LICENSE /tvdb/
+
+# ---------------------------------------------------------------------------
+# Stage 4: Minimal Debian Trixie runtime with native libav* shared libraries
 # ---------------------------------------------------------------------------
 FROM debian:trixie-slim AS runtime
 
@@ -87,16 +106,11 @@ RUN groupadd --gid 1000 jellyfin \
 COPY --from=server-builder /app/target/release/jf-server /usr/local/bin/jf-server
 COPY --from=web-builder /app/crates/jf-web/dist /usr/share/jellyfin-web
 
-# Bundled plugins (read-only): TheTVDB
-COPY --from=server-builder /app/target/release/jellyfin-rust-plugin-tvdb /usr/lib/jellyfin-rust/plugins/tvdb/
-COPY plugins/tvdb/plugin.json plugins/tvdb/LICENSE /usr/lib/jellyfin-rust/plugins/tvdb/
-
 ENV JF_HOST=0.0.0.0 \
     JF_PORT=8096 \
     JF_DATA_DIR=/config \
     JF_MEDIA_DIR=/media \
     JF_WEB_DIR=/usr/share/jellyfin-web \
-    JF_BUNDLED_PLUGINS_DIR=/usr/lib/jellyfin-rust/plugins \
     JF_HWACCEL=none \
     MALLOC_ARENA_MAX=2 \
     RUST_LOG=info,tower_http=info,sqlx=warn

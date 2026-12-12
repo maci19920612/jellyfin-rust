@@ -645,7 +645,8 @@ impl Db {
     }
 
     /// Records a plugin found on disk. Updates what the manifest says but never the status or
-    /// the settings an admin chose; a plugin that was `NotFound` becomes `Active` again.
+    /// the settings an admin chose; a plugin that was `NotFound` gets `plugin.status` again, as
+    /// on its first discovery.
     pub async fn upsert_discovered_plugin(&self, plugin: &PluginRow) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO plugins (id, name, version, description, status, entry_path, config_json,
@@ -660,7 +661,7 @@ impl Db {
                 source = excluded.source,
                 dir_path = excluded.dir_path,
                 last_error = excluded.last_error,
-                status = CASE WHEN plugins.status = 'NotFound' THEN 'Active' ELSE plugins.status END",
+                status = CASE WHEN plugins.status = 'NotFound' THEN excluded.status ELSE plugins.status END",
         )
         .bind(normalize_id(&plugin.id))
         .bind(&plugin.name)
