@@ -58,7 +58,7 @@ pub fn tile_at(info: &TrickplayInfoDto, secs: f64) -> Tile {
 }
 
 /// A version of the sheets, as the server makes it, so sheets made again with other settings get
-/// other URLs (and the server lets the browser cache them for long).
+/// other URLs than those the browser cached.
 pub fn sheet_version(info: &TrickplayInfoDto) -> String {
     format!(
         "{}-{}x{}-{}-{}",

@@ -33,10 +33,6 @@ pub fn routes() -> Router<AppState> {
 struct TrickplayQuery {
     #[serde(default, alias = "MediaSourceId", alias = "mediaSourceId")]
     media_source_id: Option<String>,
-    /// The sheets' version (see [`sheet_version`]), which URLs the server and the web client
-    /// make carry.
-    #[serde(default)]
-    v: Option<String>,
 }
 
 /// The playlist file name; anything else must be `{index}.jpg`.
@@ -88,7 +84,7 @@ async fn trickplay_file(
                 .body(Body::from(playlist))
                 .map_err(anyhow::Error::from)?)
         }
-        Some(index) => serve_sheet(&state, &row, index, q.v.as_deref(), &headers).await,
+        Some(index) => serve_sheet(&state, &row, index, &headers).await,
     }
 }
 
@@ -130,8 +126,9 @@ pub fn hls_playlist(row: &TrickplayInfoRow, media_source_id: &str, stream_token:
     out
 }
 
-/// A version of a width's sheets, from what `BaseItemDto.Trickplay` lists, so a client can tell
-/// them apart from sheets made before at the same URL. The web client makes the same string.
+/// A version of a width's sheets, from what `BaseItemDto.Trickplay` lists, so sheets of another
+/// layout (after a change of interval or tiles) get other URLs than those a browser cached. The
+/// web client makes the same string.
 pub fn sheet_version(row: &TrickplayInfoRow) -> String {
     format!(
         "{}-{}x{}-{}-{}",
@@ -146,14 +143,13 @@ fn decimal(value: f64) -> String {
     text.to_string()
 }
 
-/// Sheet `index` of the row's width, with an ETag. Cached for a year when the URL names the
-/// sheets' `version`, which changes when they are made again; for a day otherwise, as the URL
-/// clients make themselves stays the same.
+/// Sheet `index` of the row's width, with an ETag, cached for a day: sheets made again from a
+/// replaced file may keep their URL, even with the version the server and the web client add
+/// (which tells the layouts apart, not the files).
 async fn serve_sheet(
     state: &AppState,
     row: &TrickplayInfoRow,
     index: i64,
-    version: Option<&str>,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
     let not_found = || ApiError::NotFound("Trickplay image not found".to_string());
@@ -179,11 +175,7 @@ async fn serve_sheet(
         "\"{}\"",
         jf_model::stable_tag_hash(&format!("{}:{}:{}:{modified}", row.item_id, row.width, meta.len()))
     );
-    let cache = if version == Some(sheet_version(row).as_str()) {
-        "public, max-age=31536000, immutable"
-    } else {
-        "public, max-age=86400"
-    };
+    let cache = "public, max-age=86400";
     let matches = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
