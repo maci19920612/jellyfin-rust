@@ -36,7 +36,8 @@ pub struct TranscodeLimits {
 impl Default for TranscodeLimits {
     fn default() -> Self {
         Self {
-            per_user: 2,
+            // Three devices of one household, while one slot stays free for everyone else.
+            per_user: 3,
             global: 4,
             remux_per_user: 6,
             remux_global: 16,
@@ -231,6 +232,13 @@ impl Drop for ReleaseOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_account_may_play_three_transcodes_but_not_take_every_slot() {
+        let limits = TranscodeLimits::default();
+        assert_eq!((limits.per_user, limits.global), (3, 4));
+        assert_eq!((limits.remux_per_user, limits.remux_global), (6, 16));
+    }
 
     #[test]
     fn a_reached_limit_names_its_setting_and_value() {
