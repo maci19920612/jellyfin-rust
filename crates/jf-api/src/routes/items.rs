@@ -580,35 +580,39 @@ async fn list_artists(
 #[serde(rename_all = "PascalCase")]
 struct SetMediaSegmentInput {
     #[serde(rename = "Type", alias = "type", alias = "segmentType")]
-    segment_type: String,
+    segment_type: Value,
     #[serde(alias = "startTicks")]
     start_ticks: i64,
     #[serde(alias = "endTicks")]
     end_ticks: i64,
 }
 
-/// The item's segments from its chapter names, with the library's patterns (none when the
-/// library does not use chapter names).
-async fn derive_segments_from_chapters(state: &AppState, item: &ItemRow) -> Result<Vec<MediaSegmentDto>, ApiError> {
-    let options = match state.db.get_library(&item.library_id).await? {
-        Some(lib) => crate::segments::SegmentOptions::from_library(&lib),
-        None => crate::segments::SegmentOptions::default(),
-    };
-    Ok(if options.chapters_enabled() { options.matcher().segments(item) } else { Vec::new() })
+/// `includeSegmentTypes`, repeated or comma-separated, as names or upstream numbers: `None`
+/// without the parameter. Unknown values are left out.
+fn include_segment_types(query: &[(String, String)]) -> Option<Vec<&'static str>> {
+    let mut found = None;
+    for (key, value) in query {
+        if key.eq_ignore_ascii_case("includeSegmentTypes") {
+            let types: &mut Vec<&'static str> = found.get_or_insert_with(Vec::new);
+            types.extend(value.split(',').filter_map(crate::segments::parse_segment_type));
+        }
+    }
+    found
 }
 
 async fn media_segments(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Result<Json<QueryResult<MediaSegmentDto>>, ApiError> {
     // Clients call this on every playback: unknown and hidden items both get an empty list.
     let access = ItemAccess::for_user(&auth.user);
     let mut items = Vec::new();
     if let Some(item) = state.db.get_item_with_access(&item_id, access.as_ref()).await? {
-        items = state.db.list_media_segments(&item.id).await?;
-        if items.is_empty() {
-            items = derive_segments_from_chapters(&state, &item).await?;
+        items = crate::segments::item_segments(&state, &item).await?;
+        if let Some(types) = include_segment_types(&query) {
+            items.retain(|s| types.contains(&s.segment_type.as_str()));
         }
     }
     let total = items.len() as i64;
@@ -619,6 +623,7 @@ async fn media_segments(
     }))
 }
 
+/// Replaces the segments set through this endpoint (those from providers and imports stay).
 async fn set_media_segments(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -629,25 +634,29 @@ async fn set_media_segments(
         return Err(ApiError::Forbidden);
     }
     // Admin-only: admins see every item.
-    let _ = state
+    let item = state
         .db
         .get_item_by_id(&item_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
-    let mut normalized = Vec::with_capacity(body.len());
+    let mut normalized: Vec<MediaSegmentDto> = Vec::with_capacity(body.len());
     for s in body {
-        let seg_type = match s.segment_type.trim().to_ascii_lowercase().as_str() {
-            "intro" => "Intro",
-            "outro" => "Outro",
-            "recap" => "Recap",
-            "preview" => "Preview",
-            "commercial" => "Commercial",
+        let raw = match &s.segment_type {
+            Value::String(name) => name.clone(),
+            Value::Number(n) => n.to_string(),
             _ => continue,
         };
+        let Some(seg_type) = crate::segments::parse_segment_type(&raw) else {
+            continue;
+        };
         if s.end_ticks > s.start_ticks && s.start_ticks >= 0 {
+            let id = crate::segments::segment_id(&item.id, crate::segments::API_PROVIDER, seg_type, s.start_ticks, s.end_ticks);
+            if normalized.iter().any(|n| n.id == id) {
+                continue;
+            }
             normalized.push(MediaSegmentDto {
-                id: jf_db::new_id(),
-                item_id: jf_db::normalize_id(&item_id),
+                id,
+                item_id: item.id.clone(),
                 segment_type: seg_type.to_string(),
                 start_ticks: s.start_ticks,
                 end_ticks: s.end_ticks,
@@ -656,7 +665,7 @@ async fn set_media_segments(
     }
     state
         .db
-        .replace_media_segments(&item_id, &normalized)
+        .replace_provider_segments(&item.id, crate::segments::API_PROVIDER, &normalized)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -4,11 +4,16 @@
 
 pub mod chapters;
 
-use jf_db::{normalize_id, LibraryRow};
+use std::collections::HashMap;
+
+use jf_db::{normalize_id, ItemRow, LibraryRow, MediaSegmentDto, MediaSegmentRow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use chapters::{ChapterMatcher, ChapterPatterns};
+
+use crate::error::ApiError;
+use crate::state::AppState;
 
 /// Upstream's `MediaSegmentType` names, by number.
 pub const SEGMENT_TYPES: [&str; 6] = ["Unknown", "Commercial", "Preview", "Recap", "Outro", "Intro"];
@@ -93,6 +98,62 @@ impl SegmentOptions {
     }
 }
 
+/// What deciding which stored segments count needs: the library's options and the running
+/// plugins' provider names, by plugin id.
+pub struct Visibility<'a> {
+    pub options: &'a SegmentOptions,
+    pub plugin_names: &'a HashMap<String, String>,
+}
+
+impl Visibility<'_> {
+    /// Whether segments the provider stored count. The chapter provider's never do: the
+    /// segments its chapter names give now take their place.
+    pub fn counts(&self, provider_id: &str) -> bool {
+        if provider_id == CHAPTERS_PROVIDER {
+            return false;
+        }
+        match provider_id.strip_prefix("plugin:").and_then(|id| self.plugin_names.get(id)) {
+            Some(name) => !self.options.is_disabled(name),
+            None => true,
+        }
+    }
+}
+
+/// Stored segments that count, merged with the chapter segments (when the library uses chapter
+/// names), without repeats of the same type and span, by start.
+pub fn merge(stored: Vec<MediaSegmentRow>, chapters: Vec<MediaSegmentDto>, vis: &Visibility<'_>) -> Vec<MediaSegmentDto> {
+    let mut out: Vec<MediaSegmentDto> = Vec::new();
+    let candidates = stored.into_iter().filter(|r| vis.counts(&r.provider_id)).map(|r| r.segment);
+    let chapters = if vis.options.chapters_enabled() { chapters } else { Vec::new() };
+    for seg in candidates.chain(chapters) {
+        let repeat = out.iter().any(|s| {
+            s.segment_type == seg.segment_type && s.start_ticks == seg.start_ticks && s.end_ticks == seg.end_ticks
+        });
+        if !repeat {
+            out.push(seg);
+        }
+    }
+    out.sort_by(|a, b| (a.start_ticks, a.end_ticks).cmp(&(b.start_ticks, b.end_ticks)));
+    out
+}
+
+/// The running plugins' provider names, by plugin id.
+pub async fn plugin_names(state: &AppState) -> HashMap<String, String> {
+    state.plugins.active().await.into_iter().map(|p| (p.id, p.provider_name)).collect()
+}
+
+/// The item's segments, as `GET /MediaSegments/{itemId}` returns them (before its type filter).
+pub async fn item_segments(state: &AppState, item: &ItemRow) -> Result<Vec<MediaSegmentDto>, ApiError> {
+    let options = match state.db.get_library(&item.library_id).await? {
+        Some(lib) => SegmentOptions::from_library(&lib),
+        None => SegmentOptions::default(),
+    };
+    let names = plugin_names(state).await;
+    let stored = state.db.list_media_segment_rows(&item.id).await?;
+    let chapters = if options.chapters_enabled() { options.matcher().segments(item) } else { Vec::new() };
+    Ok(merge(stored, chapters, &Visibility { options: &options, plugin_names: &names }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +202,53 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(opts.matcher().classify("Intro", 0, None), Some("Intro"));
+    }
+
+    fn row(provider: &str, t: &str, start: i64, end: i64) -> MediaSegmentRow {
+        MediaSegmentRow {
+            segment: MediaSegmentDto {
+                id: segment_id("item", provider, t, start, end),
+                item_id: "item".into(),
+                segment_type: t.into(),
+                start_ticks: start,
+                end_ticks: end,
+            },
+            provider_id: provider.into(),
+        }
+    }
+
+    fn spans(segs: &[MediaSegmentDto]) -> Vec<(&str, i64)> {
+        segs.iter().map(|s| (s.segment_type.as_str(), s.start_ticks)).collect()
+    }
+
+    #[test]
+    fn merge_keeps_every_provider_and_replaces_stored_chapter_segments() {
+        let names: HashMap<String, String> = [("p1".to_string(), "Intro DB".to_string())].into();
+        let options = SegmentOptions::default();
+        let vis = Visibility { options: &options, plugin_names: &names };
+        let stored = vec![
+            row(CHAPTERS_PROVIDER, "Intro", 10, 20),
+            row("plugin:p1", "Outro", 90, 100),
+            row(API_PROVIDER, "Unknown", 50, 60),
+            row("import:abc", "Recap", 0, 5),
+        ];
+        let chapters = vec![row(CHAPTERS_PROVIDER, "Intro", 12, 22).segment, row(CHAPTERS_PROVIDER, "Outro", 90, 100).segment];
+        let merged = merge(stored, chapters, &vis);
+        assert_eq!(spans(&merged), [("Recap", 0), ("Intro", 12), ("Unknown", 50), ("Outro", 90)]);
+    }
+
+    #[test]
+    fn merge_leaves_out_disabled_providers() {
+        let names: HashMap<String, String> = [("p1".to_string(), "Intro DB".to_string())].into();
+        let options = SegmentOptions {
+            disabled_media_segment_providers: vec!["intro db".into(), CHAPTERS_PROVIDER_NAME.into()],
+            ..Default::default()
+        };
+        let vis = Visibility { options: &options, plugin_names: &names };
+        let stored = vec![row("plugin:p1", "Outro", 90, 100), row("plugin:gone", "Intro", 10, 20)];
+        let chapters = vec![row(CHAPTERS_PROVIDER, "Recap", 0, 5).segment];
+        // A plugin that is not running keeps its segments: its name is unknown.
+        assert_eq!(spans(&merge(stored, chapters, &vis)), [("Intro", 10)]);
     }
 
     fn test_library() -> LibraryRow {

@@ -1,0 +1,119 @@
+//! `/MediaSegments`, `HasSegments` and the library's segment options.
+
+mod common;
+
+use common::TestHarness;
+use http::{Method, StatusCode};
+use jf_db::{ChapterInfo, ItemRow, LibraryRow};
+use serde_json::{json, Value};
+
+const TICKS: i64 = 10_000_000;
+
+/// A TV library (not scanned) and an episode in it with `chapters` (names at 0, 20, 50, 150
+/// and 170 s of a 180 s file).
+async fn episode(h: &TestHarness, id: &str, names: &[&str]) -> (LibraryRow, ItemRow) {
+    let lib = match h.state.db.get_library_by_name("Shows").await.unwrap() {
+        Some(lib) => lib,
+        None => h.state.db.create_library("Shows", "tvshows", &[]).await.unwrap(),
+    };
+    let starts = [0, 20, 50, 150, 170];
+    let chapters: Vec<ChapterInfo> = names
+        .iter()
+        .zip(starts)
+        .map(|(name, s)| ChapterInfo { start_position_ticks: s * TICKS, name: name.to_string() })
+        .collect();
+    let item = ItemRow {
+        id: id.into(),
+        library_id: lib.id.clone(),
+        item_type: "Episode".into(),
+        name: "Episode".into(),
+        sort_name: "episode".into(),
+        path: Some(format!("/nowhere/Show/Season 01/{id}.mkv")),
+        container: Some("mkv".into()),
+        runtime_ticks: Some(180 * TICKS),
+        chapters_json: serde_json::to_string(&chapters).unwrap(),
+        ..Default::default()
+    };
+    h.state.db.upsert_item(&item).await.unwrap();
+    (lib, item)
+}
+
+const E01: &str = "e0100000000000000000000000000001";
+const NAMED: [&str; 5] = ["Recap", "Intro", "Episode", "Credits", "Preview"];
+
+async fn segments(h: &TestHarness, token: &str, uri: &str) -> Vec<Value> {
+    let (st, body) = h.json_req(Method::GET, uri, Some(token), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["TotalRecordCount"].as_i64().unwrap() as usize, body["Items"].as_array().unwrap().len());
+    body["Items"].as_array().unwrap().clone()
+}
+
+fn types(items: &[Value]) -> Vec<&str> {
+    items.iter().map(|s| s["Type"].as_str().unwrap()).collect()
+}
+
+fn is_guid(id: &str) -> bool {
+    id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+#[tokio::test]
+async fn chapter_segments_have_stable_guid_ids() {
+    let h = TestHarness::new("segments_guid").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    episode(&h, E01, &NAMED).await;
+
+    let first = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
+    assert_eq!(types(&first), ["Recap", "Intro", "Outro", "Preview"]);
+    for seg in &first {
+        let id = seg["Id"].as_str().unwrap();
+        assert!(is_guid(id), "{id} is a GUID");
+        assert_eq!(seg["ItemId"], E01);
+    }
+    let again = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
+    assert_eq!(first, again, "the same ids on every request");
+    assert_eq!(first[1]["StartTicks"], 20 * TICKS);
+    assert_eq!(first[1]["EndTicks"], 50 * TICKS);
+}
+
+#[tokio::test]
+async fn include_segment_types_filters() {
+    let h = TestHarness::new("segments_filter").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    episode(&h, E01, &NAMED).await;
+
+    let intro = segments(&h, &token, &format!("/MediaSegments/{E01}?includeSegmentTypes=Intro")).await;
+    assert_eq!(types(&intro), ["Intro"]);
+    let both = segments(&h, &token, &format!("/MediaSegments/{E01}?includeSegmentTypes=Intro,Outro")).await;
+    assert_eq!(types(&both), ["Intro", "Outro"]);
+    let repeated = format!("/MediaSegments/{E01}?includeSegmentTypes=Recap&IncludeSegmentTypes=preview");
+    assert_eq!(types(&segments(&h, &token, &repeated).await), ["Recap", "Preview"]);
+    let numbers = format!("/MediaSegments/{E01}?includeSegmentTypes=5");
+    assert_eq!(types(&segments(&h, &token, &numbers).await), ["Intro"], "upstream's number for Intro");
+    let none = segments(&h, &token, &format!("/MediaSegments/{E01}?includeSegmentTypes=Commercial")).await;
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn stored_and_chapter_segments_are_merged() {
+    let h = TestHarness::new("segments_merge").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    episode(&h, E01, &NAMED).await;
+
+    // Unknown is accepted; the chapter segments stay.
+    let body = json!([
+        { "Type": "Unknown", "StartTicks": 60 * TICKS, "EndTicks": 70 * TICKS },
+        { "Type": "Commercial", "StartTicks": 100 * TICKS, "EndTicks": 110 * TICKS },
+        { "Type": "Nonsense", "StartTicks": 1, "EndTicks": 2 }
+    ]);
+    let (st, _) = h.json_req(Method::POST, &format!("/MediaSegments/{E01}"), Some(&token), Some(body)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let all = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
+    assert_eq!(types(&all), ["Recap", "Intro", "Unknown", "Commercial", "Outro", "Preview"]);
+    assert!(all.iter().all(|s| is_guid(s["Id"].as_str().unwrap())));
+
+    // A stored segment equal to a chapter one is listed once.
+    let same = json!([{ "Type": "Intro", "StartTicks": 20 * TICKS, "EndTicks": 50 * TICKS }]);
+    h.json_req(Method::POST, &format!("/MediaSegments/{E01}"), Some(&token), Some(same)).await;
+    let all = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
+    assert_eq!(types(&all), ["Recap", "Intro", "Outro", "Preview"]);
+}
