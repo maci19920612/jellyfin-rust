@@ -11,8 +11,8 @@ use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
 
 mod loaded;
 use loaded::{
-    LoadedBar, buffered_ranges, element_time_offset, loaded_for, loaded_fractions,
-    loaded_gradient_css,
+    LoadedBar, buffered_ranges, element_time_offset, loaded_ahead_secs, loaded_for,
+    loaded_fractions, loaded_gradient_css,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1778,6 +1778,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         .map(|(seg, _)| seg.clone());
 
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
+    let drawn_loaded = loaded_for(&loaded, *seek_generation, cast_device.is_some());
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let ends_at = format_ends_at(remaining);
     let video_key = format!("{}:{}", stream_url.as_deref().unwrap_or(""), *seek_generation);
@@ -2406,6 +2407,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             </div>
                             <div>{format!("Player: Html Video Player ({play_method})")}</div>
                             <div>{format!("Stream type: {stream_type}")}</div>
+                            if cast_device.is_none() {
+                                <div>{format!(
+                                    "Loaded ahead: {:.0} s",
+                                    loaded_ahead_secs(drawn_loaded, *current_time, *duration_secs)
+                                )}</div>
+                            }
                             <div>{format!("Quality: {}", quality.summary_label())}</div>
                             <div>{format!("Aspect ratio: {}", aspect.label())}</div>
                             <div>{format!("Subtitle offset: {}", format_offset(*sub_offset_secs))}</div>
@@ -2731,7 +2738,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         style={format!(
                             "--jf-range-frac:{:.5};--jf-range-loaded:{};",
                             (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0),
-                            loaded_gradient_css(loaded_for(&loaded, *seek_generation, cast_device.is_some()))
+                            loaded_gradient_css(drawn_loaded)
                         )}
                         oninput={on_scrubber_input}
                         onchange={on_scrubber_change}

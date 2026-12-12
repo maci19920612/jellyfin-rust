@@ -99,6 +99,20 @@ pub(super) fn loaded_for(bar: &LoadedBar, generation: u64, casting: bool) -> &[(
     if bar.generation == generation && !casting { &bar.fracs } else { &[] }
 }
 
+/// Seconds loaded past `position` (item seconds) in the drawn range that holds it, or 0 when
+/// the position isn't loaded. A position up to `MERGE_GAP_SECS` before a range counts as in it,
+/// as such gaps are drawn as one range.
+pub(super) fn loaded_ahead_secs(fracs: &[(f64, f64)], position: f64, duration: f64) -> f64 {
+    if !(duration.is_finite() && duration > 0.0 && position.is_finite()) {
+        return 0.0;
+    }
+    fracs
+        .iter()
+        .map(|&(start, end)| (start * duration, end * duration))
+        .find(|&(start, end)| start - MERGE_GAP_SECS <= position && position <= end)
+        .map_or(0.0, |(_, end)| end - position)
+}
+
 /// The element's buffered ranges; a range whose bounds can't be read is left out.
 pub(super) fn buffered_ranges(video: &web_sys::HtmlMediaElement) -> Vec<(f64, f64)> {
     let ranges = video.buffered();
@@ -203,6 +217,22 @@ mod tests {
              var(--jf-range-loaded-color) calc(7px + (100% - 14px) * 0.7496), \
              var(--jf-range-loaded-color) 100%, transparent 100%)"
         );
+    }
+
+    #[test]
+    fn loaded_ahead_runs_from_the_position_to_the_end_of_its_range() {
+        let fracs = [(0.0, 0.1485), (0.7496, 0.9713)];
+        let ahead = |position: f64| loaded_ahead_secs(&fracs, position, 120.0);
+        assert!((ahead(10.0) - 7.82).abs() < 1e-9);
+        assert!((ahead(95.0) - 21.556).abs() < 1e-9);
+        // A transcode's first frame can lie a little after the position it starts at.
+        assert!((ahead(89.8) - 26.756).abs() < 1e-9);
+        // Not loaded: in a gap, or past the last range.
+        assert_eq!(ahead(50.0), 0.0);
+        assert_eq!(ahead(117.0), 0.0);
+        assert_eq!(loaded_ahead_secs(&[], 10.0, 120.0), 0.0);
+        assert_eq!(loaded_ahead_secs(&fracs, 10.0, 0.0), 0.0);
+        assert_eq!(loaded_ahead_secs(&fracs, f64::NAN, 120.0), 0.0);
     }
 
     #[test]
