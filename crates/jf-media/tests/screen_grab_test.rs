@@ -126,3 +126,23 @@ async fn short_wide_anamorphic_and_hdr_videos_get_thumbnails() {
     assert!(!dir.join("audio.jpg").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_recording_whose_timestamps_start_late_is_grabbed_a_tenth_in() {
+    set_worker_executable(Some(env!("CARGO_BIN_EXE_jf-media-worker").into()));
+    let dir = test_dir("late-start");
+    // As a DVR recording: MPEG-TS whose timestamps start at 30000 s.
+    let clip = encode(
+        &dir,
+        "recording.ts",
+        "nullsrc=s=320x240:r=5:d=100,format=yuv420p,geq=lum='16+2*floor(T)':cb=128:cr=128",
+        &["-c:v", "libx264", "-preset", "ultrafast", "-g", "50", "-pix_fmt", "yuv420p", "-output_ts_offset", "30000"],
+    );
+    let out = dir.join("thumbs/x.jpg");
+    assert!(extract_thumbnail_jpeg(&clip, &out).await);
+    let (_, luma) = centre_luma(&out);
+    // From 10 s on (luma 36 to 44), not from the start.
+    let (low, high) = (full_range(36.0) - 3.0, full_range(44.0) + 3.0);
+    assert!((low..=high).contains(&f64::from(luma)), "luma {luma} not in {low}..{high}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

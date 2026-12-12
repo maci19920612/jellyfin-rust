@@ -164,6 +164,12 @@ impl ToneMapper {
     }
 }
 
+/// Where to seek (in `AV_TIME_BASE` units) for `from` seconds into a file whose timestamps start at
+/// `file_start` (same units): MPEG-TS recordings, for one, start far from 0.
+fn seek_target(from: f64, file_start: Option<i64>) -> i64 {
+    file_start.unwrap_or(0).saturating_add((from * f64::from(ffi::AV_TIME_BASE)) as i64)
+}
+
 /// Up to [`CANDIDATES`] decoded frames from `offset_secs` on (from the start when the video ends
 /// before it).
 fn candidates(media: &Path, offset_secs: f64) -> Result<(Vec<ffmpeg::frame::Video>, ffmpeg::Rational), String> {
@@ -179,9 +185,11 @@ fn candidates(media: &Path, offset_secs: f64) -> Result<(Vec<ffmpeg::frame::Vide
     let mut decoder = open_bounded_video_decoder(&stream).ok_or("could not open the video decoder")?;
     let secs = |ts: i64| (ts - start) as f64 * f64::from(time_base.numerator()) / f64::from(time_base.denominator().max(1));
 
+    // SAFETY: reads a plain field of the open format context.
+    let file_start = Some(unsafe { (*ictx.as_ptr()).start_time }).filter(|&t| t != ffi::AV_NOPTS_VALUE);
     for from in [offset_secs, 0.0] {
         if from > 0.0 {
-            let target = (from * f64::from(ffi::AV_TIME_BASE)) as i64;
+            let target = seek_target(from, file_start);
             if ictx.seek(target, ..target + 1).is_err() {
                 continue;
             }
@@ -334,6 +342,14 @@ mod tests {
         assert!(pq.contains("zscale=tin=smpte2084") && pq.contains("tonemap=tonemap=hable"), "{pq}");
         assert!(filter_spec(Transfer::Hlg, true).contains("tin=arib-std-b67"));
         assert_eq!(filter_spec(Transfer::Pq, false), sdr);
+    }
+
+    #[test]
+    fn the_seek_counts_from_the_files_first_timestamp() {
+        let second = i64::from(ffi::AV_TIME_BASE);
+        assert_eq!(seek_target(132.0, None), 132 * second);
+        // A recording whose timestamps start at 30000 s.
+        assert_eq!(seek_target(132.0, Some(30_000 * second)), 30_132 * second);
     }
 
     #[test]
