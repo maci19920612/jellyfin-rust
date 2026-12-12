@@ -137,6 +137,25 @@ async fn plugin_segments_by_file_and_disabled_providers() {
 }
 
 #[tokio::test]
+async fn a_disabled_plugin_stays_hidden_while_it_is_stopped() {
+    let h = TestHarness::new("segments_disabled_stopped").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let intro = json!([{ "type": "Intro", "startTicks": 250_000_000i64, "endTicks": 550_000_000i64 }]);
+    let episode = library(&h, json!({ "segments": { "Show - S01E01.mkv": intro } }), true).await;
+    after_scan(&h.state).await;
+    let lib = h.state.db.get_library(&episode.library_id).await.unwrap().unwrap();
+    let body = json!({ "Id": lib.id, "LibraryOptions": { "DisabledMediaSegmentProviders": ["Test provider"] } });
+    let (st, _) = h.json_req(Method::POST, "/Library/VirtualFolders/LibraryOptions", Some(&token), Some(body)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    h.state.plugins.stop(test_plugin::ID).await;
+    let (_, segs) = h.json_req(Method::GET, &format!("/MediaSegments/{}", episode.id), Some(&token), None).await;
+    let starts: Vec<i64> =
+        segs["Items"].as_array().unwrap().iter().map(|s| s["StartTicks"].as_i64().unwrap() / TICKS).collect();
+    assert_eq!(starts, [0, 20, 150], "the stopped plugin's Intro stays hidden");
+    h.state.plugins.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn plugins_without_the_capability_are_not_asked() {
     let h = TestHarness::new("segments_no_capability").await;
     let (_token, _) = h.complete_setup_and_login().await;

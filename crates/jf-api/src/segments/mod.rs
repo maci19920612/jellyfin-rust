@@ -126,8 +126,8 @@ pub fn library_options_json(
     Ok(value.to_string())
 }
 
-/// What deciding which stored segments count needs: the library's options and the running
-/// plugins' provider names, by plugin id.
+/// What deciding which stored segments count needs: the library's options and the plugins'
+/// provider names, by plugin id.
 pub struct Visibility<'a> {
     pub options: &'a SegmentOptions,
     pub plugin_names: &'a HashMap<String, String>,
@@ -165,9 +165,22 @@ pub fn merge(stored: Vec<MediaSegmentRow>, chapters: Vec<MediaSegmentDto>, vis: 
     out
 }
 
-/// The running plugins' provider names, by plugin id.
-pub async fn plugin_names(state: &AppState) -> HashMap<String, String> {
-    state.plugins.active().await.into_iter().map(|p| (p.id, p.provider_name)).collect()
+/// Every known plugin's provider name (its manifest's `providerName`, or its name), by plugin
+/// id, whatever its status: a library that disables a plugin hides its segments also while the
+/// plugin is stopped or restarting.
+pub async fn plugin_names(state: &AppState) -> Result<HashMap<String, String>, ApiError> {
+    let plugins = state.db.list_plugins().await?;
+    Ok(plugins
+        .into_iter()
+        .map(|p| {
+            let provider = serde_json::from_str::<serde_json::Value>(&p.manifest_json)
+                .ok()
+                .and_then(|m| m.get("providerName").and_then(|v| v.as_str()).map(str::to_owned))
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(p.name);
+            (normalize_id(&p.id), provider)
+        })
+        .collect())
 }
 
 /// The item's segments, as `GET /MediaSegments/{itemId}` returns them (before its type filter).
@@ -176,7 +189,7 @@ pub async fn item_segments(state: &AppState, item: &ItemRow) -> Result<Vec<Media
         Some(lib) => SegmentOptions::from_library(&lib),
         None => SegmentOptions::default(),
     };
-    let names = plugin_names(state).await;
+    let names = plugin_names(state).await?;
     let stored = state.db.list_media_segment_rows(&item.id).await?;
     let chapters = if options.chapters_enabled() { options.matcher().segments(item) } else { Vec::new() };
     Ok(merge(stored, chapters, &Visibility { options: &options, plugin_names: &names }))
@@ -194,7 +207,7 @@ pub async fn mark_has_segments(state: &AppState, rows: &[ItemRow], dtos: &mut [B
         return Ok(());
     }
     let stored = state.db.segment_providers_for_items(&ids).await?;
-    let names = plugin_names(state).await;
+    let names = plugin_names(state).await?;
     let mut libraries: HashMap<String, (SegmentOptions, ChapterMatcher)> = HashMap::new();
     for (row, dto) in rows.iter().zip(dtos.iter_mut()) {
         if dto.media_sources.is_empty() {
@@ -312,7 +325,7 @@ mod tests {
         let vis = Visibility { options: &options, plugin_names: &names };
         let stored = vec![row("plugin:p1", "Outro", 90, 100), row("plugin:gone", "Intro", 10, 20)];
         let chapters = vec![row(CHAPTERS_PROVIDER, "Recap", 0, 5).segment];
-        // A plugin that is not running keeps its segments: its name is unknown.
+        // An uninstalled plugin's segments stay: its name is unknown.
         assert_eq!(spans(&merge(stored, chapters, &vis)), [("Intro", 10)]);
     }
 
