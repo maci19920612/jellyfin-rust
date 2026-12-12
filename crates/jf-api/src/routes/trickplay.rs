@@ -69,7 +69,13 @@ async fn trickplay_file(
     let row = state.db.get_trickplay_info(&id, width).await?.ok_or_else(not_found)?;
     match index {
         None => {
-            let token = state.mint_stream_token(&user.id, &StreamScope::Images, auth.derived_ttl(ITEM_TOKEN_TTL));
+            // A session gets an images token; a stream token gets one of its own scope, so a
+            // token for one item never yields one for every image.
+            let scope = match &auth {
+                MediaAuth::Session(_) => StreamScope::Images,
+                MediaAuth::Stream(claims) => claims.scope.clone(),
+            };
+            let token = state.mint_stream_token(&user.id, &scope, auth.derived_ttl(ITEM_TOKEN_TTL));
             let playlist = hls_playlist(&row, &id, &token);
             Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -89,8 +95,8 @@ pub fn sheet_count(row: &TrickplayInfoRow) -> i64 {
 }
 
 /// Upstream's image playlist: one `#EXTINF` per sheet, each lasting its frames' intervals, with
-/// the sheet's layout. The sheet URLs carry `stream_token`, a short-lived token for images, never
-/// the caller's session token.
+/// the sheet's layout. The sheet URLs carry `stream_token`, a short-lived token for images (or
+/// for the item, when that is what the caller came with), never the caller's session token.
 pub fn hls_playlist(row: &TrickplayInfoRow, media_source_id: &str, stream_token: &str) -> String {
     let per_sheet = (row.tile_width * row.tile_height).max(1);
     let frame_secs = row.interval_ms as f64 / 1000.0;

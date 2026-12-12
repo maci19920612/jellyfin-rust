@@ -437,3 +437,28 @@ async fn items_list_their_sheets_when_asked() {
         .await;
     assert!(series["Items"][0].get("Trickplay").is_none());
 }
+
+#[tokio::test]
+async fn a_playlist_fetched_with_an_item_token_hands_out_no_wider_token() {
+    let fx = fixture("tp_scope").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let id = fx.episode_id.clone();
+    let (st, minted) = fx.h.json_req(Method::POST, &format!("/Items/{id}/StreamToken"), Some(&fx.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let item_token = minted["StreamToken"].as_str().unwrap().to_string();
+
+    let url = format!("/Videos/{id}/Trickplay/160/tiles.m3u8?stream_token={item_token}");
+    let (st, _, body) = get(&fx.h, &url, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let playlist = String::from_utf8(body).unwrap();
+    let sheet_url = playlist.lines().find(|l| l.starts_with("0.jpg?")).unwrap();
+    let embedded = sheet_url.split("stream_token=").nth(1).unwrap();
+    // It still fetches this item's sheets...
+    let (st, _, _) = get(&fx.h, &format!("/Videos/{id}/Trickplay/160/{sheet_url}"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    // ...but not the images of other items, as an images token would.
+    let series = fx.h.state.db.get_item_by_id(&id).await.unwrap().unwrap().series_id.unwrap();
+    let (st, _, _) = get(&fx.h, &format!("/Items/{series}/Images/Primary?stream_token={embedded}"), None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
