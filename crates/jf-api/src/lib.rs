@@ -9,6 +9,7 @@ pub mod extractors;
 pub mod media_delete;
 pub mod net;
 pub mod routes;
+pub mod segments;
 pub mod state;
 pub mod syncplay;
 pub mod tasks;

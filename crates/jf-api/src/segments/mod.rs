@@ -1,0 +1,156 @@
+//! Media segments (Intro, Outro, Recap, Preview, Commercial, Unknown): stored ones from the
+//! segment providers (chapter names, plugins), the API and imports, merged with those the
+//! item's chapter names give, as `/MediaSegments` and `HasSegments` report them.
+
+pub mod chapters;
+
+use jf_db::{normalize_id, LibraryRow};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub use chapters::{ChapterMatcher, ChapterPatterns};
+
+/// Upstream's `MediaSegmentType` names, by number.
+pub const SEGMENT_TYPES: [&str; 6] = ["Unknown", "Commercial", "Preview", "Recap", "Outro", "Intro"];
+
+/// Provider id of the built-in chapter provider's segments.
+pub const CHAPTERS_PROVIDER: &str = "chapters";
+/// Provider id of segments set with `POST /MediaSegments/{itemId}`.
+pub const API_PROVIDER: &str = "api";
+/// Provider ids of imported segments start with this, followed by upstream's provider id.
+pub const IMPORT_PROVIDER_PREFIX: &str = "import:";
+/// The built-in provider's name, as `DisabledMediaSegmentProviders` lists it.
+pub const CHAPTERS_PROVIDER_NAME: &str = "Chapter Names";
+
+/// Provider id of a plugin's segments.
+pub fn plugin_provider(plugin_id: &str) -> String {
+    format!("plugin:{plugin_id}")
+}
+
+/// A segment type's name from its name in any case, or from upstream's number for it.
+pub fn parse_segment_type(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    if let Ok(n) = raw.parse::<usize>() {
+        return SEGMENT_TYPES.get(n).copied();
+    }
+    SEGMENT_TYPES.iter().find(|t| t.eq_ignore_ascii_case(raw)).copied()
+}
+
+/// A segment's id: a GUID made from its item, provider, type and span, so that the same
+/// segment has the same id on every request and every run.
+pub fn segment_id(item_id: &str, provider: &str, segment_type: &str, start_ticks: i64, end_ticks: i64) -> String {
+    let key = format!("{}|{provider}|{segment_type}|{start_ticks}|{end_ticks}", normalize_id(item_id));
+    let digest = Sha256::digest(key.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // An RFC 9562 version 8 (custom) UUID.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).simple().to_string()
+}
+
+/// The segment part of a library's options, stored with the provider part in
+/// `libraries.options_json`. `DisabledMediaSegmentProviders` is upstream's; the chapter
+/// patterns are jellyfin-rust's own.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct SegmentOptions {
+    /// Segment provider names (case-insensitive) this library does not use.
+    pub disabled_media_segment_providers: Vec<String>,
+    /// `None` while the library uses the default patterns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_segment_patterns: Option<ChapterPatterns>,
+}
+
+impl SegmentOptions {
+    pub fn from_library(library: &LibraryRow) -> SegmentOptions {
+        serde_json::from_str(&library.options_json).unwrap_or_default()
+    }
+
+    pub fn is_disabled(&self, provider_name: &str) -> bool {
+        self.disabled_media_segment_providers.iter().any(|d| d.trim().eq_ignore_ascii_case(provider_name))
+    }
+
+    pub fn chapters_enabled(&self) -> bool {
+        !self.is_disabled(CHAPTERS_PROVIDER_NAME)
+    }
+
+    pub fn patterns(&self) -> ChapterPatterns {
+        self.chapter_segment_patterns.clone().unwrap_or_default()
+    }
+
+    /// The compiled chapter patterns; the defaults when the stored ones do not compile.
+    pub fn matcher(&self) -> ChapterMatcher {
+        self.patterns().compile().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "stored chapter segment patterns are invalid, using the defaults");
+            ChapterMatcher::default()
+        })
+    }
+
+    /// As responses show them: with the patterns in use filled in.
+    pub fn effective(&self) -> SegmentOptions {
+        SegmentOptions { chapter_segment_patterns: Some(self.patterns()), ..self.clone() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_ids_are_stable_guids() {
+        let id = segment_id("0123456789ABCDEF0123456789abcdef", CHAPTERS_PROVIDER, "Intro", 10, 20);
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+        assert_eq!(&id[12..13], "8", "version 8");
+        assert_eq!(id, segment_id("01234567-89ab-cdef-0123-456789abcdef", CHAPTERS_PROVIDER, "Intro", 10, 20));
+        assert_ne!(id, segment_id("0123456789abcdef0123456789abcdef", CHAPTERS_PROVIDER, "Intro", 10, 21));
+        assert_ne!(id, segment_id("0123456789abcdef0123456789abcdef", API_PROVIDER, "Intro", 10, 20));
+    }
+
+    #[test]
+    fn segment_types_by_name_or_number() {
+        assert_eq!(parse_segment_type("intro"), Some("Intro"));
+        assert_eq!(parse_segment_type(" Unknown "), Some("Unknown"));
+        assert_eq!(parse_segment_type("5"), Some("Intro"));
+        assert_eq!(parse_segment_type("0"), Some("Unknown"));
+        assert_eq!(parse_segment_type("6"), None);
+        assert_eq!(parse_segment_type("Credits"), None);
+    }
+
+    #[test]
+    fn options_read_the_library_json() {
+        let lib = LibraryRow {
+            options_json: r#"{"MetadataFetcherOrder":["TVMaze"],"DisabledMediaSegmentProviders":["chapter names"]}"#.into(),
+            ..test_library()
+        };
+        let opts = SegmentOptions::from_library(&lib);
+        assert!(!opts.chapters_enabled(), "names match in any case");
+        assert_eq!(opts.patterns(), ChapterPatterns::default());
+        assert_eq!(opts.effective().chapter_segment_patterns, Some(ChapterPatterns::default()));
+        let none = SegmentOptions::from_library(&test_library());
+        assert!(none.chapters_enabled());
+        assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({ "DisabledMediaSegmentProviders": [] }));
+    }
+
+    #[test]
+    fn invalid_stored_patterns_fall_back_to_the_defaults() {
+        let opts = SegmentOptions {
+            chapter_segment_patterns: Some(ChapterPatterns { intro: "(".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(opts.matcher().classify("Intro", 0, None), Some("Intro"));
+    }
+
+    fn test_library() -> LibraryRow {
+        LibraryRow {
+            id: "lib".into(),
+            name: "Shows".into(),
+            collection_type: "tvshows".into(),
+            paths_json: "[]".into(),
+            created_at: String::new(),
+            options_json: "{}".into(),
+        }
+    }
+}
