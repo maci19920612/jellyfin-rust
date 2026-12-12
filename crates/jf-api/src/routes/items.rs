@@ -91,6 +91,9 @@ pub struct ItemsQueryParams {
     /// Only items these people (comma-separated ids) appear in.
     #[serde(alias = "PersonIds")]
     pub person_ids: Option<String>,
+    /// Optional fields to add; only `Trickplay` changes anything.
+    #[serde(alias = "Fields")]
+    pub fields: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -150,6 +153,11 @@ struct CreateCollectionQuery {
     ids: Option<String>,
 }
 
+/// Whether the comma-separated `Fields` list asks for `field` (ignoring case).
+fn wants_field(fields: Option<&str>, field: &str) -> bool {
+    fields.is_some_and(|f| f.split(',').any(|f| f.trim().eq_ignore_ascii_case(field)))
+}
+
 fn split_csv(val: Option<String>) -> Vec<String> {
     val.map(|s| {
         s.split(',')
@@ -201,6 +209,7 @@ async fn run_item_query(
             _ => {}
         }
     }
+    let fields = params.fields.clone();
     let years: Vec<i32> = split_csv(params.years)
         .into_iter()
         .filter_map(|y| y.parse::<i32>().ok())
@@ -228,7 +237,10 @@ async fn run_item_query(
     };
 
     let (rows, total) = state.db.query_items(&query).await?;
-    let items = hydrate_items(state, &user.id, user.is_admin, &rows).await?;
+    let mut items = hydrate_items(state, &user.id, user.is_admin, &rows).await?;
+    if wants_field(fields.as_deref(), "Trickplay") {
+        crate::trickplay::add_to_dtos(state, &mut items).await?;
+    }
 
     Ok(Json(QueryResult {
         items,
@@ -370,6 +382,8 @@ async fn fetch_single_item(
     };
     let plugins = state.plugins.active().await;
     dto.external_urls = crate::external_urls::external_urls(&item, series.as_ref(), &plugins);
+    // A single item has every field, as upstream gives it.
+    crate::trickplay::add_to_dtos(state, std::slice::from_mut(&mut dto)).await?;
     Ok(Json(dto))
 }
 

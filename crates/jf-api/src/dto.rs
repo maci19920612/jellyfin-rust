@@ -434,6 +434,39 @@ pub struct BaseItemDto {
     pub taglines: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub external_urls: Vec<ExternalUrlDto>,
+    /// A video's trickplay sheets, `{mediaSourceId: {width: info}}`, when asked for (see
+    /// `crate::trickplay::add_to_dtos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trickplay: Option<BTreeMap<String, BTreeMap<String, TrickplayInfoDto>>>,
+}
+
+/// One width of a video's trickplay sheets (upstream `TrickplayInfoDto`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TrickplayInfoDto {
+    pub width: i64,
+    pub height: i64,
+    pub tile_width: i64,
+    pub tile_height: i64,
+    pub thumbnail_count: i64,
+    /// Milliseconds between two frames.
+    pub interval: i64,
+    /// Peak bits per second.
+    pub bandwidth: i64,
+}
+
+impl From<&jf_db::TrickplayInfoRow> for TrickplayInfoDto {
+    fn from(row: &jf_db::TrickplayInfoRow) -> Self {
+        Self {
+            width: row.width,
+            height: row.height,
+            tile_width: row.tile_width,
+            tile_height: row.tile_height,
+            thumbnail_count: row.thumbnail_count,
+            interval: row.interval_ms,
+            bandwidth: row.bandwidth,
+        }
+    }
 }
 
 /// A link to the item on another site, such as its TheTVDB page.
@@ -546,6 +579,7 @@ impl BaseItemDto {
             airs_after_season_number: row.airs_after_season_number,
             taglines: row.tagline.iter().cloned().collect(),
             external_urls: Vec::new(),
+            trickplay: None,
         }
     }
 
@@ -612,6 +646,7 @@ impl BaseItemDto {
             airs_after_season_number: None,
             taglines: vec![],
             external_urls: vec![],
+            trickplay: None,
         }
     }
 }

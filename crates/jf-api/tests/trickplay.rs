@@ -395,3 +395,43 @@ async fn sheets_follow_library_access_and_parental_ratings() {
         assert_eq!(get(&fx.h, &format!("{sheet}?stream_token={token}"), None, None).await.0, StatusCode::UNAUTHORIZED);
     }
 }
+
+#[tokio::test]
+async fn items_list_their_sheets_when_asked() {
+    let fx = fixture("tp_dto").await;
+    let id = fx.episode_id.clone();
+    // A single item always has the field: empty before any sheets are made.
+    let (st, item) = fx.h.json_req(Method::GET, &format!("/Items/{id}"), Some(&fx.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(item["Trickplay"], json!({}));
+
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let (_, item) = fx.h.json_req(Method::GET, &format!("/Items/{id}"), Some(&fx.token), None).await;
+    let info = &item["Trickplay"][&id]["160"];
+    assert_eq!(info["Width"], 160);
+    assert_eq!(info["Height"], 120);
+    assert_eq!(info["TileWidth"], 3);
+    assert_eq!(info["TileHeight"], 3);
+    assert_eq!(info["ThumbnailCount"], 6);
+    assert_eq!(info["Interval"], 5000);
+    assert!(info["Bandwidth"].as_i64().unwrap() > 0);
+    // Keyed by the media source.
+    assert_eq!(item["MediaSources"][0]["Id"], id);
+
+    let list = "/Items?Recursive=true&IncludeItemTypes=Episode";
+    let (_, plain) = fx.h.json_req(Method::GET, list, Some(&fx.token), None).await;
+    assert!(plain["Items"][0].get("Trickplay").is_none(), "only when asked for");
+    let (_, asked) = fx
+        .h
+        .json_req(Method::GET, &format!("{list}&Fields=Chapters,Trickplay"), Some(&fx.token), None)
+        .await;
+    assert_eq!(asked["Items"][0]["Trickplay"][&id]["160"]["ThumbnailCount"], 6);
+
+    // Folders have none.
+    let (_, series) = fx
+        .h
+        .json_req(Method::GET, "/Items?Recursive=true&IncludeItemTypes=Series&Fields=trickplay", Some(&fx.token), None)
+        .await;
+    assert!(series["Items"][0].get("Trickplay").is_none());
+}

@@ -11,6 +11,7 @@
 
 pub mod settings;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -21,6 +22,7 @@ use jf_media::trickplay::{capped_width, generate_trickplay, sheet_dir_name, Tric
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::dto::{BaseItemDto, TrickplayInfoDto};
 use crate::providers::ProviderOptions;
 use crate::state::AppState;
 use crate::tasks::{TaskInfoDto, TaskTriggerDto};
@@ -561,6 +563,32 @@ pub fn task_info() -> TaskInfoDto {
         is_hidden: false,
         key: TASK_ID.to_string(),
     }
+}
+
+/// Fills `Trickplay` of the videos among `dtos`: `{mediaSourceId: {width: info}}`, empty for a
+/// video without sheets.
+pub async fn add_to_dtos(state: &AppState, dtos: &mut [BaseItemDto]) -> Result<(), sqlx::Error> {
+    let is_video = |d: &BaseItemDto| !d.is_folder && d.media_type.as_deref() == Some("Video");
+    let ids: Vec<String> = dtos.iter().filter(|d| is_video(d)).map(|d| d.id.clone()).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let rows = state.db.get_trickplay_infos_for_items(&ids).await?;
+    for dto in dtos.iter_mut().filter(|d| is_video(d)) {
+        let widths: BTreeMap<String, TrickplayInfoDto> = rows
+            .get(&jf_db::normalize_id(&dto.id))
+            .into_iter()
+            .flatten()
+            .map(|r| (r.width.to_string(), TrickplayInfoDto::from(r)))
+            .collect();
+        let mut manifest = BTreeMap::new();
+        if !widths.is_empty() {
+            let source = dto.media_sources.first().map_or_else(|| dto.id.clone(), |m| m.id.clone());
+            manifest.insert(source, widths);
+        }
+        dto.trickplay = Some(manifest);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
