@@ -14,6 +14,7 @@ pub mod shows;
 pub mod startup;
 pub mod system;
 pub mod tasks;
+pub mod trickplay;
 pub mod users;
 
 use axum::Router;
@@ -41,4 +42,5 @@ pub fn router() -> Router<AppState> {
         .merge(livetv::routes())
         .merge(dlna::routes())
         .merge(plugins::routes())
+        .merge(trickplay::routes())
 }

@@ -267,3 +267,131 @@ async fn the_running_task_can_be_cancelled() {
     let (st, _) = fx.h.json_req(Method::DELETE, &url, Some(&fx.token), None).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
+
+/// Logs in as a new non-admin user, "viewer"; returns their token and id.
+async fn viewer(fx: &Fixture) -> (String, String) {
+    let token = common::test_plugin::login_as_viewer(&fx.h, &fx.token).await;
+    let user = fx.h.state.db.get_user_by_name("viewer").await.unwrap().unwrap();
+    (token, user.id)
+}
+
+async fn get(h: &TestHarness, uri: &str, token: Option<&str>, etag: Option<&str>) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+    let mut req = http::Request::builder().uri(uri);
+    if let Some(token) = token {
+        req = req.header("X-Emby-Token", token);
+    }
+    if let Some(etag) = etag {
+        req = req.header(http::header::IF_NONE_MATCH, etag);
+    }
+    h.send(req.body(axum::body::Body::empty()).unwrap()).await
+}
+
+#[tokio::test]
+async fn the_playlist_and_sheets_are_served_with_a_scoped_token() {
+    let fx = fixture("tp_endpoints").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let id = &fx.episode_id;
+
+    let (st, headers, body) = get(&fx.h, &format!("/Videos/{id}/Trickplay/160/tiles.m3u8"), Some(&fx.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(headers[http::header::CONTENT_TYPE], "application/x-mpegURL");
+    let playlist = String::from_utf8(body).unwrap();
+    assert!(playlist.starts_with("#EXTM3U\n"), "{playlist}");
+    assert!(playlist.contains("#EXT-X-IMAGES-ONLY\n"), "{playlist}");
+    assert!(playlist.contains("#EXTINF:30,\n#EXT-X-TILES:RESOLUTION=160x120,LAYOUT=3x3,DURATION=5\n"), "{playlist}");
+    assert!(!playlist.contains(&fx.token), "the session token must not be in the playlist");
+    let sheet_url = playlist.lines().find(|l| l.starts_with("0.jpg?")).unwrap();
+    assert!(sheet_url.starts_with(&format!("0.jpg?MediaSourceId={id}&stream_token=st1.")), "{sheet_url}");
+
+    // The sheet URL works on its own, as a CSS background would fetch it.
+    let url = format!("/Videos/{id}/Trickplay/160/{sheet_url}");
+    let (st, headers, jpeg) = get(&fx.h, &url, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(headers[http::header::CONTENT_TYPE], "image/jpeg");
+    assert!(headers[http::header::CACHE_CONTROL].to_str().unwrap().contains("max-age="));
+    assert_eq!(&jpeg[..2], [0xFF, 0xD8]);
+    let etag = headers[http::header::ETAG].to_str().unwrap().to_string();
+    let (st, _, body) = get(&fx.h, &url, None, Some(&etag)).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    // The token covers images only, not the video.
+    let token = sheet_url.split("stream_token=").nth(1).unwrap();
+    let (st, _, _) = get(&fx.h, &format!("/Videos/{id}/stream?static=true&stream_token={token}"), None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Upstream's route name, and the session token as upstream clients send it.
+    let (st, _, _) = get(&fx.h, &format!("/Videos/{id}/TrickPlay/160/0.jpg?ApiKey={}", fx.token), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = get(&fx.h, &format!("/Videos/{id}/TrickPlay/160/tiles.m3u8?MediaSourceId={id}"), Some(&fx.token), None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    for missing in [
+        format!("/Videos/{id}/Trickplay/320/tiles.m3u8"),
+        format!("/Videos/{id}/Trickplay/160/1.jpg"),
+        format!("/Videos/{id}/Trickplay/160/-1.jpg"),
+        format!("/Videos/{id}/Trickplay/160/0.png"),
+        format!("/Videos/{id}/Trickplay/abc/0.jpg"),
+        format!("/Videos/{id}/Trickplay/160/0.jpg?MediaSourceId=ffff0000000000000000000000000000"),
+    ] {
+        let (st, _, _) = get(&fx.h, &missing, Some(&fx.token), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
+    }
+    let (st, _, _) = get(&fx.h, &format!("/Videos/{id}/Trickplay/160/0.jpg"), None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = get(&fx.h, &format!("/Videos/{id}/Trickplay/160/0.jpg?stream_token=st1.forged.sig"), None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sheets_follow_library_access_and_parental_ratings() {
+    let fx = fixture("tp_access").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let id = fx.episode_id.clone();
+    let sheet = format!("/Videos/{id}/Trickplay/160/0.jpg");
+    let playlist = format!("/Videos/{id}/Trickplay/160/tiles.m3u8");
+
+    let (viewer_token, viewer_id) = viewer(&fx).await;
+    assert_eq!(get(&fx.h, &sheet, Some(&viewer_token), None).await.0, StatusCode::OK);
+    // An images token of the viewer works like their session.
+    let (st, minted) = fx.h.json_req(Method::POST, "/Auth/ImageToken", Some(&viewer_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let images = minted["StreamToken"].as_str().unwrap().to_string();
+    let with_token = format!("{sheet}?stream_token={images}");
+    assert_eq!(get(&fx.h, &with_token, None, None).await.0, StatusCode::OK);
+
+    // Without access to the library: as if there were nothing.
+    let other = fx.h.state.db.create_library("Other", "movies", &[]).await.unwrap();
+    let policy = json!({ "EnableAllFolders": false, "EnabledFolders": [other.id] });
+    let (st, _) = fx.h.json_req(Method::POST, &format!("/Users/{viewer_id}/Policy"), Some(&fx.token), Some(policy)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    for url in [&sheet, &playlist] {
+        assert_eq!(get(&fx.h, url, Some(&viewer_token), None).await.0, StatusCode::NOT_FOUND, "{url}");
+    }
+    assert_eq!(get(&fx.h, &with_token, None, None).await.0, StatusCode::NOT_FOUND);
+
+    // Above the viewer's parental rating: the same.
+    let policy = json!({ "EnableAllFolders": true, "EnabledFolders": [], "MaxParentalRating": 10 });
+    let (st, _) = fx.h.json_req(Method::POST, &format!("/Users/{viewer_id}/Policy"), Some(&fx.token), Some(policy)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(get(&fx.h, &sheet, Some(&viewer_token), None).await.0, StatusCode::OK);
+    let mut item = fx.h.state.db.get_item_by_id(&id).await.unwrap().unwrap();
+    item.official_rating = Some("TV-MA".into());
+    fx.h.state.db.upsert_item(&item).await.unwrap();
+    for url in [&sheet, &playlist] {
+        assert_eq!(get(&fx.h, url, Some(&viewer_token), None).await.0, StatusCode::NOT_FOUND, "{url}");
+    }
+    // The admin still sees it.
+    assert_eq!(get(&fx.h, &sheet, Some(&fx.token), None).await.0, StatusCode::OK);
+
+    // A token for another item's media does not cover these sheets.
+    let (st, minted) = fx
+        .h
+        .json_req(Method::POST, &format!("/Items/{}/StreamToken", other.id), Some(&fx.token), None)
+        .await;
+    if st == StatusCode::OK {
+        let token = minted["StreamToken"].as_str().unwrap();
+        assert_eq!(get(&fx.h, &format!("{sheet}?stream_token={token}"), None, None).await.0, StatusCode::UNAUTHORIZED);
+    }
+}
