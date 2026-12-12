@@ -9,6 +9,9 @@ use crate::api;
 use crate::icons;
 use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
 
+mod loaded;
+use loaded::element_time_offset;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectRatio {
     Auto,
@@ -1114,16 +1117,13 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 if !is_direct && buffering && t < 0.05 {
                     return;
                 }
-                let total = if is_direct {
+                if is_direct {
                     let d = v.duration();
                     if d.is_finite() && d > 0.0 {
                         duration_secs.set(d);
                     }
-                    t
-                } else {
-                    base + t
-                };
-                current_time.set(total);
+                }
+                current_time.set(element_time_offset(is_direct, base) + t);
             }
         })
     };
@@ -2045,11 +2045,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
             {
                 if active_subtitle.is_some() && !sub_cues.is_empty() {
-                    let stream_time = if is_direct {
-                        *current_time
-                    } else {
-                        (*current_time - *base_offset).max(0.0)
-                    };
+                    let stream_time =
+                        (*current_time - element_time_offset(is_direct, *base_offset)).max(0.0);
                     let cue_t = stream_time - *sub_offset_secs;
                     let active_texts: Vec<&str> = sub_cues
                         .iter()
