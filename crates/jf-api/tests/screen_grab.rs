@@ -161,3 +161,29 @@ async fn grabs_from_before_are_taken_again_once() {
     assert!(!jf_api::screen_grab::migrate(&fx.h.state).await);
     assert!(old.exists());
 }
+
+#[tokio::test]
+async fn a_refresh_lists_no_grab_for_a_movie() {
+    let media = ScratchDir::new("grab_movie");
+    let movie = media.path().join("Alpha (2001)/Alpha (2001).mkv");
+    make_video(&movie);
+    let h = TestHarness::new_with_media("grab_movie", media.path().to_path_buf()).await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let library = h
+        .state
+        .db
+        .create_library("Movies", "movies", &[media.path().to_string_lossy().into_owned()])
+        .await
+        .unwrap();
+    let off = json!({ "DisabledMetadataFetchers": ["TheMovieDb", "TVMaze"], "DisabledImageFetchers": ["TheMovieDb", "TVMaze"] });
+    h.state.db.set_library_options(&library.id, &off.to_string()).await.unwrap();
+    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir).await.unwrap();
+    let id = h.state.db.get_item_by_path(&movie.to_string_lossy()).await.unwrap().unwrap().id;
+
+    let url = format!("/Items/{id}/Refresh?ImageRefreshMode=FullRefresh&ReplaceAllImages=true");
+    let (st, _) = h.json_req(Method::POST, &url, Some(&token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // The frame is made, but a movie's poster comes from the providers when it is first shown.
+    assert!(jf_api::screen_grab::grab_path(&h.state.data_dir, &id).is_file());
+    assert!(h.state.db.get_item_image(&id, "Primary").await.unwrap().is_none());
+}

@@ -447,7 +447,12 @@ async fn refresh_images(
         }
         for source in &sources {
             if source.id == SourceId::Builtin(Builtin::ScreenGrabber) {
-                if image_type == ImageType::Primary && crate::screen_grab::register(state, item).await {
+                // Episodes only: a listed grab would keep a movie from getting its poster from
+                // the providers when it is first shown (see `crate::screen_grab`).
+                if image_type == ImageType::Primary
+                    && kind == ItemKind::Episode
+                    && crate::screen_grab::register(state, item).await
+                {
                     break;
                 }
                 continue;
