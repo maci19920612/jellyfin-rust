@@ -44,6 +44,8 @@ pub struct AppState {
     /// Signs and verifies stream tokens (see `jf_auth::stream_token`). Random per process
     /// unless set with [`Self::with_stream_token_secret`].
     pub stream_token_secret: Arc<[u8]>,
+    /// Trickplay work in progress (see `crate::trickplay`).
+    pub trickplay: crate::trickplay::Trickplay,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -94,6 +96,7 @@ impl AppState {
             trusted_proxies: Default::default(),
             setup_token: None,
             stream_token_secret: Arc::from(jf_auth::stream_token::generate_secret()),
+            trickplay: Default::default(),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -292,6 +295,7 @@ impl AppState {
                 Ok(summary) => {
                     let thumbs =
                         crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
+                    crate::trickplay::after_scan(&state).await;
                     info!(
                         libraries = summary.libraries_scanned,
                         upserted = summary.items_upserted,
@@ -444,6 +448,7 @@ impl AppState {
                         Ok(_) => {
                             crate::routes::metadata::pregenerate_missing_thumbnails(&state, None)
                                 .await;
+                            crate::trickplay::after_scan(&state).await;
                             None
                         }
                         Err(e) => Some(e.to_string()),
@@ -453,6 +458,7 @@ impl AppState {
                     state.transcode.cleanup_all().await;
                     None
                 }
+                crate::trickplay::TASK_ID => crate::trickplay::run_task(&state).await.err(),
                 plugin_task if crate::tasks::is_plugin_task(plugin_task) => state.run_plugin_task(plugin_task).await.err(),
                 _ => Some(format!("Unknown task {id}")),
             };

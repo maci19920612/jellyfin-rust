@@ -1,0 +1,264 @@
+//! Making, refreshing and deleting trickplay sheets: the task, the scan hook and deletion.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::{ffmpeg_bin, ScratchDir, TestHarness};
+use http::{Method, StatusCode};
+use jf_api::trickplay::{self, settings, TrickplayOptions};
+use jf_db::{LibraryRow, TrickplayInfoRow};
+use serde_json::json;
+
+/// A 30 s 320x240 H.264 + AAC episode in `media/Show/Season 01/`.
+fn make_episode(media: &Path) -> PathBuf {
+    let dir = media.join("Show").join("Season 01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Show - S01E01.mkv");
+    let status = Command::new(ffmpeg_bin())
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=30:size=320x240:rate=10"])
+        .args(["-f", "lavfi", "-i", "sine=duration=30"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "10"])
+        .args(["-c:a", "aac", "-shortest"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    file
+}
+
+struct Fixture {
+    h: TestHarness,
+    token: String,
+    _media: ScratchDir,
+    file: PathBuf,
+    library: LibraryRow,
+    episode_id: String,
+}
+
+async fn fixture(name: &str) -> Fixture {
+    let media = ScratchDir::new(name);
+    let file = make_episode(media.path());
+    let h = TestHarness::new_with_media(name, media.path().to_path_buf()).await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let library = h
+        .state
+        .db
+        .create_library("Shows", "tvshows", &[media.path().to_string_lossy().into_owned()])
+        .await
+        .unwrap();
+    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir).await.unwrap();
+    let episode = h.state.db.get_item_by_path(&file.to_string_lossy()).await.unwrap().expect("scanned episode");
+    settings::save(
+        &h.state.db,
+        &TrickplayOptions { interval: 5_000, width_resolutions: vec![160], tile_width: 3, tile_height: 3, ..Default::default() },
+    )
+    .await
+    .unwrap();
+    Fixture { h, token, _media: media, file, library, episode_id: episode.id }
+}
+
+impl Fixture {
+    async fn set_switches(&self, switches: serde_json::Value) {
+        let body = json!({ "Id": self.library.id, "LibraryOptions": switches });
+        let (st, _) = self
+            .h
+            .json_req(Method::POST, "/Library/VirtualFolders/LibraryOptions", Some(&self.token), Some(body))
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+
+    async fn rows(&self) -> Vec<TrickplayInfoRow> {
+        self.h.state.db.get_trickplay_infos(&self.episode_id).await.unwrap()
+    }
+
+    fn data_root(&self) -> PathBuf {
+        trickplay::data_root(&self.h.state.data_dir, &self.episode_id)
+    }
+
+    fn media_root(&self) -> PathBuf {
+        self.file.parent().unwrap().join("Show - S01E01.trickplay")
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn the_task_makes_sheets_only_for_enabled_libraries_and_keeps_them_current() {
+    let fx = fixture("tp_task").await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert!(fx.rows().await.is_empty(), "trickplay is off by default");
+    assert!(!fx.data_root().exists());
+
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let rows = fx.rows().await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!((row.width, row.height, row.tile_width, row.tile_height), (160, 120, 3, 3));
+    assert_eq!((row.thumbnail_count, row.interval_ms), (6, 5_000));
+    assert!(row.bandwidth > 0);
+    assert_eq!(row.media_dir, None);
+    assert_eq!(names(&fx.data_root()), ["160 - 3x3"]);
+    assert_eq!(names(&fx.data_root().join("160 - 3x3")), ["0.jpg"]);
+    let task = fx.h.state.tasks.get(trickplay::TASK_ID).await.expect("task listed");
+    assert_eq!(task.name, "Generate Trickplay Images");
+
+    // Nothing changed: nothing is made again.
+    let item = fx.h.state.db.get_item_by_id(&fx.episode_id).await.unwrap().unwrap();
+    let options = settings::load(&fx.h.state.db).await.unwrap();
+    let switches = jf_api::trickplay::LibraryTrickplay { enable_trickplay_image_extraction: true, ..Default::default() };
+    let cancel = fx.h.state.trickplay.token();
+    let again = trickplay::refresh_item(&fx.h.state, &item, &options, switches, &cancel).await.unwrap();
+    assert_eq!(again, trickplay::Refreshed::Current);
+
+    // New tile sizes and widths: the old sheets go, new ones come.
+    settings::save(
+        &fx.h.state.db,
+        &TrickplayOptions { interval: 5_000, width_resolutions: vec![160, 1280], tile_width: 2, tile_height: 2, ..Default::default() },
+    )
+    .await
+    .unwrap();
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let widths: Vec<i64> = fx.rows().await.iter().map(|r| r.width).collect();
+    // 1280 is wider than the video: its own width instead.
+    assert_eq!(widths, [160, 320]);
+    assert_eq!(names(&fx.data_root()), ["160 - 2x2", "320 - 2x2"]);
+    assert_eq!(names(&fx.data_root().join("160 - 2x2")), ["0.jpg", "1.jpg"]);
+
+    // The file changes: made again.
+    let before = fx.rows().await[0].created_at.clone();
+    let file = std::fs::OpenOptions::new().append(true).open(&fx.file).unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+    drop(file);
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert_ne!(fx.rows().await[0].created_at, before);
+
+    // Trickplay off: the sheets go.
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": false })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert!(fx.rows().await.is_empty());
+    assert!(!fx.data_root().exists());
+    assert!(!fx.h.state.data_dir.join("trickplay").join(&fx.episode_id[..2]).exists());
+}
+
+#[tokio::test]
+async fn sheets_saved_with_media_move_when_the_switch_changes() {
+    let fx = fixture("tp_media").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let rows = fx.rows().await;
+    // The canonical folder of the video.
+    let canonical = std::fs::canonicalize(fx.file.parent().unwrap()).unwrap().join("Show - S01E01.trickplay");
+    assert_eq!(rows[0].media_dir.as_deref(), Some(canonical.to_string_lossy().as_ref()));
+    assert_eq!(names(&fx.media_root()), ["160 - 3x3"]);
+    assert!(!fx.data_root().exists());
+
+    fx.set_switches(json!({ "SaveTrickplayWithMedia": false })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert_eq!(fx.rows().await[0].media_dir, None);
+    assert!(!fx.media_root().exists());
+    assert_eq!(names(&fx.data_root()), ["160 - 3x3"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_trickplay_folder_next_to_the_video_is_not_written_through() {
+    let fx = fixture("tp_link").await;
+    let elsewhere = ScratchDir::new("tp_link_target");
+    std::os::unix::fs::symlink(elsewhere.path(), fx.media_root()).unwrap();
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert!(fx.rows().await.is_empty());
+    assert!(names(elsewhere.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_scan_makes_sheets_where_asked_and_drops_those_of_removed_files() {
+    let fx = fixture("tp_scan").await;
+    let mut options = settings::load(&fx.h.state.db).await.unwrap();
+    options.scan_behavior = settings::ScanBehavior::Blocking;
+    settings::save(&fx.h.state.db, &options).await.unwrap();
+
+    // Enabled, but not during scans: nothing.
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::after_scan(&fx.h.state).await;
+    assert!(fx.rows().await.is_empty());
+
+    fx.set_switches(json!({ "ExtractTrickplayImagesDuringLibraryScan": true })).await;
+    trickplay::after_scan(&fx.h.state).await;
+    assert_eq!(fx.rows().await.len(), 1);
+
+    std::fs::remove_file(&fx.file).unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    assert!(fx.h.state.db.get_item_by_id(&fx.episode_id).await.unwrap().is_none());
+    // A folder of sheets nothing lists goes too.
+    let stray = trickplay::data_root(&fx.h.state.data_dir, "ffff0000000000000000000000000000");
+    std::fs::create_dir_all(stray.join("160 - 3x3")).unwrap();
+    trickplay::after_scan(&fx.h.state).await;
+    assert!(fx.rows().await.is_empty());
+    assert!(!fx.data_root().exists());
+    assert!(!stray.exists());
+}
+
+#[tokio::test]
+async fn deleting_an_item_deletes_its_sheets() {
+    let fx = fixture("tp_delete").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert!(fx.media_root().is_dir());
+
+    let (st, _) = fx
+        .h
+        .json_req(Method::DELETE, &format!("/Items/{}", fx.episode_id), Some(&fx.token), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(fx.rows().await.is_empty());
+    assert!(!fx.media_root().exists());
+    assert!(!fx.file.exists());
+}
+
+#[tokio::test]
+async fn deleting_a_video_removes_a_trickplay_folder_nothing_lists() {
+    let fx = fixture("tp_delete_untracked").await;
+    // As upstream Jellyfin leaves them.
+    std::fs::create_dir_all(fx.media_root().join("320 - 10x10")).unwrap();
+    std::fs::write(fx.media_root().join("320 - 10x10/0.jpg"), b"jpeg").unwrap();
+    let (st, _) = fx
+        .h
+        .json_req(Method::DELETE, &format!("/Items/{}", fx.episode_id), Some(&fx.token), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(!fx.media_root().exists());
+}
+
+#[tokio::test]
+async fn the_running_task_can_be_cancelled() {
+    let fx = fixture("tp_cancel").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    let state = fx.h.state.clone();
+    fx.h.state.trickplay.cancel();
+    // A token taken after a cancel is live; one taken before is not.
+    let token = fx.h.state.trickplay.token();
+    assert!(!token.is_cancelled());
+    let run = tokio::spawn(async move { trickplay::run_task(&state).await });
+    fx.h.state.trickplay.cancel();
+    assert!(token.is_cancelled());
+    let result = run.await.unwrap();
+    // Either it was stopped, or it had finished its one video first.
+    assert!(result.is_ok() || result == Err("Cancelled".to_string()), "{result:?}");
+
+    let viewer = common::test_plugin::login_as_viewer(&fx.h, &fx.token).await;
+    let url = format!("/ScheduledTasks/Running/{}", trickplay::TASK_ID);
+    let (st, _) = fx.h.json_req(Method::DELETE, &url, Some(&viewer), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = fx.h.json_req(Method::DELETE, &url, Some(&fx.token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}

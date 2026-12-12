@@ -207,6 +207,8 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         state.db.get_config("metadata_country").await?.unwrap_or_else(|| "US".into()),
     );
     let state = state.with_plugins(plugin_host.clone());
+    // The "Generate Trickplay Images" task, daily at 03:00 as upstream's default trigger.
+    jf_api::trickplay::spawn_daily_task(state.clone());
     {
         let host = plugin_host.clone();
         tokio::spawn(async move { host.start_all().await });
