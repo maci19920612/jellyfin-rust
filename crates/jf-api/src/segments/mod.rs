@@ -148,18 +148,27 @@ impl Visibility<'_> {
 }
 
 /// Stored segments that count, merged with the chapter segments (when the library uses chapter
-/// names), without repeats of the same type and span, by start.
+/// names), by start. A stored segment (from a plugin, an import or the API) takes the place of
+/// the chapter segments of its type that it overlaps; stored segments of the same type and span
+/// are listed once.
 pub fn merge(stored: Vec<MediaSegmentRow>, chapters: Vec<MediaSegmentDto>, vis: &Visibility<'_>) -> Vec<MediaSegmentDto> {
     let mut out: Vec<MediaSegmentDto> = Vec::new();
-    let candidates = stored.into_iter().filter(|r| vis.counts(&r.provider_id)).map(|r| r.segment);
-    let chapters = if vis.options.chapters_enabled() { chapters } else { Vec::new() };
-    for seg in candidates.chain(chapters) {
+    for seg in stored.into_iter().filter(|r| vis.counts(&r.provider_id)).map(|r| r.segment) {
         let repeat = out.iter().any(|s| {
             s.segment_type == seg.segment_type && s.start_ticks == seg.start_ticks && s.end_ticks == seg.end_ticks
         });
         if !repeat {
             out.push(seg);
         }
+    }
+    if vis.options.chapters_enabled() {
+        let overlapped = |seg: &MediaSegmentDto| {
+            out.iter().any(|s| {
+                s.segment_type == seg.segment_type && s.start_ticks < seg.end_ticks && seg.start_ticks < s.end_ticks
+            })
+        };
+        let kept: Vec<MediaSegmentDto> = chapters.into_iter().filter(|seg| !overlapped(seg)).collect();
+        out.extend(kept);
     }
     out.sort_by(|a, b| (a.start_ticks, a.end_ticks).cmp(&(b.start_ticks, b.end_ticks)));
     out
@@ -313,6 +322,22 @@ mod tests {
         let chapters = vec![row(CHAPTERS_PROVIDER, "Intro", 12, 22).segment, row(CHAPTERS_PROVIDER, "Outro", 90, 100).segment];
         let merged = merge(stored, chapters, &vis);
         assert_eq!(spans(&merged), [("Recap", 0), ("Intro", 12), ("Unknown", 50), ("Outro", 90)]);
+    }
+
+    #[test]
+    fn stored_segments_replace_overlapping_chapter_segments_of_their_type() {
+        let names = HashMap::new();
+        let options = SegmentOptions::default();
+        let vis = Visibility { options: &options, plugin_names: &names };
+        let stored = vec![row(API_PROVIDER, "Intro", 22, 52)];
+        let chapters = vec![
+            row(CHAPTERS_PROVIDER, "Recap", 0, 20).segment,
+            row(CHAPTERS_PROVIDER, "Intro", 20, 50).segment,
+            row(CHAPTERS_PROVIDER, "Intro", 60, 70).segment,
+            row(CHAPTERS_PROVIDER, "Outro", 50, 60).segment,
+        ];
+        let merged = merge(stored, chapters, &vis);
+        assert_eq!(spans(&merged), [("Recap", 0), ("Intro", 22), ("Outro", 50), ("Intro", 60)]);
     }
 
     #[test]

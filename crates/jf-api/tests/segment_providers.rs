@@ -120,7 +120,7 @@ async fn plugin_segments_by_file_and_disabled_providers() {
         segs["Items"].as_array().unwrap().iter().map(|s| s["StartTicks"].as_i64().unwrap() / TICKS).collect()
     };
     let (_, segs) = h.json_req(Method::GET, &format!("/MediaSegments/{}", episode.id), Some(&token), None).await;
-    assert_eq!(starts(&segs), [0, 20, 25, 150], "the plugin's Intro with the chapter segments");
+    assert_eq!(starts(&segs), [0, 25, 150], "the plugin's Intro instead of the chapter one it overlaps");
 
     // A library that disables the plugin's provider hides its segments and stops asking it.
     let lib = h.state.db.get_library(&episode.library_id).await.unwrap().unwrap();

@@ -117,6 +117,13 @@ async fn stored_and_chapter_segments_are_merged() {
     h.json_req(Method::POST, &format!("/MediaSegments/{E01}"), Some(&token), Some(same)).await;
     let all = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
     assert_eq!(types(&all), ["Recap", "Intro", "Outro", "Preview"]);
+
+    // A corrected Intro takes the place of the chapter Intro it overlaps.
+    let corrected = json!([{ "Type": "Intro", "StartTicks": 22 * TICKS, "EndTicks": 52 * TICKS }]);
+    h.json_req(Method::POST, &format!("/MediaSegments/{E01}"), Some(&token), Some(corrected)).await;
+    let all = segments(&h, &token, &format!("/MediaSegments/{E01}")).await;
+    assert_eq!(types(&all), ["Recap", "Intro", "Outro", "Preview"]);
+    assert_eq!(all[1]["StartTicks"], 22 * TICKS);
 }
 
 #[tokio::test]
