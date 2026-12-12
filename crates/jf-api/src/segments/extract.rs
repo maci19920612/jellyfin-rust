@@ -250,18 +250,19 @@ fn is_segment_item(item: &ItemRow) -> bool {
 pub async fn run_all(state: &AppState, ask: AskPlugins, progress: impl Fn(f64)) -> Result<usize, sqlx::Error> {
     let total = state.db.count_segment_items().await?;
     let mut run = Run::new(state, ask).await;
-    let (mut offset, mut changed) = (0i64, 0usize);
+    let (mut after, mut done, mut changed) = (None::<String>, 0i64, 0usize);
     loop {
-        let page = state.db.list_segment_items(offset, PAGE).await?;
-        if page.is_empty() {
+        let page = state.db.list_segment_items(after.as_deref(), PAGE).await?;
+        let Some(last) = page.last() else {
             break;
-        }
+        };
+        after = Some(last.id.clone());
         for item in &page {
             changed += run.item(item).await;
         }
-        offset += page.len() as i64;
+        done += page.len() as i64;
         if total > 0 {
-            progress(100.0 * offset as f64 / total as f64);
+            progress((100.0 * done as f64 / total as f64).min(100.0));
         }
     }
     if changed > 0 {
@@ -280,14 +281,25 @@ pub async fn after_scan(state: &AppState) {
     }
 }
 
+/// How often a scan's step checks whether the Media Segment Scan task has finished, and how long
+/// it waits at most.
+const WAIT_STEP: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
 /// Starts [`after_scan`] in the background as a run of the Media Segment Scan task, so the scan
-/// does not wait for plugins and the dashboard shows the progress. Does nothing when the task
-/// is already running.
+/// does not wait for plugins and the dashboard shows the progress. When the task is already
+/// running (it may have passed this scan's new items), waits for it to finish first.
 pub fn spawn_after_scan(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
-        if !state.tasks.mark_running(TASK_ID).await {
-            return;
+        let mut waited = std::time::Duration::ZERO;
+        while !state.tasks.mark_running(TASK_ID).await {
+            if waited >= MAX_WAIT {
+                warn!("media segment step after the scan skipped: the task kept running");
+                return;
+            }
+            tokio::time::sleep(WAIT_STEP).await;
+            waited += WAIT_STEP;
         }
         let started = Utc::now().to_rfc3339();
         let (tasks, id) = (state.tasks.clone(), TASK_ID);

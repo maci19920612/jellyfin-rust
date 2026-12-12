@@ -168,14 +168,16 @@ impl Db {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
-    /// A page of the items segment providers work on: video files that exist in a library.
-    pub async fn list_segment_items(&self, offset: i64, limit: i64) -> Result<Vec<ItemRow>, sqlx::Error> {
+    /// A page of the items segment providers work on (video files that exist in a library), by
+    /// id, after the item with id `after` (from the start for `None`). Paging by the last id
+    /// seen, not by position, skips nothing when items are added or deleted between pages.
+    pub async fn list_segment_items(&self, after: Option<&str>, limit: i64) -> Result<Vec<ItemRow>, sqlx::Error> {
         sqlx::query_as::<_, ItemRow>(&format!(
             "SELECT * FROM items WHERE item_type IN {SEGMENT_ITEM_TYPES} AND path IS NOT NULL
-             AND is_virtual = 0 ORDER BY id LIMIT ? OFFSET ?"
+             AND is_virtual = 0 AND id > ? ORDER BY id LIMIT ?"
         ))
+        .bind(after.map(normalize_id).unwrap_or_default())
         .bind(limit)
-        .bind(offset)
         .fetch_all(self.pool())
         .await
     }
@@ -287,10 +289,32 @@ mod tests {
     #[tokio::test]
     async fn segment_items_are_files_with_media() {
         let (db, item) = db_with_item().await;
-        let page = db.list_segment_items(0, 100).await.unwrap();
+        let page = db.list_segment_items(None, 100).await.unwrap();
         assert_eq!(page.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), [item.as_str()]);
-        assert!(db.list_segment_items(1, 100).await.unwrap().is_empty());
+        assert!(db.list_segment_items(Some(&item), 100).await.unwrap().is_empty());
         assert_eq!(db.count_segment_items().await.unwrap(), 1);
+    }
+
+    /// Pages continue after the last item seen, so items deleted meanwhile skip nothing.
+    #[tokio::test]
+    async fn segment_item_pages_survive_deletions() {
+        let (db, first) = db_with_item().await;
+        let lib = db.list_libraries().await.unwrap().remove(0);
+        for id in ["1123456789abcdef0123456789abcdef", "2123456789abcdef0123456789abcdef"] {
+            let item = ItemRow {
+                id: id.into(),
+                library_id: lib.id.clone(),
+                item_type: "Movie".into(),
+                path: Some(format!("/media/{id}.mkv")),
+                ..Default::default()
+            };
+            db.upsert_item(&item).await.unwrap();
+        }
+        let page = db.list_segment_items(None, 1).await.unwrap();
+        assert_eq!(page[0].id, first);
+        sqlx::query("DELETE FROM items WHERE id = ?").bind(&first).execute(db.pool()).await.unwrap();
+        let next = db.list_segment_items(Some(&first), 1).await.unwrap();
+        assert_eq!(next[0].id, "1123456789abcdef0123456789abcdef");
     }
 
     /// Writers on other connections between a replacement's read and its write must not make

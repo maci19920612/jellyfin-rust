@@ -187,6 +187,25 @@ async fn a_failing_plugin_is_asked_again_at_the_next_scan() {
 }
 
 #[tokio::test]
+async fn a_scan_during_a_segment_run_runs_its_step_afterwards() {
+    let h = TestHarness::new("segments_scan_waits").await;
+    let (_token, _) = h.complete_setup_and_login().await;
+    let episode = library(&h, json!({}), true).await;
+    let provider = format!("plugin:{}", test_plugin::NID);
+    assert!(h.state.tasks.mark_running("TaskExtractMediaSegments").await, "a run is going");
+    jf_api::segments::extract::spawn_after_scan(&h.state);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(h.state.db.segment_runs_for_provider(&provider).await.unwrap().is_empty());
+    h.state.tasks.mark_finished("TaskExtractMediaSegments", String::new(), None).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !h.state.db.segment_runs_for_provider(&provider).await.unwrap().contains(&episode.id) {
+        assert!(std::time::Instant::now() < deadline, "the scan's step ran after the other run");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    h.state.plugins.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn library_scans_run_the_segment_step() {
     let h = TestHarness::new("segments_scan_task").await;
     let (token, _) = h.complete_setup_and_login().await;
