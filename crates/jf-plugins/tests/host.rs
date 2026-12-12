@@ -357,3 +357,24 @@ async fn answers_segments() {
     assert!(host.get_segments(ID, other).await.unwrap().is_empty());
     host.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn segments_pause_after_three_failures_in_a_row() {
+    let (db, root) = setup("segments-breaker", json!({ "mode": "ok", "segmentsFail": true })).await;
+    let timings = Timings { segments_pause: Duration::from_millis(400), ..fast() };
+    let host = host(&db, &root, timings);
+    host.start_all().await;
+    let params = SegmentsParams { kind: ItemKind::Movie, lookup: Lookup::default(), runtime_ticks: None, chapters: vec![] };
+    for _ in 0..3 {
+        let err = host.get_segments(ID, params.clone()).await.unwrap_err();
+        assert!(matches!(err, HostError::Plugin(_)), "{err:?}");
+    }
+    // Paused: answered at once, without asking the plugin.
+    let err = host.get_segments(ID, params.clone()).await.unwrap_err();
+    assert!(matches!(err, HostError::Unavailable(_)), "{err:?}");
+    // After the pause one call goes through again.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let err = host.get_segments(ID, params.clone()).await.unwrap_err();
+    assert!(matches!(err, HostError::Plugin(_)), "{err:?}");
+    host.shutdown_all().await;
+}

@@ -408,7 +408,8 @@ Tasks), for the
 - The answer replaces what the plugin answered for the item before. Segments from other
   providers (chapter names, other plugins, imports) are kept; clients get them all.
 - A failed request keeps the plugin's earlier segments and is asked again at the next scan. After
-  three failures in a row the server stops asking the plugin until the next scan or task run.
+  three failures in a row the server does not ask the plugin for segments for 5 minutes (scans,
+  refreshes and the task skip it meanwhile), then tries again.
 
 ### `$/cancelRequest`
 
