@@ -196,8 +196,10 @@ pub async fn refresh_item(
     for row in &stale {
         remove_row(state, row).await;
     }
+    // Only sheets kept in the data folder keep their folders there.
     let kept_dirs: Vec<String> = kept
         .iter()
+        .filter(|r| r.media_dir.is_none())
         .map(|r| sheet_dir_name(r.width as u32, r.tile_width as u32, r.tile_height as u32))
         .collect();
     remove_untracked(&data_root(&state.data_dir, &item.id), &kept_dirs).await;

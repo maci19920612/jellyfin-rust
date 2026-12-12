@@ -160,6 +160,11 @@ async fn sheets_saved_with_media_move_when_the_switch_changes() {
     assert_eq!(rows[0].media_dir.as_deref(), Some(canonical.to_string_lossy().as_ref()));
     assert_eq!(names(&fx.media_root()), ["160 - 3x3"]);
     assert!(!fx.data_root().exists());
+    // A stray folder of the same name in the data folder is not taken for the sheets.
+    std::fs::create_dir_all(fx.data_root().join("160 - 3x3")).unwrap();
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert!(!fx.data_root().exists());
+    assert_eq!(names(&fx.media_root()), ["160 - 3x3"]);
 
     fx.set_switches(json!({ "SaveTrickplayWithMedia": false })).await;
     trickplay::run_task(&fx.h.state).await.unwrap();
