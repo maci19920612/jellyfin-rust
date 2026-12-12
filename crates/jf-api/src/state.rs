@@ -342,6 +342,7 @@ impl AppState {
                 "starting background library metadata refresh"
             );
             // Scan first so new/renamed files are picked up before refreshing metadata & thumbs
+            let scan_started = Utc::now();
             if let Some(ref lid) = library_id {
                 if let Ok(libs) = state.db.list_libraries().await
                     && let Some(lib) = libs.into_iter().find(|l| l.id == *lid)
@@ -363,6 +364,7 @@ impl AppState {
                 replace_images,
             )
             .await;
+            crate::trickplay::after_scan(&state, scan_started).await;
             info!(
                 library_id = ?library_id,
                 refreshed,

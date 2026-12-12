@@ -598,3 +598,31 @@ async fn a_scan_makes_sheets_of_new_and_changed_videos_only() {
     assert_ne!(fx.rows().await[0].created_at, made);
     assert_eq!(db.get_trickplay_infos(&new_id).await.unwrap()[0].created_at, kept);
 }
+
+#[tokio::test]
+async fn a_metadata_refresh_scan_makes_sheets_of_new_videos() {
+    let fx = fixture("tp_refresh_scan").await;
+    let db = &fx.h.state.db;
+    let mut options = settings::load(db).await.unwrap();
+    options.scan_behavior = settings::ScanBehavior::Blocking;
+    settings::save(db, &options).await.unwrap();
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": true }))
+        .await;
+    let second = fx.file.with_file_name("Show - S01E02.mkv");
+    std::fs::copy(&fx.file, &second).unwrap();
+
+    let (st, _) = fx.h.json_req(Method::POST, "/Library/VirtualFolders/RefreshMetadata?name=Shows", Some(&fx.token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let mut rows = Vec::new();
+    for _ in 0..200 {
+        let item = db.get_item_by_path(&second.to_string_lossy()).await.unwrap();
+        if let Some(item) = item {
+            rows = db.get_trickplay_infos(&item.id).await.unwrap();
+            if !rows.is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(rows.len(), 1);
+}
