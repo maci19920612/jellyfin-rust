@@ -311,7 +311,8 @@ Playback → Media Segment Actions) and other Jellyfin clients get them from
   must start in the first half of the file and credits in the second. Change the patterns, or turn
   chapter names off, in **Dashboard → Libraries → (library) → Media segments**, or with
   `ChapterSegmentPatterns` and `DisabledMediaSegmentProviders: ["Chapter Names"]` in
-  `POST /Library/VirtualFolders/LibraryOptions`.
+  `POST /Library/VirtualFolders/LibraryOptions` (a save that leaves either out keeps it).
+  `/Libraries/AvailableOptions` lists the segment providers as `MediaSegmentProviders`.
 - **Plugins** with the `segments` capability (see [Plugins](#plugins) and
   [`plugins/example-segments`](plugins/example-segments)), for files without usable chapters. A
   library can turn a plugin off by listing its provider name in `DisabledMediaSegmentProviders`.

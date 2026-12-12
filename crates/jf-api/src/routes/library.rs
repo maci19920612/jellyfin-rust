@@ -240,6 +240,7 @@ struct FetcherInfo {
 struct AvailableOptionsDto {
     metadata_fetchers: Vec<FetcherInfo>,
     image_fetchers: Vec<FetcherInfo>,
+    media_segment_providers: Vec<FetcherInfo>,
 }
 
 /// The metadata and image providers a library of this type can use, in their default order.
@@ -258,6 +259,7 @@ async fn available_options(
     Ok(Json(AvailableOptionsDto {
         metadata_fetchers: fetchers(providers::available_metadata(&state, &kind).await.default_order),
         image_fetchers: fetchers(providers::available_images(&state, &kind).await.default_order),
+        media_segment_providers: fetchers(segments::provider_names(&state).await),
     }))
 }
 

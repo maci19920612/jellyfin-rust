@@ -181,8 +181,14 @@ async fn chapter_provider_can_be_turned_off_and_its_patterns_edited() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     assert!(segments(&h, &token, &uri).await.is_empty(), "no chapter segments when turned off");
 
+    // A save without the list (as clients that do not know it send) keeps it.
+    let (st, _) = set_options(&h, &token, &lib, json!({ "DisabledMetadataFetchers": [] })).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(segments(&h, &token, &uri).await.is_empty(), "still turned off");
+
     let patterns = json!({ "Intro": "^episode$", "Outro": "", "Recap": "", "Preview": "", "Commercial": "" });
-    let (st, _) = set_options(&h, &token, &lib, json!({ "ChapterSegmentPatterns": patterns })).await;
+    let body = json!({ "ChapterSegmentPatterns": patterns, "DisabledMediaSegmentProviders": [] });
+    let (st, _) = set_options(&h, &token, &lib, body).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     let segs = segments(&h, &token, &uri).await;
     assert_eq!(types(&segs), ["Intro"]);
@@ -194,6 +200,11 @@ async fn chapter_provider_can_be_turned_off_and_its_patterns_edited() {
     assert_eq!(types(&segments(&h, &token, &uri).await), ["Intro"]);
     let (_, folders) = h.json_req(Method::GET, "/Library/VirtualFolders", Some(&token), None).await;
     assert_eq!(folders[0]["LibraryOptions"]["DisabledMetadataFetchers"], json!(["TVMaze"]));
+
+    // Upstream's library editor lists the segment providers it can turn off.
+    let (st, available) = h.json_req(Method::GET, "/Libraries/AvailableOptions?LibraryContentType=tvshows", Some(&token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(available["MediaSegmentProviders"], json!([{ "Name": "Chapter Names", "DefaultEnabled": true }]));
 
     // A pattern that is not a regular expression is refused and changes nothing.
     let bad = json!({ "ChapterSegmentPatterns": { "Intro": "(unclosed" } });

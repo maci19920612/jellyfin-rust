@@ -29,6 +29,14 @@ pub const IMPORT_PROVIDER_PREFIX: &str = "import:";
 /// The built-in provider's name, as `DisabledMediaSegmentProviders` lists it.
 pub const CHAPTERS_PROVIDER_NAME: &str = "Chapter Names";
 
+/// The segment providers a library can turn off, in the order they run: chapter names, then the
+/// running plugins with the `segments` capability, by provider name.
+pub async fn provider_names(state: &AppState) -> Vec<String> {
+    let plugins = state.plugins.active().await;
+    let with_segments = plugins.into_iter().filter(|p| p.capabilities.contains(&jf_plugin_sdk::Capability::Segments));
+    std::iter::once(CHAPTERS_PROVIDER_NAME.to_owned()).chain(with_segments.map(|p| p.provider_name)).collect()
+}
+
 /// Provider id of a plugin's segments.
 pub fn plugin_provider(plugin_id: &str) -> String {
     format!("plugin:{plugin_id}")
@@ -62,8 +70,10 @@ pub fn segment_id(item_id: &str, provider: &str, segment_type: &str, start_ticks
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct SegmentOptions {
-    /// Segment provider names (case-insensitive) this library does not use.
-    pub disabled_media_segment_providers: Vec<String>,
+    /// Segment provider names (case-insensitive) this library does not use; `None` when a save
+    /// left the list out (the stored one is kept).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_media_segment_providers: Option<Vec<String>>,
     /// `None` while the library uses the default patterns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chapter_segment_patterns: Option<ChapterPatterns>,
@@ -75,7 +85,7 @@ impl SegmentOptions {
     }
 
     pub fn is_disabled(&self, provider_name: &str) -> bool {
-        self.disabled_media_segment_providers.iter().any(|d| d.trim().eq_ignore_ascii_case(provider_name))
+        self.disabled_media_segment_providers.iter().flatten().any(|d| d.trim().eq_ignore_ascii_case(provider_name))
     }
 
     pub fn chapters_enabled(&self) -> bool {
@@ -94,21 +104,29 @@ impl SegmentOptions {
         })
     }
 
-    /// As responses show them: with the patterns in use filled in.
+    /// As responses show them: with the disabled list and the patterns in use filled in.
     pub fn effective(&self) -> SegmentOptions {
-        SegmentOptions { chapter_segment_patterns: Some(self.patterns()), ..self.clone() }
+        SegmentOptions {
+            disabled_media_segment_providers: Some(self.disabled_media_segment_providers.clone().unwrap_or_default()),
+            chapter_segment_patterns: Some(self.patterns()),
+        }
     }
 }
 
 /// The JSON stored in `libraries.options_json` for a library's provider and segment options.
-/// Chapter patterns left out keep `stored`'s (clients that do not know them keep them as they
-/// are); patterns equal to the defaults are stored as "the defaults", so the library follows
-/// later changes to them; other patterns must compile.
+/// The disabled segment providers and the chapter patterns, when left out, keep `stored`'s
+/// (clients that do not know them keep them as they are); patterns equal to the defaults are
+/// stored as "the defaults", so the library follows later changes to them; other patterns must
+/// compile.
 pub fn library_options_json(
     providers: &crate::providers::ProviderOptions,
     mut segments: SegmentOptions,
     stored: Option<&LibraryRow>,
 ) -> Result<String, ApiError> {
+    if segments.disabled_media_segment_providers.is_none() {
+        segments.disabled_media_segment_providers =
+            stored.and_then(|lib| SegmentOptions::from_library(lib).disabled_media_segment_providers);
+    }
     match &segments.chapter_segment_patterns {
         // The defaults, as a client that shows them sends them back: keep following them.
         Some(patterns) if *patterns == ChapterPatterns::default() => {
@@ -284,7 +302,8 @@ mod tests {
         assert_eq!(opts.effective().chapter_segment_patterns, Some(ChapterPatterns::default()));
         let none = SegmentOptions::from_library(&test_library());
         assert!(none.chapters_enabled());
-        assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({ "DisabledMediaSegmentProviders": [] }));
+        assert_eq!(serde_json::to_value(&none).unwrap(), serde_json::json!({}));
+        assert_eq!(serde_json::to_value(none.effective()).unwrap()["DisabledMediaSegmentProviders"], serde_json::json!([]));
     }
 
     #[test]
@@ -349,7 +368,7 @@ mod tests {
     fn merge_leaves_out_disabled_providers() {
         let names: HashMap<String, String> = [("p1".to_string(), "Intro DB".to_string())].into();
         let options = SegmentOptions {
-            disabled_media_segment_providers: vec!["intro db".into(), CHAPTERS_PROVIDER_NAME.into()],
+            disabled_media_segment_providers: Some(vec!["intro db".into(), CHAPTERS_PROVIDER_NAME.into()]),
             ..Default::default()
         };
         let vis = Visibility { options: &options, plugin_names: &names };
@@ -380,6 +399,17 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(library_options_json(&providers, bad, Some(&stored)), Err(ApiError::BadRequest(_))));
+
+        // A save without the disabled list keeps the stored one; an empty list clears it.
+        let off = LibraryRow {
+            options_json: serde_json::json!({ "DisabledMediaSegmentProviders": [CHAPTERS_PROVIDER_NAME] }).to_string(),
+            ..test_library()
+        };
+        let kept = library_options_json(&providers, SegmentOptions::default(), Some(&off)).unwrap();
+        assert!(!SegmentOptions::from_library(&LibraryRow { options_json: kept, ..test_library() }).chapters_enabled());
+        let cleared = SegmentOptions { disabled_media_segment_providers: Some(vec![]), ..Default::default() };
+        let json = library_options_json(&providers, cleared, Some(&off)).unwrap();
+        assert!(SegmentOptions::from_library(&LibraryRow { options_json: json, ..test_library() }).chapters_enabled());
 
         // The defaults sent back (as the web editor does) mean "use the defaults".
         let defaults = SegmentOptions { chapter_segment_patterns: Some(ChapterPatterns::default()), ..Default::default() };
