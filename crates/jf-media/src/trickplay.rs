@@ -3,7 +3,8 @@
 //! Jellyfin lays them out. Clients show the frame of the seek position while seeking.
 //!
 //! The file is decoded once for every width. Frames go straight from the decoder into the sheet
-//! buffers; no frame is written on its own. The job runs in a media worker (see
+//! buffers (HDR ones tone-mapped first, as the screen grabber does); no frame is written on its
+//! own. The job runs in a media worker (see
 //! [`crate::worker`]), one at a time, and writes `{width} - {tile_width}x{tile_height}/{n}.jpg`
 //! into the directory it is given, which the caller then moves into place.
 
@@ -19,6 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::input::{open_input, within_pixel_limit, MAX_IMAGE_PIXELS};
 use crate::probe::ensure_ffmpeg_init;
+use crate::screen_grab::{transfer_of, ToneMapper, Transfer};
 use crate::worker::WorkerRequest;
 
 /// Largest sheet the worker draws, in pixels.
@@ -394,13 +396,15 @@ fn open_decoder(
 }
 
 /// Draws `frame` into the next `count` tiles of every width, starting the writers with the
-/// first frame, whose size and aspect ratio set the frames' size.
+/// first frame, whose size and aspect ratio set the frames' size, and whose colours whether
+/// frames are tone-mapped.
 fn add_frame(
     frame: &ffmpeg::frame::Video,
     count: u32,
-    writers: &mut Vec<SheetWriter>,
+    (writers, tone_mapper): (&mut Vec<SheetWriter>, &mut Option<ToneMapper>),
     out_dir: &Path,
     params: &TrickplayParams,
+    time_base: ffmpeg::Rational,
 ) -> Result<(), String> {
     if count == 0 {
         return Ok(());
@@ -416,8 +420,34 @@ fn add_frame(
             let dir = out_dir.join(sheet_dir_name(w, params.tile_width, params.tile_height));
             writers.push(SheetWriter::new(dir, (w, h), frame.width(), params)?);
         }
+        *tone_mapper = hdr_tone_mapper(frame, time_base, writers);
     }
+    let mapped = match tone_mapper.as_mut().map(|mapper| mapper.run(frame)) {
+        Some(Ok(mapped)) => Some(mapped),
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "could not tone-map a trickplay frame; drawing the frames as they are");
+            *tone_mapper = None;
+            None
+        }
+        None => None,
+    };
+    let frame = mapped.as_ref().unwrap_or(frame);
     writers.iter_mut().try_for_each(|writer| writer.add(frame, count))
+}
+
+/// A tone mapper to the widest frame size when `first` is HDR and the filters are there.
+fn hdr_tone_mapper(
+    first: &ffmpeg::frame::Video,
+    time_base: ffmpeg::Rational,
+    writers: &[SheetWriter],
+) -> Option<ToneMapper> {
+    if transfer_of(first) == Transfer::Sdr {
+        return None;
+    }
+    let widest = writers.iter().max_by_key(|w| w.width)?;
+    ToneMapper::new(first, time_base, (widest.width, widest.height))
+        .inspect_err(|e| tracing::warn!(error = %e, "no tone mapping for trickplay frames"))
+        .ok()
 }
 
 /// Makes the sheets of `media` into `out_dir` (see [`generate_trickplay`]). Stops with an error
@@ -452,6 +482,7 @@ pub(crate) fn generate_sync(
     let mut decoder = open_decoder(&stream, params.threads, params.keyframes_only)?;
     let mut slots = Slots { interval_ms: i64::from(params.interval_ms), next: 0, max };
     let mut writers: Vec<SheetWriter> = Vec::new();
+    let mut tone_mapper: Option<ToneMapper> = None;
     let mut decoded = ffmpeg::frame::Video::empty();
     let to_ms = |ts: i64| {
         (i128::from(ts - start) * i128::from(time_base.numerator()) * 1000
@@ -459,7 +490,10 @@ pub(crate) fn generate_sync(
     };
     let mut add = |decoded: &ffmpeg::frame::Video, slots: &mut Slots| -> Result<(), String> {
         match decoded.timestamp().or(decoded.pts()) {
-            Some(ts) => add_frame(decoded, slots.take(to_ms(ts)), &mut writers, out_dir, params),
+            Some(ts) => {
+                let count = slots.take(to_ms(ts));
+                add_frame(decoded, count, (&mut writers, &mut tone_mapper), out_dir, params, time_base)
+            }
             None => Ok(()),
         }
     };

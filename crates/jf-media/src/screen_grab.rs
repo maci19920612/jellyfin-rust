@@ -41,19 +41,26 @@ pub enum Transfer {
 /// the pick of the most representative frame, tone mapping for HDR, and 8-bit 4:2:0 out.
 pub fn filter_spec(transfer: Transfer, tone_map: bool) -> String {
     let mut spec = format!("yadif=mode=send_frame:deint=interlaced,thumbnail=n={CANDIDATES}");
-    let tin = match transfer {
-        Transfer::Pq => Some("smpte2084"),
-        Transfer::Hlg => Some("arib-std-b67"),
-        Transfer::Sdr => None,
-    };
-    if let Some(tin) = tin.filter(|_| tone_map) {
-        spec.push_str(&format!(
-            ",zscale=tin={tin}:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100:p=bt2020,format=gbrpf32le,\
-             zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-        ));
+    if let Some(filters) = tone_map_filters(transfer).filter(|_| tone_map) {
+        spec.push(',');
+        spec.push_str(&filters);
     }
     spec.push_str(",format=yuv420p");
     spec
+}
+
+/// The filters that tone-map `transfer` to SDR BT.709 (hable, as upstream's software path); none
+/// for SDR.
+fn tone_map_filters(transfer: Transfer) -> Option<String> {
+    let tin = match transfer {
+        Transfer::Pq => "smpte2084",
+        Transfer::Hlg => "arib-std-b67",
+        Transfer::Sdr => return None,
+    };
+    Some(format!(
+        "zscale=tin={tin}:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100:p=bt2020,format=gbrpf32le,\
+         zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+    ))
 }
 
 /// The size of the thumbnail of a `w`x`h` picture with sample aspect ratio `sar`: square pixels,
@@ -76,7 +83,7 @@ pub(crate) fn frame_ref(frame: &ffmpeg::frame::Video) -> Option<ffmpeg::frame::V
     (!ptr.is_null()).then(|| unsafe { ffmpeg::frame::Video::wrap(ptr) })
 }
 
-fn transfer_of(frame: &ffmpeg::frame::Video) -> Transfer {
+pub(crate) fn transfer_of(frame: &ffmpeg::frame::Video) -> Transfer {
     use ffmpeg::color::TransferCharacteristic as T;
     match frame.color_transfer_characteristic() {
         T::SMPTE2084 => Transfer::Pq,
@@ -125,6 +132,35 @@ impl Picker {
         let _ = self.graph.get("in")?.source().flush();
         let mut out = ffmpeg::frame::Video::empty();
         self.graph.get("out")?.sink().frame(&mut out).ok().map(|()| out)
+    }
+}
+
+/// Scales HDR frames to a size and tone-maps them, one at a time, for trickplay sheets.
+pub(crate) struct ToneMapper {
+    picker: Picker,
+}
+
+impl ToneMapper {
+    /// A tone mapper for frames like `first` (HDR), scaled to `size` first: tone mapping is far
+    /// cheaper on small pictures. An error when the filters are missing.
+    pub(crate) fn new(
+        first: &ffmpeg::frame::Video,
+        time_base: ffmpeg::Rational,
+        size: (u32, u32),
+    ) -> Result<Self, String> {
+        let filters = tone_map_filters(transfer_of(first)).ok_or("not an HDR frame")?;
+        let spec = format!("scale=w={}:h={}:flags=bicubic,{filters},format=yuv420p", size.0, size.1);
+        let picker = Picker::new(first, time_base, &spec).map_err(|e| e.to_string())?;
+        Ok(Self { picker })
+    }
+
+    /// `frame` scaled and tone-mapped.
+    pub(crate) fn run(&mut self, frame: &ffmpeg::frame::Video) -> Result<ffmpeg::frame::Video, String> {
+        self.picker.add(frame).map_err(|e| e.to_string())?;
+        let mut out = ffmpeg::frame::Video::empty();
+        let mut sink = self.picker.graph.get("out").ok_or("no sink")?;
+        sink.sink().frame(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
     }
 }
 

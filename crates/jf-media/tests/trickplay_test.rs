@@ -166,3 +166,38 @@ async fn a_file_without_video_or_shorter_than_an_interval_is_refused() {
     assert!(!err.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hdr_frames_are_tone_mapped() {
+    set_worker_executable(Some(env!("CARGO_BIN_EXE_jf-media-worker").into()));
+    let dir = test_dir("hdr");
+    let grey = |name: &str, filters: &str, pix: &str| {
+        let clip = dir.join(name);
+        let status = Command::new(ffmpeg())
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=c=0x808080:s=320x240:r=5:d=12{filters}"))
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", pix])
+            .arg(&clip)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success());
+        clip
+    };
+    let hdr = grey(
+        "hdr.mkv",
+        ",format=yuv420p10le,setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
+        "yuv420p10le",
+    );
+    let sdr = grey("sdr.mkv", "", "yuv420p");
+    let mut lumas = Vec::new();
+    for (clip, out) in [(&hdr, dir.join("h")), (&sdr, dir.join("s"))] {
+        let p = TrickplayParams { interval_ms: 5_000, ..params(vec![160], false) };
+        let sheets = generate_trickplay(clip, &out, p, 10).await.unwrap();
+        assert_eq!((sheets[0].width, sheets[0].height, sheets[0].thumbnail_count), (160, 120, 3));
+        let (_, tiles) = tile_lumas(&out.join(sheet_dir_name(160, 2, 2)).join("0.jpg"), 160, 120);
+        lumas.push(tiles[0]);
+    }
+    // A mid-grey PQ signal (about 100 nits) comes out far brighter than its code value read as SDR.
+    assert!(lumas[0].abs_diff(lumas[1]) > 20, "HDR {} vs SDR {}: not tone-mapped", lumas[0], lumas[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
