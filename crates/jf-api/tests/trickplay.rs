@@ -503,3 +503,25 @@ async fn nothing_is_deleted_through_a_trickplay_folder_swapped_for_a_link() {
     assert!(fx.rows().await.is_empty());
     assert_eq!(names(elsewhere.path()), [".tmp-x", "160 - 3x3"]);
 }
+
+#[tokio::test]
+async fn a_video_narrower_than_the_widths_is_made_once() {
+    let fx = fixture("tp_narrow").await;
+    // No stream information, as when probing failed: the 320 px video's width is not known.
+    let mut item = fx.h.state.db.get_item_by_id(&fx.episode_id).await.unwrap().unwrap();
+    item.media_streams_json = "[]".into();
+    fx.h.state.db.upsert_item(&item).await.unwrap();
+    settings::save(
+        &fx.h.state.db,
+        &TrickplayOptions { interval: 5_000, width_resolutions: vec![1280], tile_width: 3, tile_height: 3, ..Default::default() },
+    )
+    .await
+    .unwrap();
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    let rows = fx.rows().await;
+    assert_eq!(rows.iter().map(|r| r.width).collect::<Vec<_>>(), [320]);
+    let made = rows[0].created_at.clone();
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert_eq!(fx.rows().await[0].created_at, made, "made once, not on every run");
+}

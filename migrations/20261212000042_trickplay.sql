@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS trickplay_info (
     thumbnail_count INTEGER NOT NULL,
     interval_ms INTEGER NOT NULL,
     bandwidth INTEGER NOT NULL,
+    -- The width of the video's decoded frames, which caps the frame width.
+    video_width INTEGER NOT NULL DEFAULT 0,
     -- The video file's size and modification time (Unix milliseconds) the sheets were made from.
     source_size INTEGER NOT NULL,
     source_mtime INTEGER NOT NULL,

@@ -180,11 +180,15 @@ pub async fn refresh_item(
         data_root(&state.data_dir, &item.id)
     };
     let media_dir = library.save_trickplay_with_media.then(|| root.to_string_lossy().into_owned());
-    let mut wanted: Vec<u32> = options
-        .width_resolutions
+    let rows = state.db.get_trickplay_infos(&item.id).await.map_err(|e| e.to_string())?;
+    // The decoded width a job found caps the widths as the worker caps them; before any job,
+    // the scanned width does (none: the requested widths, capped by the job).
+    let cap = rows
         .iter()
-        .map(|&w| capped_width(w, video_width(item)))
-        .collect();
+        .find(|r| r.source_size == size && r.source_mtime == mtime && r.video_width > 0)
+        .and_then(|r| u32::try_from(r.video_width).ok())
+        .or_else(|| video_width(item));
+    let mut wanted: Vec<u32> = options.width_resolutions.iter().map(|&w| capped_width(w, cap)).collect();
     wanted.sort_unstable();
     wanted.dedup();
 
@@ -198,7 +202,6 @@ pub async fn refresh_item(
             && row.media_dir == media_dir
             && is_real_dir(&sheet_dir(&state.data_dir, row))
     };
-    let rows = state.db.get_trickplay_infos(&item.id).await.map_err(|e| e.to_string())?;
     let (kept, stale): (Vec<TrickplayInfoRow>, Vec<TrickplayInfoRow>) = rows.into_iter().partition(|r| current(r));
     for row in &stale {
         remove_row(state, row).await;
@@ -299,6 +302,7 @@ async fn store(
             thumbnail_count: i64::from(sheet.thumbnail_count),
             interval_ms: i64::from(options.interval),
             bandwidth: i64::from(sheet.bandwidth),
+            video_width: i64::from(sheet.video_width),
             source_size: size,
             source_mtime: mtime,
             media_dir: media_dir.clone(),

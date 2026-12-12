@@ -20,6 +20,8 @@ pub struct TrickplayInfoRow {
     pub thumbnail_count: i64,
     pub interval_ms: i64,
     pub bandwidth: i64,
+    /// The width of the video's decoded frames, which caps the frame width; 0 when unknown.
+    pub video_width: i64,
     /// The video file's size when the sheets were made.
     pub source_size: i64,
     /// The video file's modification time (Unix milliseconds) when the sheets were made.
@@ -35,13 +37,14 @@ impl Db {
     pub async fn upsert_trickplay_info(&self, row: &TrickplayInfoRow) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO trickplay_info (item_id, width, height, tile_width, tile_height,
-                thumbnail_count, interval_ms, bandwidth, source_size, source_mtime, media_dir, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                thumbnail_count, interval_ms, bandwidth, video_width, source_size, source_mtime,
+                media_dir, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(item_id, width) DO UPDATE SET
                 height = excluded.height, tile_width = excluded.tile_width,
                 tile_height = excluded.tile_height, thumbnail_count = excluded.thumbnail_count,
                 interval_ms = excluded.interval_ms, bandwidth = excluded.bandwidth,
-                source_size = excluded.source_size, source_mtime = excluded.source_mtime,
+                video_width = excluded.video_width, source_size = excluded.source_size, source_mtime = excluded.source_mtime,
                 media_dir = excluded.media_dir, created_at = excluded.created_at",
         )
         .bind(normalize_id(&row.item_id))
@@ -52,6 +55,7 @@ impl Db {
         .bind(row.thumbnail_count)
         .bind(row.interval_ms)
         .bind(row.bandwidth)
+        .bind(row.video_width)
         .bind(row.source_size)
         .bind(row.source_mtime)
         .bind(&row.media_dir)
@@ -143,6 +147,7 @@ mod tests {
             thumbnail_count: 132,
             interval_ms: 10_000,
             bandwidth: 1_000,
+            video_width: 1920,
             source_size: 5,
             source_mtime: 7,
             media_dir: None,

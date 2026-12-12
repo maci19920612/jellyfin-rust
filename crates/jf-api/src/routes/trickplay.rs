@@ -192,6 +192,7 @@ mod tests {
             thumbnail_count: count,
             interval_ms: 10_000,
             bandwidth: 1,
+            video_width: 1920,
             source_size: 1,
             source_mtime: 1,
             media_dir: None,

@@ -106,6 +106,7 @@ async fn sheets_hold_one_frame_per_interval_in_order() {
     assert!(small.bandwidth > 0);
     let large = sheets.iter().find(|s| s.width == 320).unwrap();
     assert_eq!((large.height, large.thumbnail_count), (240, 6));
+    assert_eq!((small.video_width, large.video_width), (320, 320));
 
     // Frames at 0, 10, ... 50 s: luma 16 + 4 * t.
     let expected: Vec<i32> = (0..6).map(|k| full_range(16 + 40 * k)).collect();

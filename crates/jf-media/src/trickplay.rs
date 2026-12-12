@@ -60,6 +60,8 @@ pub struct TrickplaySheets {
     /// Peak bits per second of the sheets when one is fetched per `tile_width * tile_height`
     /// intervals.
     pub bandwidth: u32,
+    /// The width of the video's decoded frames, which capped `width` (see [`capped_width`]).
+    pub video_width: u32,
 }
 
 /// The folder a width's sheets are in, inside an item's trickplay folder (upstream's name).
@@ -191,6 +193,7 @@ impl Slots {
 /// The sheets of one width while they are made.
 struct SheetWriter {
     width: u32,
+    video_width: u32,
     height: u32,
     tile_width: u32,
     tile_height: u32,
@@ -208,7 +211,7 @@ struct SheetWriter {
 }
 
 impl SheetWriter {
-    fn new(dir: PathBuf, width: u32, height: u32, params: &TrickplayParams) -> Result<Self, String> {
+    fn new(dir: PathBuf, (width, height): (u32, u32), video_width: u32, params: &TrickplayParams) -> Result<Self, String> {
         let sheet_w = width * params.tile_width;
         let sheet_h = height * params.tile_height;
         if u64::from(sheet_w) * u64::from(sheet_h) > MAX_SHEET_PIXELS {
@@ -233,6 +236,7 @@ impl SheetWriter {
         let encoder = enc.open_as(codec).map_err(|e| format!("could not open the MJPEG encoder: {e}"))?;
         let mut writer = Self {
             width,
+            video_width,
             height,
             tile_width: params.tile_width,
             tile_height: params.tile_height,
@@ -352,6 +356,7 @@ impl SheetWriter {
             height: self.height,
             thumbnail_count: self.frames,
             bandwidth: self.bandwidth,
+            video_width: self.video_width,
         })
     }
 }
@@ -409,7 +414,7 @@ fn add_frame(
                 continue;
             }
             let dir = out_dir.join(sheet_dir_name(w, params.tile_width, params.tile_height));
-            writers.push(SheetWriter::new(dir, w, h, params)?);
+            writers.push(SheetWriter::new(dir, (w, h), frame.width(), params)?);
         }
     }
     writers.iter_mut().try_for_each(|writer| writer.add(frame, count))
@@ -567,7 +572,10 @@ mod tests {
         assert_eq!(generate_sync(&clip, &dir.join("out"), &params, &cancel), Err("cancelled".into()));
         // In-process, as with `media_isolation = in-process`: 12 frames, 3 sheets.
         let sheets = generate_sync(&clip, &dir.join("out"), &params, &AtomicBool::new(false)).unwrap();
-        assert_eq!(sheets, [TrickplaySheets { width: 160, height: 120, thumbnail_count: 12, bandwidth: sheets[0].bandwidth }]);
+        assert_eq!(
+            sheets,
+            [TrickplaySheets { width: 160, height: 120, thumbnail_count: 12, bandwidth: sheets[0].bandwidth, video_width: 160 }]
+        );
         assert!(dir.join("out/160 - 2x2/2.jpg").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
