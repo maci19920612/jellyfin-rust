@@ -127,8 +127,12 @@ fn video_file(state: &AppState, item: &ItemRow, options: &TrickplayOptions) -> R
     if item.runtime_ticks.is_some_and(|t| t < i64::from(options.interval) * 10_000) {
         return Err("shorter than one interval");
     }
-    state.resolve_media_file(path).map_err(|_| "file not found")
+    state.resolve_media_file(path).map_err(|_| UNREACHABLE)
 }
+
+/// Why [`video_file`] found no file: it may be gone for now only, such as on a share that is not
+/// mounted, so the sheets stay. Those of items a scan removed go in [`prune_orphans`].
+const UNREACHABLE: &str = "file not found";
 
 /// The width of the item's video, as the scan found it.
 fn video_width(item: &ItemRow) -> Option<u32> {
@@ -162,6 +166,7 @@ pub async fn refresh_item(
     }
     let video = match video_file(state, item, options) {
         Ok(video) => video,
+        Err(UNREACHABLE) => return Ok(Refreshed::Skipped(UNREACHABLE)),
         Err(why) => {
             remove_item(state, &item.id).await;
             return Ok(Refreshed::Skipped(why));

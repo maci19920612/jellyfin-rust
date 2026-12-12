@@ -462,3 +462,23 @@ async fn a_playlist_fetched_with_an_item_token_hands_out_no_wider_token() {
     let (st, _, _) = get(&fx.h, &format!("/Items/{series}/Images/Primary?stream_token={embedded}"), None, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn sheets_stay_while_the_file_is_unreachable() {
+    let fx = fixture("tp_offline").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert_eq!(fx.rows().await.len(), 1);
+
+    // As a share that is not mounted: the item is still in the library, its file is not there.
+    let away = fx.file.with_extension("away");
+    std::fs::rename(&fx.file, &away).unwrap();
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert_eq!(fx.rows().await.len(), 1);
+    assert_eq!(names(&fx.data_root()), ["160 - 3x3"]);
+
+    std::fs::rename(&away, &fx.file).unwrap();
+    let before = fx.rows().await[0].created_at.clone();
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert_eq!(fx.rows().await[0].created_at, before, "nothing to make again");
+}
