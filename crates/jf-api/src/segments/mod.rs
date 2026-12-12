@@ -102,13 +102,18 @@ impl SegmentOptions {
 
 /// The JSON stored in `libraries.options_json` for a library's provider and segment options.
 /// Chapter patterns left out keep `stored`'s (clients that do not know them keep them as they
-/// are); patterns given must compile.
+/// are); patterns equal to the defaults are stored as "the defaults", so the library follows
+/// later changes to them; other patterns must compile.
 pub fn library_options_json(
     providers: &crate::providers::ProviderOptions,
     mut segments: SegmentOptions,
     stored: Option<&LibraryRow>,
 ) -> Result<String, ApiError> {
     match &segments.chapter_segment_patterns {
+        // The defaults, as a client that shows them sends them back: keep following them.
+        Some(patterns) if *patterns == ChapterPatterns::default() => {
+            segments.chapter_segment_patterns = None;
+        }
         Some(patterns) => {
             patterns.compile().map_err(ApiError::BadRequest)?;
         }
@@ -375,6 +380,12 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(library_options_json(&providers, bad, Some(&stored)), Err(ApiError::BadRequest(_))));
+
+        // The defaults sent back (as the web editor does) mean "use the defaults".
+        let defaults = SegmentOptions { chapter_segment_patterns: Some(ChapterPatterns::default()), ..Default::default() };
+        let json = library_options_json(&providers, defaults, Some(&stored)).unwrap();
+        let back = LibraryRow { options_json: json, ..test_library() };
+        assert_eq!(SegmentOptions::from_library(&back).chapter_segment_patterns, None);
     }
 
     fn test_library() -> LibraryRow {
