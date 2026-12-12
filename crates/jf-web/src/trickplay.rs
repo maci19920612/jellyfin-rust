@@ -57,12 +57,24 @@ pub fn tile_at(info: &TrickplayInfoDto, secs: f64) -> Tile {
     Tile { sheet: frame / per_sheet, col: in_sheet % info.tile_width.max(1), row: in_sheet / info.tile_width.max(1) }
 }
 
+/// A version of the sheets, as the server makes it, so sheets made again with other settings get
+/// other URLs (and the server lets the browser cache them for long).
+pub fn sheet_version(info: &TrickplayInfoDto) -> String {
+    format!(
+        "{}-{}x{}-{}-{}",
+        info.interval, info.tile_width, info.tile_height, info.thumbnail_count, info.bandwidth
+    )
+}
+
 /// The URL of a sheet, with the images token (never the session token) for the CSS background.
 pub fn sheet_url(tp: &Trickplay, sheet: u32, image_token: Option<&str>) -> String {
     let token = image_token.map(|t| format!("&stream_token={t}")).unwrap_or_default();
     format!(
-        "/Videos/{}/Trickplay/{}/{sheet}.jpg?MediaSourceId={}{token}",
-        tp.item_id, tp.info.width, tp.media_source_id
+        "/Videos/{}/Trickplay/{}/{sheet}.jpg?MediaSourceId={}&v={}{token}",
+        tp.item_id,
+        tp.info.width,
+        tp.media_source_id,
+        sheet_version(&tp.info)
     )
 }
 
@@ -229,9 +241,9 @@ mod tests {
         let tile = Tile { sheet: 1, col: 2, row: 3 };
         assert_eq!(
             frame_style(&tp, tile, 160.0, Some("st1.tok")),
-            "width:160.0px;height:90.0px;background-image:url('/Videos/it/Trickplay/320/1.jpg?MediaSourceId=it&stream_token=st1.tok');background-size:1600.0px 900.0px;background-position:-320.0px -270.0px;"
+            "width:160.0px;height:90.0px;background-image:url('/Videos/it/Trickplay/320/1.jpg?MediaSourceId=it&v=10000-10x10-132-1&stream_token=st1.tok');background-size:1600.0px 900.0px;background-position:-320.0px -270.0px;"
         );
-        assert_eq!(sheet_url(&tp, 0, None), "/Videos/it/Trickplay/320/0.jpg?MediaSourceId=it");
+        assert_eq!(sheet_url(&tp, 0, None), "/Videos/it/Trickplay/320/0.jpg?MediaSourceId=it&v=10000-10x10-132-1");
     }
 
     #[test]
