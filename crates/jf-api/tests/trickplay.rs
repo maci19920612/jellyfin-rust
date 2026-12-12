@@ -482,3 +482,24 @@ async fn sheets_stay_while_the_file_is_unreachable() {
     trickplay::run_task(&fx.h.state).await.unwrap();
     assert_eq!(fx.rows().await[0].created_at, before, "nothing to make again");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_is_deleted_through_a_trickplay_folder_swapped_for_a_link() {
+    let fx = fixture("tp_swap").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert_eq!(names(&fx.media_root()), ["160 - 3x3"]);
+
+    // Someone with access to the media folder swaps it for a link to a folder of the same layout.
+    let elsewhere = ScratchDir::new("tp_swap_target");
+    std::fs::create_dir_all(elsewhere.path().join("160 - 3x3")).unwrap();
+    std::fs::create_dir_all(elsewhere.path().join(".tmp-x")).unwrap();
+    std::fs::remove_dir_all(fx.media_root()).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), fx.media_root()).unwrap();
+
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": false })).await;
+    trickplay::run_task(&fx.h.state).await.unwrap();
+    assert!(fx.rows().await.is_empty());
+    assert_eq!(names(elsewhere.path()), [".tmp-x", "160 - 3x3"]);
+}

@@ -380,12 +380,16 @@ async fn remove_temp_dirs(root: &Path) {
 
 /// Deletes the sheets a row lists and the row.
 async fn remove_row(state: &AppState, row: &TrickplayInfoRow) {
-    remove_tree(&sheet_dir(&state.data_dir, row)).await;
     let root = row_root(&state.data_dir, row);
-    if row.media_dir.is_some() {
-        remove_temp_dirs(&root).await;
+    // Nothing is deleted through a `.trickplay` folder next to the video that was swapped for a
+    // link: only the row goes then.
+    if row.media_dir.is_none() || is_real_dir(&root) {
+        remove_tree(&sheet_dir(&state.data_dir, row)).await;
+        if row.media_dir.is_some() {
+            remove_temp_dirs(&root).await;
+        }
+        remove_if_empty(&root).await;
     }
-    remove_if_empty(&root).await;
     if let Err(e) = state.db.delete_trickplay_infos(&row.item_id, Some(row.width)).await {
         warn!(item = %row.item_id, error = %e, "could not delete a trickplay row");
     }
