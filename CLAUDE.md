@@ -1,0 +1,68 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Working rules
+
+- **Test every change manually through `./start.sh`.** Unit tests, or a `jf-server` you started by hand, are not enough. Run `./start.sh` after the change and check the behaviour through the server it starts: the API, and Chrome for anything in the web client.
+  - Use your own port, data and media folders so you never touch a running instance: `./start.sh --host 127.0.0.1 --port 8150 --data-dir <scratch>/data --media <scratch>/media`.
+  - `start.sh` runs `$ROOT_DIR/target/release/jf-server` from a fixed path. If you build with `CARGO_TARGET_DIR` set, it starts an old binary or none. Let it build into `./target` (a symlink to a scratch build folder is fine).
+- **Bug reports:**
+  - Investigate first, and reproduce the bug: through `start.sh`, the database or the logs.
+  - If you can confirm it, write a test that fails because of it, and run it to see it fail for that reason.
+  - Then fix the bug and rerun the test and the gates.
+- **Before every commit, run the compile gate and the test gate** on the exact tree you commit, from the repository root:
+  1. `cargo build --workspace --all-targets --locked` (no new warnings)
+  2. `cargo test --workspace --locked --no-fail-fast`
+  3. If anything under `crates/jf-web` changed: `cargo test --locked` and `trunk build --release` inside `crates/jf-web`.
+
+  CI runs the same commands (`.github/workflows/ci.yml`); a PR to `main` can only merge when both checks pass.
+
+## Commands
+
+```bash
+./start.sh                                    # trunk build + release jf-server, serves on :8096 (see --help)
+cargo test -p jf-library --lib rescans_        # unit tests of one crate, filtered by name
+cargo test -p jf-api --test delete_media      # one integration test file (crates/jf-api/tests/*.rs)
+cargo clippy --workspace --all-targets -- -D warnings
+cd crates/jf-web && cargo test --locked && trunk build --release   # web client: tests, then dist/
+./build-release.sh [--plugin tvdb]            # Docker image bundle in release-v<version>/
+```
+
+- **Prerequisites:** FFmpeg 7 development libraries, `pkg-config` and `clang`; on a Mac, `brew install ffmpeg pkg-config`.
+- **macOS-only cargo config:** `.cargo/config.toml` points `FFMPEG_DIR` and `SDKROOT` at Homebrew and Xcode. CI deletes it.
+- **Web client:** `crates/jf-web` is excluded from the workspace. It has its own `Cargo.lock` and `crates/jf-web/target`, and is built with trunk for `wasm32-unknown-unknown`.
+
+## Architecture
+
+A Jellyfin-compatible server: the REST and WebSocket API follows upstream Jellyfin's names and shapes so that upstream clients work. Its own web client is a Yew/WASM single-page app.
+
+- **`jf-server`** is the only binary. `main` parses the CLI, environment and `config.toml`, builds `jf_api::state::AppState` and serves `jf_api::build_router`, with the web client's `dist/` at `/web`. The same binary has two hidden modes, checked before anything else starts:
+  - `jf-server __media-worker` runs one FFmpeg job: probe, thumbnail, transcode or trickplay.
+  - `jf-server __plugin-launch` sandboxes itself and becomes a plugin.
+  
+  With `media_isolation = "process"` (the default) every job that opens untrusted media runs in such a worker. On Linux the worker is sandboxed with Landlock; the rlimits apply everywhere. The jobs and their sandbox policies are in `crates/jf-media/src/worker.rs`.
+- **`jf-api`:**
+  - Routes live in `src/routes/*`, and `AppState` in `src/state.rs`.
+  - Library scans, metadata refreshes and scheduled tasks start from `AppState`. After a scan, `state.rs` starts the media-segment step and pre-generates thumbnails, broadcasts `LibraryChanged`, then calls `trickplay::after_scan`.
+  - Feature modules sit next to the routes: `refresh.rs` (metadata providers), `media_delete.rs`, `segments/`, `trickplay/`, `screen_grab.rs`, `missing.rs`.
+- **`jf-library`** walks the library folders and upserts rows into `items`.
+  - Item identity is the file `path`. Series and seasons are container rows; a series has a folder path, or none when its episodes are loose files.
+  - The metadata refresh (`jf-api/src/refresh.rs`, `apply_name`) renames items after the first provider that knows them, so lookups by name break after a refresh. The scanner therefore finds an existing series again by its folder path, or by the name its episodes were scanned under (`items.series_name`).
+  - A series without a folder is removed when its last file is gone.
+  - Edited and locked fields survive rescans through `merge.rs` and the item locks.
+- **`jf-db`:**
+  - `sqlx` on SQLite. Migrations in `migrations/` (`YYYYMMDDNNNNNN_name.sql`) run on start, through `sqlx::migrate!`, which applies any it hasn't applied yet.
+  - `ItemRow` is read with `SELECT *`.
+  - A library's options live as JSON in `libraries.options_json`: provider order and disabled providers, the trickplay switches (`ProviderOptions` in `jf-api/src/providers.rs`) and the segment options (`SegmentOptions` in `jf-api/src/segments`). `POST /Library/VirtualFolders/LibraryOptions` merges the options a body names into the stored ones; a body that leaves some out keeps them.
+- **Plugins** (`jf-plugins`, `jf-plugin-sdk`, `plugins/*`) are separate programs that talk a JSON protocol. Nothing is bundled by default, and a newly found plugin starts `Disabled` until an admin enables it.
+- **`jf-web`:**
+  - Pages and components in `src/*.rs`; the player is `src/player.rs` with submodules.
+  - Logic is kept in pure helper functions with `#[test]`s next to them, since the WASM UI itself has no test harness. Styles are in `styles.css`.
+- **Tests:**
+  - `crates/jf-api/tests/common` provides `TestHarness`: a full `AppState` and router on a temporary data folder, with `complete_setup_and_login()` and `json_req()`. Integration tests drive the HTTP API through it.
+  - Scanner tests in `jf-library` use `connect_in_memory()` and temporary folders.
+
+## Known gaps
+
+- Scheduled-task interval triggers are listed but not run by a scheduler. Only trickplay has its own daily loop (`trickplay::spawn_daily_task`, 03:00 local time).
