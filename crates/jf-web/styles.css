@@ -1486,9 +1486,16 @@ button,
 /* The seek bar also draws what the video element has loaded: --jf-range-loaded is a gradient
    the player builds at the same thumb positions as the fill, or none. Layers from the top:
    played, loaded, unloaded. No transition, which would lag behind the thumb. Firefox paints
-   its track over the input's background, so the seek bar's track is transparent there. */
+   its track over the input's background, so the seek bar's track is transparent there.
+   The input is 20px tall, so it is easy to hit, and draws a 6px track across its middle (8px
+   under the pointer). The thumb keeps the 14px width the fill, the loaded ranges
+   (player/loaded.rs) and the trickplay bubble (trickplay.rs) are placed by. */
 .jf-range.jf-scrubber {
   --jf-range-loaded-color: rgba(255, 255, 255, 0.5);
+  --jf-scrubber-track: 6px;
+  height: 20px;
+  margin: 0;
+  border-radius: 0;
   background:
     linear-gradient(
       to right,
@@ -1497,11 +1504,32 @@ button,
       transparent var(--jf-range-fill, 0%)
     ),
     var(--jf-range-loaded, none),
-    rgba(255, 255, 255, 0.2);
+    /* An image rather than a colour, which would fill the whole input. */
+    linear-gradient(rgba(255, 255, 255, 0.2), rgba(255, 255, 255, 0.2));
+  background-size: 100% var(--jf-scrubber-track);
+  background-position: center;
+  background-repeat: no-repeat;
+}
+
+.jf-range.jf-scrubber:hover {
+  --jf-scrubber-track: 8px;
+}
+
+.jf-range.jf-scrubber::-webkit-slider-runnable-track {
+  height: 20px;
+}
+
+.jf-range.jf-scrubber::-webkit-slider-thumb {
+  margin-top: 3px;
 }
 
 .jf-range.jf-scrubber::-moz-range-track {
+  height: var(--jf-scrubber-track);
   background: transparent;
+}
+
+.jf-range.jf-scrubber::-moz-range-progress {
+  height: var(--jf-scrubber-track);
 }
 
 .jf-controls-row {
