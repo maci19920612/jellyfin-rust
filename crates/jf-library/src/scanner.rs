@@ -137,6 +137,8 @@ pub async fn scan_library(
     summary.items_removed = db
         .delete_missing_paths(&lib.id, &seen_paths, &kept_roots)
         .await?;
+    // Series of loose files have no folder to go with: they go with their last file.
+    summary.items_removed += db.delete_series_without_files(&lib.id).await?;
     // Link the casts of newly scanned items (from their NFO files) to people.
     db.migrate_people_json().await?;
     info!(
@@ -340,6 +342,8 @@ async fn scan_episode(
         index_number: Some(episode_num),
         parent_index_number: Some(season_num),
         series_id: Some(series_id),
+        // The name the file was scanned under, even when a provider renamed the series:
+        // `find_series` finds the series of loose files by it.
         series_name: Some(series_name),
         season_id: Some(season_id),
         album_id: None,
@@ -383,6 +387,26 @@ fn ids_from_names(paths: &[Option<&Path>]) -> BTreeMap<String, String> {
     ids
 }
 
+/// The library's series for files scanned under `series_name`, in `series_dir` if they are in a
+/// series folder. A provider may have given the series its own name (the refresh names items
+/// after their first provider), so a folder's series is found by its path and loose files' by
+/// the name their episodes were scanned under; the series' current name comes last.
+async fn find_series(
+    db: &Db,
+    lib: &LibraryRow,
+    series_name: &str,
+    series_dir: Option<&Path>,
+) -> anyhow::Result<Option<ItemRow>> {
+    let found = match series_dir {
+        Some(dir) => db.find_series_by_path(&lib.id, &dir.to_string_lossy()).await?,
+        None => db.find_series_by_scanned_name(&lib.id, series_name).await?,
+    };
+    match found {
+        Some(series) => Ok(Some(series)),
+        None => Ok(db.find_container_item(&lib.id, "Series", None, series_name).await?),
+    }
+}
+
 async fn ensure_series(
     db: &Db,
     lib: &LibraryRow,
@@ -390,10 +414,7 @@ async fn ensure_series(
     parsed_year: Option<i32>,
     series_dir: Option<&Path>,
 ) -> anyhow::Result<String> {
-    if let Some(existing) = db
-        .find_container_item(&lib.id, "Series", None, series_name)
-        .await?
-    {
+    if let Some(existing) = find_series(db, lib, series_name, series_dir).await? {
         return Ok(existing.id);
     }
 
@@ -1021,6 +1042,111 @@ mod tests {
             let item = db.get_item_by_path(&path).await.unwrap().unwrap();
             assert_eq!(item.name, *expected, "file={file}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The library's items of `kind`.
+    async fn items_of(db: &Db, lib: &LibraryRow, kind: &str) -> Vec<ItemRow> {
+        let query = jf_db::ItemQuery {
+            library_id: Some(lib.id.clone()),
+            recursive: true,
+            include_item_types: vec![kind.to_string()],
+            ..Default::default()
+        };
+        db.query_items(&query).await.unwrap().0
+    }
+
+    /// What a metadata provider does to a series it knows: gives it the provider's name.
+    async fn rename(db: &Db, series: &ItemRow, name: &str) {
+        let mut renamed = series.clone();
+        renamed.name = name.to_string();
+        renamed.sort_name = make_sort_name(name);
+        db.upsert_item(&renamed).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rescans_keep_a_loose_file_series_a_provider_renamed() {
+        let db = connect_in_memory().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-renamed-loose-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |n: u32| dir.join(format!("Example.Show.The.Sequel.S03E0{n}.720p.mkv"));
+        std::fs::write(file(1), b"dummy").unwrap();
+        std::fs::write(file(2), b"dummy").unwrap();
+        let lib = db
+            .create_library("Mixed", "mixed", &[dir.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let series = items_of(&db, &lib, "Series").await;
+        assert_eq!(series.len(), 1);
+        rename(&db, &series[0], "Example Show: The Sequel").await;
+
+        // A rescan, then one with a new episode.
+        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        std::fs::write(file(3), b"dummy").unwrap();
+        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+
+        let after = items_of(&db, &lib, "Series").await;
+        let names: Vec<_> = after.iter().map(|s| (s.id.as_str(), s.name.as_str())).collect();
+        assert_eq!(names, [(series[0].id.as_str(), "Example Show: The Sequel")]);
+        assert_eq!(items_of(&db, &lib, "Season").await.len(), 1);
+        for n in 1..=3 {
+            let episode = item_at(&db, &file(n)).await;
+            assert_eq!(episode.series_id.as_deref(), Some(series[0].id.as_str()), "episode {n}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rescans_keep_a_series_folder_a_provider_renamed() {
+        let db = connect_in_memory().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-renamed-folder-{}", new_id()));
+        let season = dir.join("Example Show").join("Season 03");
+        std::fs::create_dir_all(&season).unwrap();
+        let file = season.join("Example Show - S03E01.mkv");
+        std::fs::write(&file, b"dummy").unwrap();
+        let lib = db
+            .create_library("Shows", "tvshows", &[dir.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let series = items_of(&db, &lib, "Series").await;
+        assert_eq!(series.len(), 1);
+        rename(&db, &series[0], "Example Show: The Sequel").await;
+
+        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+
+        let after = items_of(&db, &lib, "Series").await;
+        assert_eq!(after.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [series[0].id.as_str()]);
+        assert_eq!(item_at(&db, &file).await.series_id.as_deref(), Some(series[0].id.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rescans_remove_a_loose_file_series_whose_files_are_gone() {
+        let db = connect_in_memory().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-gone-loose-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = dir.join("Show.Name.S01E01.720p.mkv");
+        std::fs::write(&gone, b"dummy").unwrap();
+        std::fs::write(dir.join("Other.Show.S01E01.720p.mkv"), b"dummy").unwrap();
+        let lib = db
+            .create_library("Mixed", "mixed", &[dir.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let show = item_at(&db, &gone).await.series_id.unwrap();
+        assert_eq!(items_of(&db, &lib, "Series").await.len(), 2);
+
+        std::fs::remove_file(&gone).unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+
+        let series = items_of(&db, &lib, "Series").await;
+        assert_eq!(series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Other Show"]);
+        let seasons = items_of(&db, &lib, "Season").await;
+        assert!(seasons.iter().all(|s| s.series_id.as_deref() != Some(show.as_str())), "its season is gone too");
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(summary.items_removed, 2, "the episode and its series");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

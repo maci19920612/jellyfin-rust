@@ -793,6 +793,58 @@ impl Db {
         Ok(res.rows_affected() == 1)
     }
 
+    /// The library's series stored with this folder.
+    pub async fn find_series_by_path(&self, library_id: &str, path: &str) -> Result<Option<ItemRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemRow>(
+            "SELECT * FROM items WHERE library_id = ? AND item_type = 'Series' AND path = ? LIMIT 1",
+        )
+        .bind(library_id)
+        .bind(path)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// The library's series whose files were scanned under this series name. The scanner keeps
+    /// that name in its episodes' `series_name`, while the series' own name may be a provider's.
+    pub async fn find_series_by_scanned_name(
+        &self,
+        library_id: &str,
+        scanned_name: &str,
+    ) -> Result<Option<ItemRow>, sqlx::Error> {
+        sqlx::query_as::<_, ItemRow>(
+            "SELECT * FROM items s
+             WHERE s.library_id = ? AND s.item_type = 'Series' AND s.parent_id IS NULL
+               AND EXISTS (SELECT 1 FROM items e
+                           WHERE e.series_id = s.id AND e.item_type = 'Episode' AND e.is_virtual = 0
+                             AND e.series_name = ? COLLATE NOCASE)
+             ORDER BY s.date_created LIMIT 1",
+        )
+        .bind(library_id)
+        .bind(scanned_name)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Deletes the library's series without a folder whose episodes' files are all gone, with
+    /// their seasons and missing-episode placeholders; returns how many series. (A series in a
+    /// folder goes with its folder, see [`Self::delete_missing_paths`].)
+    pub async fn delete_series_without_files(&self, library_id: &str) -> Result<u64, sqlx::Error> {
+        let ids: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM items s
+             WHERE s.library_id = ? AND s.item_type = 'Series' AND s.path IS NULL
+               AND NOT EXISTS (SELECT 1 FROM items e
+                               WHERE e.series_id = s.id AND e.item_type = 'Episode' AND e.is_virtual = 0)",
+        )
+        .bind(library_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for (id,) in &ids {
+            sqlx::query("DELETE FROM items WHERE series_id = ?").bind(id).execute(&self.pool).await?;
+            sqlx::query("DELETE FROM items WHERE id = ?").bind(id).execute(&self.pool).await?;
+        }
+        Ok(ids.len() as u64)
+    }
+
     pub async fn find_container_item(
         &self,
         library_id: &str,
