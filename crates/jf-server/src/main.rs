@@ -151,6 +151,9 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         Ok(_) => {}
         Err(e) => warn!(error = %e, "parental rating backfill failed"),
     }
+    if let Err(e) = jf_api::trickplay::settings::migrate_admin_config(&db).await {
+        warn!(error = %e, "could not move the saved trickplay settings into the typed settings");
+    }
 
     let setup_token = if db.is_startup_wizard_completed().await? {
         None
@@ -204,6 +207,16 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         state.db.get_config("metadata_country").await?.unwrap_or_else(|| "US".into()),
     );
     let state = state.with_plugins(plugin_host.clone());
+    // The "Generate Trickplay Images" task, daily at 03:00 as upstream's default trigger.
+    jf_api::trickplay::spawn_daily_task(state.clone());
+    // Video thumbnails taken before they were grabbed at 10 % of the runtime are taken again,
+    // in the background; the old ones are served until then.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            jf_api::screen_grab::migrate(&state).await;
+        });
+    }
     {
         let host = plugin_host.clone();
         tokio::spawn(async move { host.start_all().await });

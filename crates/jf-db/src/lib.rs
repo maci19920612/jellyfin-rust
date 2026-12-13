@@ -3,6 +3,7 @@ pub mod repo;
 pub mod repo_extended;
 pub mod repo_people;
 pub mod repo_segments;
+pub mod repo_trickplay;
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,6 +15,7 @@ pub use jf_model::{new_id, normalize_id, ChapterInfo, MediaSegmentDto, MediaStre
 pub use models::*;
 pub use repo::Db;
 pub use repo_segments::MediaSegmentRow;
+pub use repo_trickplay::TrickplayInfoRow;
 
 pub async fn connect(db_path: &Path) -> Result<Db, sqlx::Error> {
     if let Some(parent) = db_path.parent() {

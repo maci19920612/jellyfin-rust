@@ -13,6 +13,8 @@ mod plugins_page;
 mod router;
 mod settings;
 mod skip_segment;
+mod trickplay;
+mod trickplay_settings;
 
 fn main() {
     yew::Renderer::<app::App>::new().render();

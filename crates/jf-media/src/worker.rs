@@ -35,7 +35,7 @@ use crate::transcode::{HlsPacer, HlsParams};
 
 mod host;
 
-pub(crate) use host::{run_for_result, spawn_fmp4, spawn_hls, HlsJob, WorkerProcess};
+pub(crate) use host::{run_for_result, run_in_slot, spawn_fmp4, spawn_hls, HlsJob, WorkerProcess};
 
 /// First argument that makes the server binary run as a media worker.
 pub const WORKER_ARG: &str = "__media-worker";
@@ -98,6 +98,14 @@ pub enum WorkerRequest {
         hwaccel: HwAccel,
         device: Option<String>,
     },
+    /// Makes trickplay sheets of `media` into `out_dir` at nice value `nice` (see
+    /// [`crate::trickplay`]).
+    Trickplay {
+        media: PathBuf,
+        out_dir: PathBuf,
+        params: crate::trickplay::TrickplayParams,
+        nice: i32,
+    },
 }
 
 impl WorkerRequest {
@@ -113,6 +121,7 @@ impl WorkerRequest {
             Self::Hls { .. } => "hls",
             Self::Fmp4 { .. } => "fmp4",
             Self::HwAccelProbe { .. } => "hwaccel_probe",
+            Self::Trickplay { .. } => "trickplay",
         }
     }
 
@@ -124,6 +133,7 @@ impl WorkerRequest {
             | Self::ExtractSubtitle { path, .. }
             | Self::ResolveStart { path, .. } => (Some(path), None),
             Self::Thumbnail { media, out } => (Some(media), Some(out)),
+            Self::Trickplay { media, out_dir, .. } => (Some(media), Some(out_dir)),
             Self::ResizeImage { src, dst, .. } => (Some(src), Some(dst)),
             Self::Hls { input, out_dir, .. } => (Some(input), Some(out_dir)),
             Self::Fmp4 { input, .. } => (Some(input), None),
@@ -156,7 +166,7 @@ impl WorkerRequest {
     pub fn sandbox_policy(&self) -> SandboxPolicy {
         let (input, _) = self.paths();
         let write_paths = match self {
-            Self::Hls { out_dir, .. } => vec![out_dir.clone()],
+            Self::Hls { out_dir, .. } | Self::Trickplay { out_dir, .. } => vec![out_dir.clone()],
             Self::Thumbnail { out: file, .. } | Self::ResizeImage { dst: file, .. } => file
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
@@ -178,7 +188,8 @@ impl WorkerRequest {
             | Self::ResizeImage { .. }
             | Self::HwAccelProbe { .. } => Some(60),
             Self::ExtractSubtitle { .. } => Some(120),
-            Self::Hls { .. } | Self::Fmp4 { .. } => None,
+            // A whole film is decoded, for as long as that takes at low priority.
+            Self::Hls { .. } | Self::Fmp4 { .. } | Self::Trickplay { .. } => None,
         };
         let (hwaccel, device) = self.hwaccel();
         let nvenc = hwaccel == HwAccel::Nvenc;
@@ -216,6 +227,7 @@ impl WorkerRequest {
             Self::HwAccelProbe { .. } => Some(Duration::from_secs(30)),
             // It reads through the whole file, which takes long on slow network storage.
             Self::ExtractSubtitle { .. } => Some(Duration::from_secs(600)),
+            Self::Trickplay { .. } => Some(crate::trickplay::TRICKPLAY_TIMEOUT),
             Self::Hls { .. } | Self::Fmp4 { .. } => None,
         }
     }
@@ -397,6 +409,16 @@ fn run(request: WorkerRequest) -> i32 {
         WorkerRequest::HwAccelProbe { hwaccel, device } => respond(
             crate::transcode::probe_hw_encoding_sync(hwaccel, device.as_deref()),
         ),
+        WorkerRequest::Trickplay {
+            media,
+            out_dir,
+            params,
+            nice,
+        } => {
+            crate::trickplay::set_priority(nice);
+            let never = AtomicBool::new(false);
+            respond(crate::trickplay::generate_sync(&media, &out_dir, &params, &never))
+        }
     }
 }
 
@@ -721,6 +743,32 @@ mod tests {
             .1,
             Vec::<PathBuf>::new()
         );
+    }
+
+    #[test]
+    fn a_trickplay_job_writes_its_folder_without_a_cpu_limit() {
+        let request = WorkerRequest::Trickplay {
+            media: "/media/Show/a.mkv".into(),
+            out_dir: "/data/trickplay/ab/abcd/.tmp-1".into(),
+            params: crate::trickplay::TrickplayParams {
+                widths: vec![320],
+                interval_ms: 10_000,
+                tile_width: 10,
+                tile_height: 10,
+                jpeg_quality: 90,
+                keyframes_only: false,
+                threads: 1,
+            },
+            nice: 10,
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(line.starts_with(r#"{"job":"trickplay","#), "{line}");
+        let policy = request.sandbox_policy();
+        assert_eq!(policy.read_paths, [PathBuf::from("/media/Show/a.mkv")]);
+        assert_eq!(policy.write_paths, [PathBuf::from("/data/trickplay/ab/abcd/.tmp-1")]);
+        assert_eq!(policy.cpu_secs, None);
+        assert!(!policy.gpu);
+        assert_eq!(request.timeout(), Some(crate::trickplay::TRICKPLAY_TIMEOUT));
     }
 
     #[test]

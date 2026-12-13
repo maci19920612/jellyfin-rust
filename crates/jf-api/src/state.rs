@@ -44,6 +44,8 @@ pub struct AppState {
     /// Signs and verifies stream tokens (see `jf_auth::stream_token`). Random per process
     /// unless set with [`Self::with_stream_token_secret`].
     pub stream_token_secret: Arc<[u8]>,
+    /// Trickplay work in progress (see `crate::trickplay`).
+    pub trickplay: crate::trickplay::Trickplay,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -94,6 +96,7 @@ impl AppState {
             trusted_proxies: Default::default(),
             setup_token: None,
             stream_token_secret: Arc::from(jf_auth::stream_token::generate_secret()),
+            trickplay: Default::default(),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -288,6 +291,7 @@ impl AppState {
         let flag = self.scan_in_progress.clone();
         tokio::spawn(async move {
             info!("starting background library scan");
+            let started = Utc::now();
             match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                 Ok(summary) => {
                     crate::segments::extract::spawn_after_scan(&state);
@@ -307,6 +311,9 @@ impl AppState {
                             "ItemsRemoved": summary.items_removed
                         })),
                     );
+                    // Clients hear of new items first; with ScanBehavior Blocking the scan then
+                    // waits for their trickplay sheets.
+                    crate::trickplay::after_scan(&state, started).await;
                 }
                 Err(err) => error!(error = %err, "background library scan failed"),
             }
@@ -338,6 +345,7 @@ impl AppState {
                 "starting background library metadata refresh"
             );
             // Scan first so new/renamed files are picked up before refreshing metadata & thumbs
+            let scan_started = Utc::now();
             if let Some(ref lid) = library_id {
                 if let Ok(libs) = state.db.list_libraries().await
                     && let Some(lib) = libs.into_iter().find(|l| l.id == *lid)
@@ -372,6 +380,7 @@ impl AppState {
                     "ItemsRemoved": 0
                 })),
             );
+            crate::trickplay::after_scan(&state, scan_started).await;
             flag.store(false, Ordering::SeqCst);
         });
         true
@@ -441,11 +450,13 @@ impl AppState {
             let started = Utc::now().to_rfc3339();
             let err = match id.as_str() {
                 "RefreshLibrary" => {
+                    let scan_started = Utc::now();
                     match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
                         Ok(_) => {
                             crate::segments::extract::spawn_after_scan(&state);
                             crate::routes::metadata::pregenerate_missing_thumbnails(&state, None)
                                 .await;
+                            crate::trickplay::after_scan(&state, scan_started).await;
                             None
                         }
                         Err(e) => Some(e.to_string()),
@@ -464,6 +475,7 @@ impl AppState {
                     state.transcode.cleanup_all().await;
                     None
                 }
+                crate::trickplay::TASK_ID => crate::trickplay::run_task(&state).await.err(),
                 plugin_task if crate::tasks::is_plugin_task(plugin_task) => state.run_plugin_task(plugin_task).await.err(),
                 _ => Some(format!("Unknown task {id}")),
             };

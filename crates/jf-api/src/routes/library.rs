@@ -197,11 +197,12 @@ struct UpdateLibraryOptionsBody {
     #[serde(alias = "id")]
     id: String,
     #[serde(default, alias = "libraryOptions")]
-    library_options: LibraryOptionsBody,
+    library_options: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Stores a library's provider order and disabled providers, and its segment options (the rest
-/// of Jellyfin's library options is not kept). Chapter patterns left out are kept.
+/// Stores a library's provider order and disabled providers, its trickplay switches and its
+/// segment options (the rest of Jellyfin's library options is not kept). Options the body leaves
+/// out keep their values.
 async fn update_library_options(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -210,13 +211,18 @@ async fn update_library_options(
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
     }
-    let id = jf_db::normalize_id(&body.id);
-    let Some(library) = state.db.get_library(&id).await? else {
-        return Err(ApiError::NotFound(format!("Library {} not found", body.id)));
-    };
-    let opts = body.library_options;
-    let json = segments::library_options_json(&opts.providers, opts.segments, Some(&library))?;
-    if !state.db.set_library_options(&id, &json).await? {
+    let library = state
+        .db
+        .get_library_by_id(&body.id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("Library {} not found", body.id)))?;
+    // The segment options the body names; `library_options_json` keeps those it leaves out.
+    let segment_update: SegmentOptions =
+        serde_json::from_value(serde_json::Value::Object(body.library_options.clone()))
+            .map_err(|e| ApiError::BadRequest(format!("Invalid library options: {e}")))?;
+    let providers = ProviderOptions::merged(&library, body.library_options).map_err(ApiError::BadRequest)?;
+    let json = segments::library_options_json(&providers, segment_update, Some(&library))?;
+    if !state.db.set_library_options(&library.id, &json).await? {
         return Err(ApiError::NotFound(format!("Library {} not found", body.id)));
     }
     Ok(StatusCode::NO_CONTENT)

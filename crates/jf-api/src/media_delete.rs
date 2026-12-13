@@ -75,6 +75,13 @@ pub async fn delete_item_media(state: &AppState, item: &ItemRow) -> Result<(), A
         for sidecar in sidecars {
             remove_file(&sidecar, item)?;
         }
+        crate::trickplay::remove_item(state, &leaf.id).await;
+        // Images made from the video: one that cannot be deleted stops nothing else.
+        if let Some(folder) = trickplay_folder(file)
+            && let Err(e) = std::fs::remove_dir_all(&folder).or_else(not_found_ok)
+        {
+            tracing::warn!(folder = %folder.display(), error = %e, "could not delete a trickplay folder");
+        }
     }
 
     for folder in folders {
@@ -191,6 +198,23 @@ pub fn sidecar_files(media_file: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The `<stem>.trickplay` folder of trickplay images next to `media_file`, as the server or
+/// upstream Jellyfin saves them with "Save trickplay images next to media", if there is one (a
+/// folder, not a link) and no other video of that name (`Movie.mkv`, `Movie.mp4`) is there to own
+/// it.
+pub fn trickplay_folder(media_file: &Path) -> Option<PathBuf> {
+    let stem = media_file.file_stem()?;
+    let dir = media_file.parent()?;
+    let folder = dir.join(format!("{}.trickplay", stem.to_string_lossy()));
+    if !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let twin = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).any(|p| {
+        p != media_file && p.file_stem() == Some(stem) && is_video_file(&p)
+    });
+    (!twin).then_some(folder)
+}
+
 /// Whether `folder` may be removed after an item's files are gone: it is inside the media
 /// folder, it is not a library folder or a folder above one, it is a real folder (not a
 /// link), and no video or audio file other than extras and samples is left in it.
@@ -259,6 +283,26 @@ mod tests {
             names(sidecar_files(&d.join("A.mkv"))),
             vec!["A-poster.jpg", "A.en.srt", "A.nfo"]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_trickplay_folder_is_a_real_folder_named_after_the_file() {
+        let d = temp("tp");
+        touch(&d.join("A.mkv"));
+        assert_eq!(trickplay_folder(&d.join("A.mkv")), None);
+        std::fs::create_dir_all(d.join("A.trickplay/320 - 10x10")).unwrap();
+        std::fs::create_dir_all(d.join("AB.trickplay")).unwrap();
+        assert_eq!(trickplay_folder(&d.join("A.mkv")), Some(d.join("A.trickplay")));
+        #[cfg(unix)]
+        {
+            touch(&d.join("B.mkv"));
+            std::os::unix::fs::symlink(d.join("A.trickplay"), d.join("B.trickplay")).unwrap();
+            assert_eq!(trickplay_folder(&d.join("B.mkv")), None);
+        }
+        // Another video of that name may own it.
+        touch(&d.join("A.mp4"));
+        assert_eq!(trickplay_folder(&d.join("A.mkv")), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

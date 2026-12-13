@@ -800,7 +800,8 @@ async fn attach_found_images(
         let current = stored
             .iter()
             .find(|s| s.image_type.eq_ignore_ascii_case(&img.image_type));
-        if current.is_some_and(|c| Path::new(&c.path).is_file()) {
+        // Local artwork replaces a frame grabbed from the video.
+        if current.is_some_and(|c| Path::new(&c.path).is_file() && !c.is_screen_grab()) {
             continue;
         }
         db.upsert_item_image(item_id, &img.image_type, &img.path.to_string_lossy())

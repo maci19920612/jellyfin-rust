@@ -9,10 +9,12 @@ pub mod extractors;
 pub mod media_delete;
 pub mod net;
 pub mod routes;
+pub mod screen_grab;
 pub mod segments;
 pub mod state;
 pub mod syncplay;
 pub mod tasks;
+pub mod trickplay;
 pub mod ws;
 
 use std::borrow::Cow;

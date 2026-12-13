@@ -83,7 +83,8 @@ impl Source {
     }
 }
 
-/// The provider part of a library's options, stored as JSON in `libraries.options_json`.
+/// The library's options the server keeps, stored as JSON in `libraries.options_json`: the
+/// providers and the trickplay switches.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ProviderOptions {
@@ -91,11 +92,22 @@ pub struct ProviderOptions {
     pub disabled_metadata_fetchers: Vec<String>,
     pub image_fetcher_order: Vec<String>,
     pub disabled_image_fetchers: Vec<String>,
+    #[serde(flatten)]
+    pub trickplay: crate::trickplay::LibraryTrickplay,
 }
 
 impl ProviderOptions {
     pub fn from_library(library: &LibraryRow) -> ProviderOptions {
         serde_json::from_str(&library.options_json).unwrap_or_default()
+    }
+
+    /// The library's stored options with the options `update` names replaced: a client may send
+    /// only some of them, as the web client's provider editor does.
+    pub fn merged(library: &LibraryRow, update: serde_json::Map<String, serde_json::Value>) -> Result<ProviderOptions, String> {
+        let mut stored: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&library.options_json).unwrap_or_default();
+        stored.extend(update);
+        serde_json::from_value(serde_json::Value::Object(stored)).map_err(|e| format!("Invalid library options: {e}"))
     }
 }
 
@@ -222,6 +234,7 @@ pub async fn effective_options(state: &AppState, library: &LibraryRow) -> Provid
         disabled_metadata_fetchers: stored.disabled_metadata_fetchers,
         image_fetcher_order: effective_order(&stored.image_fetcher_order, &images.default_order),
         disabled_image_fetchers: stored.disabled_image_fetchers,
+        trickplay: stored.trickplay,
     }
 }
 

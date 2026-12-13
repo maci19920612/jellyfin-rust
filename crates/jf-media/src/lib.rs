@@ -4,9 +4,11 @@ pub mod keyframes;
 pub mod limits;
 pub mod probe;
 pub mod sandbox;
+pub mod screen_grab;
 pub mod stream;
 pub mod subtitles;
 pub mod transcode;
+pub mod trickplay;
 pub mod worker;
 
 pub use hwaccel::{check_hwaccel, HwAccel, UnknownHwAccel};
@@ -26,6 +28,6 @@ pub use subtitles::{
 };
 pub use transcode::{
     build_master_playlist, build_master_playlist_with_codecs, compute_image_resize_dimensions,
-    extract_thumbnail_jpeg, resize_image_jpeg, HlsParams, SessionDenied, SessionRequester,
+    extract_thumbnail_jpeg, extract_thumbnail_jpeg_in_background, resize_image_jpeg, HlsParams, SessionDenied, SessionRequester,
     TranscodeError, TranscodeManager,
 };

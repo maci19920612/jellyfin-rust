@@ -42,9 +42,6 @@ pub struct LibrarySettings {
     pub save_nfo: bool,
     pub similar_providers: Vec<RankedProvider>,
     pub save_artwork_into_media_folders: bool,
-    pub enable_trickplay: bool,
-    pub extract_trickplay_during_scan: bool,
-    pub save_trickplay_next_to_media: bool,
     pub enable_chapter_images: bool,
     pub extract_chapter_images_during_scan: bool,
     pub save_subtitles_into_media_folders: bool,
@@ -73,9 +70,6 @@ impl Default for LibrarySettings {
                 },
             ],
             save_artwork_into_media_folders: false,
-            enable_trickplay: false,
-            extract_trickplay_during_scan: false,
-            save_trickplay_next_to_media: false,
             enable_chapter_images: false,
             extract_chapter_images_during_scan: false,
             save_subtitles_into_media_folders: true,
@@ -186,19 +180,6 @@ pub struct AdminConfig {
     pub min_resume_duration_secs: u32,
     // Playback -> Streaming
     pub internet_bitrate_limit_mbps: String,
-    // Playback -> Trickplay
-    pub trickplay_hw_decoding: bool,
-    pub trickplay_hw_mjpeg: bool,
-    pub trickplay_keyframes_only: bool,
-    pub trickplay_scan_behavior: String,
-    pub trickplay_process_priority: String,
-    pub trickplay_image_interval: u32,
-    pub trickplay_width_resolutions: String,
-    pub trickplay_tile_width: u32,
-    pub trickplay_tile_height: u32,
-    pub trickplay_jpeg_quality: u32,
-    pub trickplay_qscale: u32,
-    pub trickplay_threads: u32,
     // Per-library, per-user & custom device names
     pub library_settings: HashMap<String, LibrarySettings>,
     pub user_policies: HashMap<String, UserExtendedPolicy>,
@@ -254,18 +235,6 @@ impl Default for AdminConfig {
             audiobook_remaining_mins: 5,
             min_resume_duration_secs: 300,
             internet_bitrate_limit_mbps: String::new(),
-            trickplay_hw_decoding: false,
-            trickplay_hw_mjpeg: false,
-            trickplay_keyframes_only: false,
-            trickplay_scan_behavior: "Non Blocking - queues generation, then returns".into(),
-            trickplay_process_priority: "Below Normal".into(),
-            trickplay_image_interval: 10000,
-            trickplay_width_resolutions: "320".into(),
-            trickplay_tile_width: 10,
-            trickplay_tile_height: 10,
-            trickplay_jpeg_quality: 90,
-            trickplay_qscale: 4,
-            trickplay_threads: 1,
             library_settings: HashMap::new(),
             user_policies: HashMap::new(),
             device_names: HashMap::new(),
@@ -495,7 +464,7 @@ pub struct AdminDashboardProps {
     pub on_libraries_changed: Callback<()>,
 }
 
-fn admin_select(
+pub(crate) fn admin_select(
     label: &str,
     value: &str,
     options: &[(&str, &str)],
@@ -654,7 +623,7 @@ fn admin_check_disabled(label: &str, checked: bool, disabled: bool, on_toggle: C
     }
 }
 
-fn admin_check(label: &str, checked: bool, help: Option<&str>, on_toggle: Callback<bool>) -> Html {
+pub(crate) fn admin_check(label: &str, checked: bool, help: Option<&str>, on_toggle: Callback<bool>) -> Html {
     html! {
         <div class="jf-check-field">
             <label class="jf-check-row">
@@ -1210,7 +1179,9 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                         "playback-transcoding" => render_playback_transcoding(&admin_cfg, &save_server_config),
                         "playback-resume" => render_playback_resume(&admin_cfg, &save_server_config),
                         "playback-streaming" => render_playback_streaming(&admin_cfg, &save_server_config),
-                        "playback-trickplay" => render_playback_trickplay(&admin_cfg, &save_server_config),
+                        "playback-trickplay" => html! {
+                            <crate::trickplay_settings::TrickplayPage auth={props.auth.clone()} on_toast={props.on_toast.clone()} />
+                        },
                         "devices" => render_devices(
                             &props.auth,
                             &sessions,
@@ -3073,9 +3044,11 @@ fn render_library_settings_modal(
                     {admin_check("Save artwork into media folders", cfg.save_artwork_into_media_folders, Some("Saving artwork into media folders will put them in a place where they can be easily edited."), upd_bool(|s, v| s.save_artwork_into_media_folders = v))}
 
                     <h2 class="jf-settings-section-title">{"Trickplay"}</h2>
-                    {admin_check("Enable trickplay image extraction", cfg.enable_trickplay, Some("Trickplay images are similar to chapter images, except they span the entire length of the content and are used to show a preview when scrubbing through videos."), upd_bool(|s, v| s.enable_trickplay = v))}
-                    {admin_check("Extract trickplay images during the library scan", cfg.extract_trickplay_during_scan, None, upd_bool(|s, v| s.extract_trickplay_during_scan = v))}
-                    {admin_check("Save trickplay images next to media", cfg.save_trickplay_next_to_media, None, upd_bool(|s, v| s.save_trickplay_next_to_media = v))}
+                    <crate::trickplay_settings::LibraryTrickplay
+                        auth={auth.clone()}
+                        library_id={lib.item_id.clone()}
+                        on_toast={on_toast.clone()}
+                    />
 
                     <h2 class="jf-settings-section-title">{"Chapter Images"}</h2>
                     {admin_check("Enable chapter image extraction", cfg.enable_chapter_images, Some("Extracting chapter images will allow clients to display graphical scene selection menus."), upd_bool(|s, v| s.enable_chapter_images = v))}
@@ -3336,7 +3309,7 @@ fn render_libraries_nfo(
     }
 }
 
-fn admin_text_field(
+pub(crate) fn admin_text_field(
     label: &str,
     value: &str,
     help: Option<&str>,
@@ -3364,7 +3337,7 @@ fn admin_text_field(
     }
 }
 
-fn admin_num_field(
+pub(crate) fn admin_num_field(
     label: &str,
     value: u32,
     help: Option<&str>,
@@ -3586,79 +3559,6 @@ fn render_playback_streaming(
                         }
                     }),
                 )}
-                <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
-            </form>
-        </div>
-    }
-}
-
-fn render_playback_trickplay(
-    admin_cfg: &UseStateHandle<AdminConfig>,
-    save_server_config: &Callback<&'static str>,
-) -> Html {
-    let ac = (**admin_cfg).clone();
-    let on_submit = {
-        let save_server_config = save_server_config.clone();
-        Callback::from(move |e: SubmitEvent| {
-            e.prevent_default();
-            save_server_config.emit("Trickplay settings saved");
-        })
-    };
-    let upd_b = |f: fn(&mut AdminConfig, bool)| {
-        let admin_cfg = admin_cfg.clone();
-        Callback::from(move |v: bool| {
-            let mut next = (*admin_cfg).clone();
-            f(&mut next, v);
-            admin_cfg.set(next);
-        })
-    };
-    let upd_u = |f: fn(&mut AdminConfig, u32)| {
-        let admin_cfg = admin_cfg.clone();
-        Callback::from(move |v: u32| {
-            let mut next = (*admin_cfg).clone();
-            f(&mut next, v);
-            admin_cfg.set(next);
-        })
-    };
-    let upd_s = |f: fn(&mut AdminConfig, String)| {
-        let admin_cfg = admin_cfg.clone();
-        Callback::from(move |v: String| {
-            let mut next = (*admin_cfg).clone();
-            f(&mut next, v);
-            admin_cfg.set(next);
-        })
-    };
-    html! {
-        <div class="jf-admin-form-wrap">
-            <form class="jf-settings-form" onsubmit={on_submit}>
-                <h2 class="jf-settings-section-title">{"Trickplay"}</h2>
-                {admin_check("Enable hardware decoding", ac.trickplay_hw_decoding, None, upd_b(|c, v| c.trickplay_hw_decoding = v))}
-                {admin_check("Enable hardware accelerated MJPEG encoding", ac.trickplay_hw_mjpeg, Some("Currently only available on QSV, VA-API, VideoToolbox and RKMPP."), upd_b(|c, v| c.trickplay_hw_mjpeg = v))}
-                {admin_check("Only generate images from key frames", ac.trickplay_keyframes_only, Some("Extract key frames only for significantly faster processing with less accurate timing."), upd_b(|c, v| c.trickplay_keyframes_only = v))}
-                {admin_select(
-                    "Scan Behavior",
-                    &ac.trickplay_scan_behavior,
-                    &[
-                        ("Non Blocking - queues generation, then returns", "Non Blocking - queues generation, then returns"),
-                        ("Blocking - waits for generation before completing scan", "Blocking - waits for generation before completing scan"),
-                    ],
-                    Some("The default behavior is non blocking, which will add media to the library before trickplay generation is done."),
-                    upd_s(|c, v| c.trickplay_scan_behavior = v),
-                )}
-                {admin_select(
-                    "Process Priority",
-                    &ac.trickplay_process_priority,
-                    &[("Idle", "Idle"), ("Below Normal", "Below Normal"), ("Normal", "Normal"), ("High", "High")],
-                    Some("Setting this lower or higher will determine how the CPU prioritizes trickplay generation."),
-                    upd_s(|c, v| c.trickplay_process_priority = v),
-                )}
-                {admin_num_field("Image Interval", ac.trickplay_image_interval, Some("Interval of time (ms) between each new trickplay image."), upd_u(|c, v| c.trickplay_image_interval = v))}
-                {admin_text_field("Width Resolutions", &ac.trickplay_width_resolutions, Some("Comma separated list of the widths (px) that trickplay images will be generated at."), upd_s(|c, v| c.trickplay_width_resolutions = v))}
-                {admin_num_field("Tile Width", ac.trickplay_tile_width, Some("Maximum number of images per tile in the X direction."), upd_u(|c, v| c.trickplay_tile_width = v))}
-                {admin_num_field("Tile Height", ac.trickplay_tile_height, Some("Maximum number of images per tile in the Y direction."), upd_u(|c, v| c.trickplay_tile_height = v))}
-                {admin_num_field("JPEG Quality", ac.trickplay_jpeg_quality, Some("The JPEG compression quality for trickplay images."), upd_u(|c, v| c.trickplay_jpeg_quality = v))}
-                {admin_num_field("Qscale", ac.trickplay_qscale, Some("The quality scale of images output, with 2 being the highest quality and 31 being the lowest."), upd_u(|c, v| c.trickplay_qscale = v))}
-                {admin_num_field("FFmpeg Threads", ac.trickplay_threads, Some("The number of threads used for trickplay generation."), upd_u(|c, v| c.trickplay_threads = v))}
                 <button type="submit" class="jf-btn jf-btn-primary jf-save-full">{"Save"}</button>
             </form>
         </div>
@@ -4178,15 +4078,12 @@ mod tests {
             min_resume_pct: 8,
             max_resume_pct: 92,
             internet_bitrate_limit_mbps: "25".into(),
-            trickplay_hw_decoding: true,
-            trickplay_image_interval: 5000,
             nfo_copy_extrafanart: true,
             ..Default::default()
         };
         cfg.library_settings.insert(
             "Movies".into(),
             LibrarySettings {
-                enable_trickplay: true,
                 save_nfo: true,
                 ..Default::default()
             },
@@ -4205,7 +4102,7 @@ mod tests {
         let raw = serde_json::to_string(&cfg).expect("serialize AdminConfig");
         let parsed: AdminConfig = serde_json::from_str(&raw).expect("deserialize AdminConfig");
         assert_eq!(parsed, cfg);
-        assert!(parsed.library_settings["Movies"].enable_trickplay);
+        assert!(parsed.library_settings["Movies"].save_nfo);
         assert!(!parsed.user_policies["user-1"].allow_video_transcoding);
         assert_eq!(parsed.device_names["dev-1"], "Living Room Apple TV");
 

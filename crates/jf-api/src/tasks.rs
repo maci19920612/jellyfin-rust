@@ -91,6 +91,7 @@ impl TaskManager {
                 key: "CleanTranscodeDirectory".to_string(),
             },
         );
+        map.insert(crate::trickplay::TASK_ID.to_string(), crate::trickplay::task_info());
         map.insert(
             "TaskExtractMediaSegments".to_string(),
             TaskInfoDto {
