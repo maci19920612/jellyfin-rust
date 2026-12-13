@@ -12,6 +12,7 @@ pub mod routes;
 pub mod screen_grab;
 pub mod segments;
 pub mod state;
+pub mod stream_progress;
 pub mod syncplay;
 pub mod tasks;
 pub mod trickplay;

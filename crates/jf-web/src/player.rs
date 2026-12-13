@@ -13,7 +13,7 @@ use crate::skip_segment::{osd_auto_hides, SkipSegmentButton};
 mod loaded;
 use loaded::{
     LoadedBar, buffered_ranges, element_time_offset, loaded_ahead_secs, loaded_for,
-    loaded_fractions, loaded_gradient_css, playing_on_receiver,
+    loaded_fractions, loaded_gradient_css, loaded_with_sent, playing_on_receiver,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,7 +356,10 @@ fn build_stream_url_for_platform(
              &playSessionId={play_session_id}"
         )
     } else {
-        let mut u = format!("/Videos/{item_id}/transcode.mp4?stream_token={stream_token}");
+        // The play session lets the player ask how much of the stream was sent (its loaded bar).
+        let mut u = format!(
+            "/Videos/{item_id}/transcode.mp4?stream_token={stream_token}&playSessionId={play_session_id}"
+        );
         if browser_supports_hevc() {
             u.push_str("&allowHevc=true");
         }
@@ -376,6 +379,11 @@ fn build_stream_url_for_platform(
         url.push_str(&format!("&videoBitrate={bitrate}"));
     }
     url
+}
+
+/// How many seconds of the fMP4 stream of `play_session_id` the server has sent.
+fn stream_progress_url(item_id: &str, play_session_id: &str) -> String {
+    format!("/Videos/{item_id}/StreamProgress?playSessionId={play_session_id}")
 }
 
 /// WebVTT subtitles of `item_id`, from `start_ticks` on for a transcode that starts there.
@@ -804,6 +812,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let base_offset = use_state(|| if resume_secs > 5.0 { resume_secs } else { 0.0 });
     let seek_generation = use_state(|| 0u64);
     let loaded = use_state_eq(LoadedBar::default);
+    // How many seconds the server has sent of the fMP4 stream of a play session.
+    let server_sent = use_state_eq(|| Option::<(String, f64)>::None);
     let current_time = use_state(|| *base_offset);
     let scrubbing_time = use_state(|| Option::<f64>::None);
     // Trickplay preview: the sheets to use, and the position (0–1) under a mouse or pen.
@@ -1044,6 +1054,33 @@ pub fn video_player(props: &PlayerProps) -> Html {
             &hls_session_id,
         )
     });
+
+    // For a remux or transcode the element reports only the seconds it has parsed as loaded,
+    // though it has downloaded more: every 2 s while such a stream plays, ask the server how
+    // much of it was sent.
+    {
+        let token = props.auth.token.clone();
+        let item_id = props.item.id.clone();
+        let server_sent = server_sent.clone();
+        let poll = stream_url.is_some() && !is_direct && !use_native_hls;
+        use_effect_with((poll, hls_session_id.clone()), move |(poll, sid)| {
+            let interval = poll.then(|| {
+                let sid = sid.clone();
+                Interval::new(2_000, move || {
+                    let url = stream_progress_url(&item_id, &sid);
+                    let (token, sid, server_sent) = (token.clone(), sid.clone(), server_sent.clone());
+                    spawn_local(async move {
+                        if let Ok(v) = api::get_json::<serde_json::Value>(&url, Some(&token)).await
+                            && let Some(sent) = v["SentSeconds"].as_f64()
+                        {
+                            server_sent.set(Some((sid, sent)));
+                        }
+                    });
+                })
+            });
+            move || drop(interval)
+        });
+    }
 
     // Stop superseded or abandoned HLS transcode sessions on seek, quality change, or unmount
     {
@@ -1859,7 +1896,16 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
     let displayed_time = resolve_displayed_time(*current_time, *scrubbing_time);
     let casting = playing_on_receiver(cast_device.is_some(), *cast_from_here, *is_paused);
-    let drawn_loaded = loaded_for(&loaded, *seek_generation, casting);
+    let sent = (*server_sent)
+        .as_ref()
+        .filter(|(sid, _)| *sid == hls_session_id && !casting)
+        .map(|(_, secs)| *secs);
+    let drawn_loaded = loaded_with_sent(
+        loaded_for(&loaded, *seek_generation, casting),
+        sent,
+        element_time_offset(is_direct, *base_offset),
+        *duration_secs,
+    );
     let remaining = (*duration_secs - displayed_time).max(0.0);
     let trickplay_html = match (*trickplay).as_ref() {
         Some(tp) => {
@@ -2537,7 +2583,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             if !casting {
                                 <div>{format!(
                                     "Loaded ahead: {:.0} s",
-                                    loaded_ahead_secs(drawn_loaded, *current_time, *duration_secs)
+                                    loaded_ahead_secs(&drawn_loaded, *current_time, *duration_secs)
                                 )}</div>
                             }
                             <div>{format!("Quality: {}", quality.summary_label())}</div>
@@ -2865,7 +2911,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         style={format!(
                             "--jf-range-frac:{:.5};--jf-range-loaded:{};",
                             (displayed_time / duration_secs.max(1.0)).clamp(0.0, 1.0),
-                            loaded_gradient_css(drawn_loaded)
+                            loaded_gradient_css(&drawn_loaded)
                         )}
                         oninput={on_scrubber_input}
                         onchange={on_scrubber_change}
@@ -3165,6 +3211,23 @@ mod tests {
         assert!(transcode_url.contains("&audioStreamIndex=2"));
         assert!(transcode_url.contains("&maxHeight=720"));
         assert!(transcode_url.contains("&videoBitrate=4000000"));
+    }
+
+    #[test]
+    fn an_fmp4_stream_names_its_play_session() {
+        let url = build_stream_url_for_platform(
+            "vid1", "tok", false, QualityPreset::Mbps4, 0.0, None, false, "hls-vid1-1-0-0-4m",
+        );
+        assert!(url.starts_with("/Videos/vid1/transcode.mp4?stream_token=tok"), "{url}");
+        assert!(url.contains("&playSessionId=hls-vid1-1-0-0-4m"), "{url}");
+        let direct = build_stream_url_for_platform(
+            "vid1", "tok", true, QualityPreset::Auto, 0.0, None, false, "hls-vid1-1-0-0-auto",
+        );
+        assert!(!direct.contains("playSessionId"), "{direct}");
+        assert_eq!(
+            stream_progress_url("vid1", "hls-vid1-1-0-0-4m"),
+            "/Videos/vid1/StreamProgress?playSessionId=hls-vid1-1-0-0-4m"
+        );
     }
 
     #[test]

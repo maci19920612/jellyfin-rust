@@ -54,6 +54,26 @@ pub(super) fn loaded_fractions(ranges: &[(f64, f64)], offset: f64, duration: f64
     fracs
 }
 
+/// `fracs` with the part of a remux or transcode the server has sent added: `sent` seconds of
+/// the stream's own timeline, which starts at `offset` on the item's. The element reports only
+/// what it has parsed as loaded. Nothing is added without a positive `sent`.
+pub(super) fn loaded_with_sent(fracs: &[(f64, f64)], sent: Option<f64>, offset: f64, duration: f64) -> Vec<(f64, f64)> {
+    let Some(sent) = sent.filter(|s| s.is_finite() && *s > 0.0) else {
+        return fracs.to_vec();
+    };
+    let mut all: Vec<(f64, f64)> = fracs.to_vec();
+    all.extend(loaded_fractions(&[(0.0, sent)], offset, duration));
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(all.len());
+    for (start, end) in all {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
 /// Where fraction `frac` of the item lies on the track.
 fn bar_position(frac: f64) -> String {
     if frac <= 0.0 {
@@ -136,6 +156,20 @@ pub(super) fn buffered_ranges(video: &web_sys::HtmlMediaElement) -> Vec<(f64, f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_seconds_the_server_has_sent_extend_the_loaded_bar() {
+        // A 100 s item transcoded from 20 s: the element has parsed 2.5 s, the server has sent 30.
+        let element = loaded_fractions(&[(0.0, 2.5)], 20.0, 100.0);
+        assert_eq!(loaded_with_sent(&element, Some(30.0), 20.0, 100.0), vec![(0.2, 0.5)]);
+        // Without a figure from the server, or before anything was sent: the element's ranges.
+        assert_eq!(loaded_with_sent(&element, None, 20.0, 100.0), element);
+        assert_eq!(loaded_with_sent(&element, Some(0.0), 20.0, 100.0), element);
+        // A range elsewhere stays apart; the sent part never runs past the item.
+        let two = vec![(0.05, 0.1), (0.2, 0.225)];
+        assert_eq!(loaded_with_sent(&two, Some(30.0), 20.0, 100.0), vec![(0.05, 0.1), (0.2, 0.5)]);
+        assert_eq!(loaded_with_sent(&[], Some(500.0), 20.0, 100.0), vec![(0.2, 1.0)]);
+    }
 
     #[test]
     fn direct_play_uses_the_file_timeline_and_transcodes_start_at_the_seek() {

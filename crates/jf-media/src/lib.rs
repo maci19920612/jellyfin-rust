@@ -1,3 +1,4 @@
+pub mod fmp4_progress;
 pub mod hwaccel;
 pub mod input;
 pub mod keyframes;

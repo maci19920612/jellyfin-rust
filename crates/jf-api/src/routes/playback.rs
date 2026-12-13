@@ -17,6 +17,7 @@ use jf_media::{
 };
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
 
 use crate::dto::{build_media_source, PlaybackInfoResponseDto, StreamTokenDto};
 use crate::error::ApiError;
@@ -33,6 +34,7 @@ pub fn routes() -> Router<AppState> {
         .route("/Videos/{item_id}/stream", get(stream_video))
         .route("/Videos/{item_id}/stream.{container}", get(stream_video_ext))
         .route("/Videos/{item_id}/transcode.mp4", get(transcode_fmp4))
+        .route("/Videos/{item_id}/StreamProgress", get(stream_progress))
         .route("/Videos/{item_id}/master.m3u8", get(hls_master_playlist))
         .route(
             "/Videos/{item_id}/hls/{play_session_id}/{filename}",
@@ -211,13 +213,52 @@ async fn transcode_fmp4(
         .map_err(|e| stream_error(&user, e))?;
 
     let stream = ReceiverStream::new(rx);
+    // With a play session, how far the response has got is kept for the player's loaded bar.
+    let body = match q
+        .play_session_id
+        .as_deref()
+        .filter(|id| jf_media::transcode::is_valid_session_id(id))
+    {
+        Some(session) => {
+            let mut tracker = state.stream_progress.track(&user.id, session, &item.id);
+            Body::from_stream(stream.map(move |chunk| {
+                if let Ok(bytes) = &chunk {
+                    tracker.observe(bytes);
+                }
+                chunk
+            }))
+        }
+        None => Body::from_stream(stream),
+    };
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(Body::from_stream(stream))
+        .body(body)
         .unwrap())
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamProgressQuery {
+    #[serde(alias = "playSessionId", rename = "PlaySessionId")]
+    play_session_id: String,
+}
+
+/// jellyfin-rust's own: how many seconds of the caller's fMP4 stream of the item in the play
+/// session have been sent, on the stream's own timeline (0 where it starts). `SentSeconds` is
+/// `null` until the first fragment is out; `404` when the session has no such stream.
+async fn stream_progress(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(q): Query<StreamProgressQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let item_id = jf_db::normalize_id(&item_id);
+    match state.stream_progress.sent_secs(&auth.user.id, &q.play_session_id, &item_id) {
+        Some(sent) => Ok(Json(serde_json::json!({ "SentSeconds": sent }))),
+        None => Err(ApiError::NotFound("No stream for this play session".to_string())),
+    }
 }
 
 async fn hls_master_playlist(
