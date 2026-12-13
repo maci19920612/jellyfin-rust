@@ -1,4 +1,5 @@
-//! Deleting an item's files from disk, for `DELETE /Items/{id}`.
+//! Deleting an item's files from disk, for `DELETE /Items/{id}`, or only its rows, with
+//! `keepFiles=true`.
 
 use std::path::{Path, PathBuf};
 
@@ -96,6 +97,26 @@ pub async fn delete_item_media(state: &AppState, item: &ItemRow) -> Result<(), A
         }
     }
     tracing::info!(item = %item.name, kind = %item.item_type, files = leaves.len(), "deleted item and its files");
+    Ok(())
+}
+
+/// Takes `item` and everything under it out of the library and leaves every file on disk,
+/// trickplay images saved next to the media included. Only the server's own data for them goes
+/// (their rows, cached images, sheets in the data folder). A library scan adds the files back
+/// while they are in a library folder.
+pub async fn remove_item_keeping_files(state: &AppState, item: &ItemRow) -> Result<(), ApiError> {
+    let descendants = if is_container(item) {
+        state.db.item_descendants(&item.id).await?
+    } else {
+        Vec::new()
+    };
+    for row in descendants.iter().chain(std::iter::once(item)) {
+        crate::trickplay::forget_item(state, &row.id).await;
+        if state.db.delete_item(&row.id).await? {
+            clear_cached_visuals(state, &row.id, None).await;
+        }
+    }
+    tracing::info!(item = %item.name, kind = %item.item_type, "removed item from the library, its files kept");
     Ok(())
 }
 

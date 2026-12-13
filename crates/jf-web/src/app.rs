@@ -1754,6 +1754,8 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
     // (item id, item token) for the Download link, minted when the More menu opens.
     let download_token = use_state(|| Option::<(String, String)>::None);
     let modal = use_state(|| DetailModal::None);
+    // The delete dialog's "Keep the files on disk".
+    let delete_keep_files = use_state(|| false);
 
     // Refresh metadata dialog state
     let refresh_mode = use_state(|| "Default".to_string());
@@ -2208,6 +2210,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                 if is_admin {
                                                     let modal_del = modal.clone();
                                                     let more_open_del = more_open.clone();
+                                                    let keep_files_del = delete_keep_files.clone();
                                                     let more_open_edit = more_open.clone();
                                                     let modal_edit = modal.clone();
                                                     let edit_name = edit_name.clone();
@@ -2286,6 +2289,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                                 style="color:#f87171;"
                                                                 onclick={Callback::from(move |_| {
                                                                     more_open_del.set(false);
+                                                                    keep_files_del.set(false);
                                                                     modal_del.set(DetailModal::ConfirmDelete);
                                                                 })}
                                                             >{icons::delete_icon(18)}<span>{"Delete"}</span></button>
@@ -2687,14 +2691,23 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                 let modal_close = modal.clone();
                                 let modal_cancel = modal.clone();
                                 let modal_done = modal.clone();
+                                let keep_files = *delete_keep_files;
+                                let keep_files_cb = delete_keep_files.clone();
                                 html! {
                                     <div class="jf-modal-backdrop">
                                         <div class="jf-modal">
                                             <div class="jf-modal-head">
-                                                <span>{"Delete"}</span>
+                                                <span>{delete_button_label(keep_files)}</span>
                                                 <button onclick={Callback::from(move |_| modal_close.set(DetailModal::None))}>{"✕"}</button>
                                             </div>
-                                            <p>{delete_confirmation_text(&cur.name)}</p>
+                                            <p>{delete_confirmation_text(&cur.name, keep_files)}</p>
+                                            <label class="jf-field" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+                                                <input type="checkbox" checked={keep_files} onchange={Callback::from(move |e: Event| {
+                                                    let i: HtmlInputElement = e.target_unchecked_into();
+                                                    keep_files_cb.set(i.checked());
+                                                })} />
+                                                <span>{"Keep the files on disk"}</span>
+                                            </label>
                                             <div class="jf-modal-actions">
                                                 <button class="jf-btn-secondary" onclick={Callback::from(move |_| modal_cancel.set(DetailModal::None))}>{"Cancel"}</button>
                                                 <button class="jf-btn-danger" onclick={Callback::from(move |_| {
@@ -2703,10 +2716,10 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                     let on_toast = on_toast.clone();
                                                     let modal_done = modal_done.clone();
                                                     spawn_local(async move {
-                                                        match api::delete_empty(&format!("/Items/{id}"), Some(&auth.token)).await {
+                                                        match api::delete_empty(&delete_item_url(&id, keep_files), Some(&auth.token)).await {
                                                             Ok(_) => {
                                                                 modal_done.set(DetailModal::None);
-                                                                on_toast.emit("Item deleted".to_string());
+                                                                on_toast.emit(if keep_files { "Removed from the library" } else { "Item deleted" }.to_string());
                                                                 router::navigate_back();
                                                             }
                                                             Err(e) => {
@@ -2715,7 +2728,7 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                                                             }
                                                         }
                                                     });
-                                                })}>{"Delete"}</button>
+                                                })}>{delete_button_label(keep_files)}</button>
                                             </div>
                                         </div>
                                     </div>
@@ -3660,9 +3673,30 @@ pub(crate) fn render_links(links: &[crate::models::ExternalUrlDto]) -> Html {
     }
 }
 
-/// The question the web UI asks before deleting an item and its files.
-fn delete_confirmation_text(name: &str) -> String {
-    format!("Delete \"{name}\"? This removes its files from disk and cannot be undone.")
+/// The question the web UI asks before deleting an item: with its files, or, keeping them, out
+/// of the library only.
+fn delete_confirmation_text(name: &str, keep_files: bool) -> String {
+    if keep_files {
+        format!(
+            "Remove \"{name}\" from the library? Its files stay on disk, and a library scan adds them back while they are in a library folder."
+        )
+    } else {
+        format!("Delete \"{name}\"? This removes its files from disk and cannot be undone.")
+    }
+}
+
+/// `DELETE /Items/{id}`, with `keepFiles=true` to leave the files on disk.
+fn delete_item_url(id: &str, keep_files: bool) -> String {
+    if keep_files {
+        format!("/Items/{id}?keepFiles=true")
+    } else {
+        format!("/Items/{id}")
+    }
+}
+
+/// The delete dialog's title and button.
+fn delete_button_label(keep_files: bool) -> &'static str {
+    if keep_files { "Remove" } else { "Delete" }
 }
 
 /// The body the metadata editor posts to `/Items/{id}`.
@@ -3696,9 +3730,21 @@ mod tests {
     #[test]
     fn delete_confirmation_names_the_item() {
         assert_eq!(
-            delete_confirmation_text("Alpha"),
+            delete_confirmation_text("Alpha", false),
             "Delete \"Alpha\"? This removes its files from disk and cannot be undone."
         );
+    }
+
+    #[test]
+    fn keeping_the_files_removes_the_item_from_the_library_only() {
+        assert_eq!(
+            delete_confirmation_text("Alpha", true),
+            "Remove \"Alpha\" from the library? Its files stay on disk, and a library scan adds them back while they are in a library folder."
+        );
+        assert_eq!(delete_item_url("abc", false), "/Items/abc");
+        assert_eq!(delete_item_url("abc", true), "/Items/abc?keepFiles=true");
+        assert_eq!(delete_button_label(false), "Delete");
+        assert_eq!(delete_button_label(true), "Remove");
     }
 
     #[test]

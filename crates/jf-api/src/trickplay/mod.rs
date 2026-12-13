@@ -432,6 +432,19 @@ pub async fn remove_item(state: &AppState, item_id: &str) -> usize {
     rows.len()
 }
 
+/// Forgets an item's sheets when the item leaves the library but its video stays: those in the
+/// data folder are deleted, those next to the video are left there; its rows go either way.
+pub async fn forget_item(state: &AppState, item_id: &str) {
+    let rows = state.db.get_trickplay_infos(item_id).await.unwrap_or_default();
+    for row in rows.iter().filter(|r| r.media_dir.is_none()) {
+        remove_row(state, row).await;
+    }
+    if let Err(e) = state.db.delete_trickplay_infos(item_id, None).await {
+        warn!(item = %item_id, error = %e, "could not delete the trickplay rows");
+    }
+    remove_untracked(&data_root(&state.data_dir, item_id), &[]).await;
+}
+
 /// Deletes the sheets of items that are gone: those `trickplay_info` lists and folders in the
 /// data folder nothing lists.
 pub async fn prune_orphans(state: &AppState) {

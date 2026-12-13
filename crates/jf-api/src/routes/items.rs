@@ -405,10 +405,18 @@ async fn get_item_for_user(
     fetch_single_item(&state, &auth.user, &item_id).await
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct DeleteItemQuery {
+    /// jellyfin-rust's own: take the item out of the library and leave its files on disk.
+    #[serde(default, alias = "keepFiles", rename = "KeepFiles")]
+    keep_files: bool,
+}
+
 async fn delete_item(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
+    Query(q): Query<DeleteItemQuery>,
 ) -> Result<StatusCode, ApiError> {
     if !auth.user.is_admin {
         return Err(ApiError::Forbidden);
@@ -419,7 +427,11 @@ async fn delete_item(
         .get_item_by_id(&item_id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("Item {item_id} not found")))?;
-    crate::media_delete::delete_item_media(&state, &item).await?;
+    if q.keep_files {
+        crate::media_delete::remove_item_keeping_files(&state, &item).await?;
+    } else {
+        crate::media_delete::delete_item_media(&state, &item).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

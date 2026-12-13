@@ -76,6 +76,13 @@ impl Env {
             .await
     }
 
+    /// `DELETE /Items/{id}?keepFiles=true`: out of the library, files kept.
+    async fn remove_keeping_files(&self, id: &str) -> (StatusCode, Value) {
+        self.h
+            .json_req(Method::DELETE, &format!("/Items/{id}?keepFiles=true"), Some(&self.token), None)
+            .await
+    }
+
     async fn exists(&self, id: &str) -> bool {
         self.h.state.db.get_item_by_id(id).await.unwrap().is_some()
     }
@@ -202,6 +209,63 @@ async fn deletes_series_folder_and_rows() {
     }
     assert!(e.exists("delta").await);
     assert!(e.exists("deltae1").await);
+}
+
+#[tokio::test]
+async fn keep_files_removes_the_rows_and_leaves_every_file() {
+    let e = env("keep_series").await;
+    let gamma = shows(&e).await;
+    // Trickplay sheets saved next to an episode are left too; only their row goes.
+    let sheets = gamma.join("Season 01/Gamma S01E01.trickplay");
+    touch(&sheets.join("320 - 10x10/0.jpg"));
+    let row = jf_db::TrickplayInfoRow {
+        item_id: "gammas1e1".into(),
+        width: 320,
+        height: 180,
+        tile_width: 10,
+        tile_height: 10,
+        thumbnail_count: 1,
+        interval_ms: 10_000,
+        bandwidth: 1,
+        video_width: 1920,
+        source_size: 1,
+        source_mtime: 1,
+        media_dir: Some(s(&sheets)),
+        created_at: "2026-12-13T00:00:00Z".into(),
+    };
+    e.h.state.db.upsert_trickplay_info(&row).await.unwrap();
+
+    let (st, body) = e.remove_keeping_files("gamma").await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+    for id in ["gamma", "gammas1", "gammas2", "gammas1e1", "gammas2e10"] {
+        assert!(!e.exists(id).await, "{id}");
+    }
+    assert!(e.exists("delta").await);
+    for file in [
+        "tvshow.nfo",
+        "Season 01/Gamma S01E01.mkv",
+        "Season 01/Gamma S01E01.srt",
+        "Season 02/Gamma S02E10.mkv",
+        "Season 01/Gamma S01E01.trickplay/320 - 10x10/0.jpg",
+    ] {
+        assert!(gamma.join(file).exists(), "{file}");
+    }
+    assert!(e.h.state.db.get_trickplay_infos("gammas1e1").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn keep_files_removes_an_item_whose_file_is_outside_the_media_folder() {
+    let e = env("keep_outside").await;
+    let lib = e.library("Movies", "movies", "movies").await;
+    let outside = temp_dir("keep-outside-target");
+    let file = outside.join("Elsewhere.mkv");
+    touch(&file);
+    e.item("m1", &lib, "Movie", Some(&file), None).await;
+    let (st, body) = e.remove_keeping_files("m1").await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{body}");
+    assert!(!e.exists("m1").await);
+    assert!(file.exists());
+    let _ = std::fs::remove_dir_all(&outside);
 }
 
 #[tokio::test]
@@ -334,6 +398,8 @@ async fn non_admin_gets_403() {
     e.item("m1", &lib, "Movie", Some(&file), None).await;
     let bob = bob_token(&e).await;
     let (st, _) = e.h.json_req(Method::DELETE, "/Items/m1", Some(&bob), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = e.h.json_req(Method::DELETE, "/Items/m1?keepFiles=true", Some(&bob), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert!(file.exists());
     assert!(e.exists("m1").await);
