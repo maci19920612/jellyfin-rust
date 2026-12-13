@@ -566,8 +566,20 @@ async fn two_videos_of_one_name_do_not_share_a_trickplay_folder() {
     assert_eq!(db.get_trickplay_infos(other).await.unwrap().len(), 1);
 }
 
+/// Waits for the episode's sheets that a scan makes in the background.
+async fn wait_for_rows(fx: &Fixture) -> Vec<TrickplayInfoRow> {
+    for _ in 0..400 {
+        let rows = fx.rows().await;
+        if !rows.is_empty() {
+            return rows;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Vec::new()
+}
+
 #[tokio::test]
-async fn a_scan_makes_sheets_of_new_and_changed_videos_only() {
+async fn a_blocking_scan_waits_for_new_and_changed_videos_only() {
     let fx = fixture("tp_scan_new").await;
     let db = &fx.h.state.db;
     let mut options = settings::load(db).await.unwrap();
@@ -576,18 +588,18 @@ async fn a_scan_makes_sheets_of_new_and_changed_videos_only() {
     fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": true }))
         .await;
 
-    // A video found by the scan gets sheets; one that was there before waits for the task.
+    // A video found by the scan has its sheets when the scan ends; one that was there before
+    // gets them afterwards, in the background.
     let scan = chrono::Utc::now();
     let second = fx.file.with_file_name("Show - S01E02.mkv");
     std::fs::copy(&fx.file, &second).unwrap();
     jf_library::scan_library(db, &fx.library, &fx.h.state.media_dir).await.unwrap();
     trickplay::after_scan(&fx.h.state, scan).await;
     let new_id = db.get_item_by_path(&second.to_string_lossy()).await.unwrap().unwrap().id;
-    assert!(fx.rows().await.is_empty());
     assert_eq!(db.get_trickplay_infos(&new_id).await.unwrap().len(), 1);
+    assert_eq!(wait_for_rows(&fx).await.len(), 1);
 
     // A video whose file changed gets new ones; an unchanged one keeps its own.
-    trickplay::run_task(&fx.h.state).await.unwrap();
     let made = fx.rows().await[0].created_at.clone();
     let kept = db.get_trickplay_infos(&new_id).await.unwrap()[0].created_at.clone();
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
@@ -597,6 +609,30 @@ async fn a_scan_makes_sheets_of_new_and_changed_videos_only() {
     trickplay::after_scan(&fx.h.state, scan).await;
     assert_ne!(fx.rows().await[0].created_at, made);
     assert_eq!(db.get_trickplay_infos(&new_id).await.unwrap()[0].created_at, kept);
+}
+
+#[tokio::test]
+async fn a_scan_makes_sheets_for_videos_scanned_before_trickplay_was_switched_on() {
+    // The fixture's episode was scanned with trickplay off; the switches go on, then a rescan.
+    let fx = fixture("tp_scan_gaps").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": true }))
+        .await;
+    let scan = chrono::Utc::now();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    trickplay::after_scan(&fx.h.state, scan).await;
+    assert_eq!(wait_for_rows(&fx).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_scan_fills_no_gaps_where_extracting_during_scans_is_off() {
+    let fx = fixture("tp_scan_gaps_off").await;
+    fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": false }))
+        .await;
+    let scan = chrono::Utc::now();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    trickplay::after_scan(&fx.h.state, scan).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(fx.rows().await.is_empty());
 }
 
 #[tokio::test]

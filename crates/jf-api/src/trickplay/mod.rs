@@ -550,8 +550,10 @@ pub async fn run_task(state: &AppState) -> Result<(), String> {
 /// After a library scan that started at `since`: deletes the sheets of removed items, and makes
 /// those of videos the scan found or whose file changed, in libraries that extract them during
 /// scans, as upstream makes them while refreshing those items. With `ScanBehavior` `Blocking`
-/// this waits for them; otherwise they are made in the background. Other videos without sheets
-/// wait for the daily task.
+/// this waits for them; otherwise they are made in the background. Videos of those libraries
+/// that have no sheets yet (scanned before trickplay was switched on, or whose last attempt
+/// failed) get theirs afterwards, always in the background, so turning trickplay on and
+/// rescanning makes them without waiting for the daily task.
 pub async fn after_scan(state: &AppState, since: DateTime<Utc>) {
     prune_orphans(state).await;
     let options = match settings::load(&state.db).await {
@@ -572,48 +574,72 @@ pub async fn after_scan(state: &AppState, since: DateTime<Utc>) {
             return;
         }
     };
-    let mut found = Vec::new();
+    let (mut changed, mut missing) = (Vec::new(), Vec::new());
     for (item, switches) in videos {
-        if new_or_changed(state, &item, since).await {
-            found.push((item, switches));
+        match scan_need(state, &item, since).await {
+            ScanNeed::NewOrChanged => changed.push((item, switches)),
+            ScanNeed::Missing => missing.push((item, switches)),
+            ScanNeed::Current => {}
         }
     }
-    if found.is_empty() {
+    if changed.is_empty() && missing.is_empty() {
         return;
     }
-    let videos = found;
     let cancel = state.trickplay.token();
     let state = state.clone();
-    let behavior = options.scan_behavior;
-    let job = async move {
-        if let Err(e) = refresh_all(&state, &options, videos, &cancel, None).await {
-            debug!(error = %e, "trickplay images after the scan stopped");
+    match options.scan_behavior {
+        ScanBehavior::Blocking => {
+            refresh_after_scan(&state, &options, changed, &cancel).await;
+            if !missing.is_empty() {
+                tokio::spawn(async move { refresh_after_scan(&state, &options, missing, &cancel).await });
+            }
         }
-    };
-    match behavior {
-        ScanBehavior::Blocking => job.await,
         ScanBehavior::NonBlocking => {
-            tokio::spawn(job);
+            changed.extend(missing);
+            tokio::spawn(async move { refresh_after_scan(&state, &options, changed, &cancel).await });
         }
     }
 }
 
+async fn refresh_after_scan(
+    state: &AppState,
+    options: &TrickplayOptions,
+    videos: Vec<(ItemRow, LibraryTrickplay)>,
+    cancel: &CancellationToken,
+) {
+    if let Err(e) = refresh_all(state, options, videos, cancel, None).await {
+        debug!(error = %e, "trickplay images after the scan stopped");
+    }
+}
+
+/// What a scan does about a video's sheets.
+enum ScanNeed {
+    /// The scan found the video, or its file changed: make them as `ScanBehavior` says.
+    NewOrChanged,
+    /// It has none yet, though it was there before the scan: make them in the background.
+    Missing,
+    /// They are current.
+    Current,
+}
+
 /// Whether `item` is new since `since` and has no sheets, or its file is not the one its sheets
 /// were made from.
-async fn new_or_changed(state: &AppState, item: &ItemRow, since: DateTime<Utc>) -> bool {
+async fn scan_need(state: &AppState, item: &ItemRow, since: DateTime<Utc>) -> ScanNeed {
     let rows = state.db.get_trickplay_infos(&item.id).await.unwrap_or_default();
     if rows.is_empty() {
-        return DateTime::parse_from_rfc3339(&item.date_created).is_ok_and(|created| created >= since);
+        let new = DateTime::parse_from_rfc3339(&item.date_created).is_ok_and(|created| created >= since);
+        return if new { ScanNeed::NewOrChanged } else { ScanNeed::Missing };
     }
     let Some(path) = item.path.as_deref() else {
-        return false;
+        return ScanNeed::Current;
     };
     match tokio::fs::metadata(path).await {
         Ok(meta) => {
             let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-            rows.iter().any(|r| r.source_size != size || r.source_mtime != modified_ms(&meta))
+            let changed = rows.iter().any(|r| r.source_size != size || r.source_mtime != modified_ms(&meta));
+            if changed { ScanNeed::NewOrChanged } else { ScanNeed::Current }
         }
-        Err(_) => false,
+        Err(_) => ScanNeed::Current,
     }
 }
 
