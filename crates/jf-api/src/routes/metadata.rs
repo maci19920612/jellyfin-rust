@@ -366,6 +366,17 @@ async fn refresh_item(
             .unwrap_or(false);
     let replace_images = q.replace_all_images || full_refresh;
 
+    // A library's id (its ItemId in /Library/VirtualFolders): upstream clients scan a library
+    // this way, and refresh its metadata with FullRefresh or the Replace flags.
+    if let Some(library) = state.db.get_library(&item_id).await? {
+        if full_refresh || replace_images {
+            state.trigger_metadata_refresh(Some(library.id), full_refresh, replace_images);
+        } else {
+            state.trigger_single_library_scan(library);
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
     refresh_item_by_id(&state, &item_id, full_refresh, replace_images).await?;
     Ok(StatusCode::NO_CONTENT)
 }

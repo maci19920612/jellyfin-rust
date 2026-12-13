@@ -2626,6 +2626,28 @@ fn render_libraries(
                                 editing_lib.set(Some(lib_clone.clone()));
                             })
                         };
+                        let on_scan_lib = {
+                            let auth = auth.clone();
+                            let name_key = name_key.clone();
+                            let item_id = lib.item_id.clone();
+                            let lib_menu_open = lib_menu_open.clone();
+                            let on_toast = on_toast.clone();
+                            Callback::from(move |e: MouseEvent| {
+                                // The card behind the menu opens "Manage library" on a click.
+                                e.stop_propagation();
+                                lib_menu_open.set(None);
+                                let auth = auth.clone();
+                                let name_key = name_key.clone();
+                                let url = library_scan_url(&item_id);
+                                let on_toast = on_toast.clone();
+                                spawn_local(async move {
+                                    match api::post_empty(&url, Some(&auth.token), None).await {
+                                        Ok(_) => on_toast.emit(format!("Scanning {name_key}")),
+                                        Err(err) => on_toast.emit(format!("Scan failed: {err}")),
+                                    }
+                                });
+                            })
+                        };
                         let on_refresh_meta_lib = {
                             let auth = auth.clone();
                             let name_key = name_key.clone();
@@ -2733,7 +2755,7 @@ fn render_libraries(
                                                         <button class="jf-menu-item" onclick={open_modal}>
                                                             {icons::settings(16)}<span>{"Manage library"}</span>
                                                         </button>
-                                                        <button class="jf-menu-item" onclick={on_scan_all.clone()}>
+                                                        <button class="jf-menu-item" onclick={on_scan_lib}>
                                                             {icons::refresh(16)}<span>{"Scan library"}</span>
                                                         </button>
                                                         <button class="jf-menu-item" onclick={on_refresh_meta_lib}>
@@ -3927,6 +3949,15 @@ fn render_api_keys(
     }
 }
 
+/// Scans one library (by its `ItemId`) without refreshing its metadata, as upstream clients do.
+fn library_scan_url(item_id: &str) -> String {
+    format!(
+        "/Items/{}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default\
+         &ReplaceAllMetadata=false&ReplaceAllImages=false",
+        crate::router::encode_param(item_id)
+    )
+}
+
 /// Where to revoke a listed key: by its numeric row id, since the listed value is masked.
 fn api_key_revoke_url(key: &Value) -> Option<String> {
     let id = key.get("Id").and_then(Value::as_i64)?;
@@ -4062,6 +4093,16 @@ fn render_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_scan_url_scans_only_that_library() {
+        let url = library_scan_url("lib 1");
+        assert!(url.starts_with("/Items/lib%201/Refresh?"), "{url}");
+        assert!(url.contains("Recursive=true"), "{url}");
+        assert!(url.contains("MetadataRefreshMode=Default"), "{url}");
+        assert!(url.contains("ReplaceAllMetadata=false"), "{url}");
+        assert!(url.contains("ReplaceAllImages=false"), "{url}");
+    }
 
     #[test]
     fn api_key_revoke_url_uses_numeric_id() {

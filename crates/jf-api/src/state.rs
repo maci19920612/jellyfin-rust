@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use jf_auth::stream_token::StreamScope;
-use jf_db::{Db, ItemAccess, ItemRow, UserRow};
+use jf_db::{Db, ItemAccess, ItemRow, LibraryRow, UserRow};
 use jf_media::{HwAccel, TranscodeLimits, TranscodeManager};
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -282,7 +282,22 @@ impl AppState {
         Ok(canonical)
     }
 
+    /// Whether a library scan started by `trigger_library_scan` is still running.
+    pub fn library_scan_running(&self) -> bool {
+        self.scan_in_progress.load(Ordering::SeqCst)
+    }
+
     pub fn trigger_library_scan(&self) -> bool {
+        self.spawn_library_scan(None)
+    }
+
+    /// Scans one library in the background, as `trigger_library_scan` does all of them. Returns
+    /// false, and starts nothing, while another scan runs.
+    pub fn trigger_single_library_scan(&self, library: LibraryRow) -> bool {
+        self.spawn_library_scan(Some(library))
+    }
+
+    fn spawn_library_scan(&self, library: Option<LibraryRow>) -> bool {
         if self
             .scan_in_progress
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -293,14 +308,22 @@ impl AppState {
         let state = self.clone();
         let flag = self.scan_in_progress.clone();
         tokio::spawn(async move {
-            info!("starting background library scan");
+            let only = library.as_ref().map(|l| l.name.as_str());
+            info!(library = ?only, "starting background library scan");
             let started = Utc::now();
-            match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
+            let scanned = match &library {
+                Some(lib) => jf_library::scan_library(&state.db, lib, &state.media_dir).await,
+                None => jf_library::scan_all_libraries(&state.db, &state.media_dir).await,
+            };
+            match scanned {
                 Ok(summary) => {
                     crate::segments::extract::spawn_after_scan(&state);
+                    let library_id = library.as_ref().map(|l| l.id.as_str());
                     let thumbs =
-                        crate::routes::metadata::pregenerate_missing_thumbnails(&state, None).await;
+                        crate::routes::metadata::pregenerate_missing_thumbnails(&state, library_id)
+                            .await;
                     info!(
+                        library = ?only,
                         libraries = summary.libraries_scanned,
                         upserted = summary.items_upserted,
                         removed = summary.items_removed,
