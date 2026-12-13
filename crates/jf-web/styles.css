@@ -3700,6 +3700,12 @@ button.jf-cast-card:focus-visible {
   z-index: 5;
 }
 
+/* While the bubble is shown, the control bar goes over the Skip button (z-index 85), which
+   would otherwise hide the bubble's lower part and its time where the two meet. */
+.jf-osd-bottom:has(.jf-trickplay-bubble) {
+  z-index: 86;
+}
+
 .jf-trickplay-frame {
   border-radius: 3px;
   background-color: #000;
