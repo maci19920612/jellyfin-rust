@@ -1805,7 +1805,9 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                     let first_audio = fetched
                         .media_streams
                         .iter()
-                        .find(|s| s.stream_type == "Audio")
+                        .filter(|s| s.stream_type == "Audio")
+                        .find(|s| s.is_default)
+                        .or_else(|| fetched.media_streams.iter().find(|s| s.stream_type == "Audio"))
                         .map(|s| s.index);
                     selected_audio.set(first_audio);
                     let prefs = api::load_subtitle_prefs();
