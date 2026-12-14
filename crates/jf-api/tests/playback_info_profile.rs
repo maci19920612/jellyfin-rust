@@ -263,3 +263,29 @@ async fn webm_needs_every_stream_to_be_webm() {
     put(&h, MKV, "Movie", "matroska", vec![vp9, opus, stream("subrip", "Subtitle", 2, false)]).await;
     assert_eq!(info(&h, &token, MKV, "", Some(webm)).await["SupportsDirectPlay"], false);
 }
+
+#[tokio::test]
+async fn stream_copy_flags_reach_the_transcoding_url() {
+    let h = TestHarness::new("pbi_copy_flags").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    movie(&h, MKV, "matroska", "hevc", &["aac"]).await;
+    let url = |s: &Value| s["TranscodingUrl"].as_str().unwrap().to_string();
+    let plain = url(&info(&h, &token, MKV, "", Some(chrome())).await);
+    assert!(!plain.contains("StreamCopy"), "{plain}");
+    let both = url(&info(&h, &token, MKV, "?AllowVideoStreamCopy=false&allowAudioStreamCopy=false", Some(chrome())).await);
+    assert!(both.contains("&allowVideoStreamCopy=false") && both.contains("&allowAudioStreamCopy=false"), "{both}");
+    let mut body = chrome();
+    body["AllowVideoStreamCopy"] = json!(false);
+    let video = url(&info(&h, &token, MKV, "", Some(body)).await);
+    assert!(video.contains("&allowVideoStreamCopy=false") && !video.contains("allowAudioStreamCopy"), "{video}");
+    // `true` adds nothing.
+    let t = url(&info(&h, &token, MKV, "?AllowVideoStreamCopy=true", Some(chrome())).await);
+    assert!(!t.contains("StreamCopy"), "{t}");
+
+    // The master playlist hands the flags on to the variant playlist.
+    let (st, master) = h.json_req(Method::GET, &both, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let master = master.as_str().unwrap().to_string();
+    let variant = master.lines().find(|l| l.contains("main.m3u8")).unwrap();
+    assert!(variant.contains("allowVideoStreamCopy=false") && variant.contains("allowAudioStreamCopy=false"), "{variant}");
+}
