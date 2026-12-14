@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LyricLineDto {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10,6 +11,7 @@ pub struct LyricLineDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LyricDto {
     pub lyrics: Vec<LyricLineDto>,
 }

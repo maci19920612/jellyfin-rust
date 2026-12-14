@@ -36,6 +36,7 @@ pub fn routes() -> Router<AppState> {
 /// Jellyfin's `PluginInfo`, plus details for admins.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct PluginInfoDto {
     name: String,
     version: String,
@@ -103,6 +104,18 @@ async fn plugin_info(state: &AppState, row: PluginRow, admin: bool) -> PluginInf
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/Plugins",
+    tag = "Plugins",
+    summary = "List plugins",
+    responses(
+        (status = 200, description = "Success", body = Vec<PluginInfoDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_plugins(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -127,6 +140,22 @@ async fn plugin_row(state: &AppState, plugin_id: &str) -> Result<PluginRow, ApiE
         .ok_or_else(|| ApiError::NotFound(format!("Plugin {plugin_id} not found")))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Plugins/{plugin_id}/{version}/Enable",
+    tag = "Plugins",
+    summary = "Enable a plugin",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+        ("version" = String, Path, description = "Plugin version"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn enable_plugin(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -141,6 +170,22 @@ async fn enable_plugin(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Plugins/{plugin_id}/{version}/Disable",
+    tag = "Plugins",
+    summary = "Disable a plugin",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+        ("version" = String, Path, description = "Plugin version"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn disable_plugin(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -153,6 +198,21 @@ async fn disable_plugin(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Plugins/{plugin_id}/{version}",
+    tag = "Plugins",
+    summary = "Uninstall a plugin version",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+        ("version" = String, Path, description = "Plugin version"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn uninstall_plugin_version(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -161,6 +221,20 @@ async fn uninstall_plugin_version(
     uninstall(auth, state, plugin_id).await
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Plugins/{plugin_id}",
+    tag = "Plugins",
+    summary = "Uninstall a plugin",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn uninstall_plugin(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -193,6 +267,20 @@ async fn uninstall(auth: AuthUser, state: AppState, plugin_id: String) -> Result
 }
 
 /// The manifest's defaults overlaid with the stored settings, secrets masked.
+#[utoipa::path(
+    get,
+    path = "/Plugins/{plugin_id}/Configuration",
+    tag = "Plugins",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_plugin_config(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -219,6 +307,22 @@ fn settings_errors(errors: impl IntoIterator<Item = (String, String)>) -> Respon
     (StatusCode::BAD_REQUEST, Json(json!({ "Errors": errors }))).into_response()
 }
 
+#[utoipa::path(
+    post,
+    path = "/Plugins/{plugin_id}/Configuration",
+    tag = "Plugins",
+    summary = "Save a plugin's settings",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+    ),
+    request_body = serde_json::Value,
+    responses(
+        (status = 204, description = "Saved"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_plugin_config(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -241,6 +345,21 @@ async fn update_plugin_config(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/Plugins/{plugin_id}/Image",
+    tag = "Plugins",
+    summary = "Get a plugin's image",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "image/*"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn plugin_image(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -265,6 +384,21 @@ fn content_type(path: &FsPath) -> &'static str {
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/Plugins/{plugin_id}/Manifest",
+    tag = "Plugins",
+    summary = "Get a plugin's manifest",
+    params(
+        ("plugin_id" = String, Path, description = "Plugin id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn plugin_manifest(
     auth: AuthUser,
     State(state): State<AppState>,

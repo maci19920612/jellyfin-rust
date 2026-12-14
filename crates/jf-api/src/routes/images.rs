@@ -22,6 +22,8 @@ use crate::state::AppState;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ImageQuery {
     tag: Option<String>,
     #[serde(alias = "maxWidth", alias = "fillWidth", alias = "width")]
@@ -62,6 +64,16 @@ pub fn routes() -> Router<AppState> {
 }
 
 /// A token for fetching any image the user may see by URL.
+#[utoipa::path(
+    post,
+    path = "/Auth/ImageToken",
+    tag = "Auth",
+    responses(
+        (status = 200, description = "Success", body = StreamTokenDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn create_image_token(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -130,6 +142,23 @@ async fn serve_person_image(
         .ok_or_else(|| ApiError::NotFound("Person photo unavailable".to_string()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/Cast/{person_index}/Image",
+    tag = "Images",
+    summary = "Get a cast member's image",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("person_index" = usize, Path, description = "Index of the person in the item's cast"),
+        ImageQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "image/*"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn get_cast_image(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -753,6 +782,22 @@ async fn resolve_video_path_for_thumb(
     Ok(None)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/Images/{image_type}",
+    tag = "Images",
+    summary = "Get an item image",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("image_type" = String, Path, description = "Image type, such as Primary or Backdrop"),
+        ImageQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "image/*"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn get_image(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -763,6 +808,23 @@ async fn get_image(
     serve_image(&state, &auth, &item_id, &image_type, &headers, &q).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/Images/{image_type}/{image_index}",
+    tag = "Images",
+    summary = "Get an item image by index",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("image_type" = String, Path, description = "Image type, such as Primary or Backdrop"),
+        ("image_index" = usize, Path, description = "Image index"),
+        ImageQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "image/*"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn get_image_indexed(
     auth: MediaAuth,
     State(state): State<AppState>,

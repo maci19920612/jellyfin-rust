@@ -40,6 +40,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct AddVirtualFolderQuery {
     #[serde(alias = "Name")]
     name: String,
@@ -53,6 +55,7 @@ struct AddVirtualFolderQuery {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct AddVirtualFolderBody {
     #[serde(default, alias = "libraryOptions")]
     library_options: Option<LibraryOptionsBody>,
@@ -60,6 +63,7 @@ struct AddVirtualFolderBody {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct LibraryOptionsBody {
     #[serde(default, alias = "pathInfos")]
     path_infos: Vec<PathInfoBody>,
@@ -71,6 +75,7 @@ struct LibraryOptionsBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct PathInfoBody {
     #[serde(alias = "path")]
     path: String,
@@ -78,6 +83,8 @@ struct PathInfoBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RemoveVirtualFolderQuery {
     #[serde(alias = "Name")]
     name: String,
@@ -85,6 +92,7 @@ struct RemoveVirtualFolderQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct AddPathBody {
     #[serde(alias = "name")]
     name: String,
@@ -96,6 +104,8 @@ struct AddPathBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RemovePathQuery {
     #[serde(alias = "Name")]
     name: String,
@@ -105,6 +115,8 @@ struct RemovePathQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RenameQuery {
     #[serde(alias = "Name")]
     name: String,
@@ -114,6 +126,8 @@ struct RenameQuery {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RefreshLibraryMetadataQuery {
     #[serde(alias = "Name")]
     name: Option<String>,
@@ -123,6 +137,21 @@ struct RefreshLibraryMetadataQuery {
     replace_all_images: bool,
 }
 
+#[utoipa::path(
+    post,
+    path = "/Library/VirtualFolders/RefreshMetadata",
+    tag = "Library",
+    summary = "Refresh a library's metadata",
+    params(
+        RefreshLibraryMetadataQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn refresh_library_metadata(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -171,6 +200,17 @@ async fn require_admin_or_wizard(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/Library/VirtualFolders",
+    tag = "Library",
+    summary = "List libraries",
+    responses(
+        (status = 200, description = "Success", body = Vec<VirtualFolderInfoDto>),
+        (status = 403, description = "Not allowed"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn list_virtual_folders(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -193,6 +233,7 @@ async fn list_virtual_folders(
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct UpdateLibraryOptionsBody {
     #[serde(alias = "id")]
     id: String,
@@ -203,6 +244,20 @@ struct UpdateLibraryOptionsBody {
 /// Stores a library's provider order and disabled providers, its trickplay switches and its
 /// segment options (the rest of Jellyfin's library options is not kept). Options the body leaves
 /// out keep their values.
+#[utoipa::path(
+    post,
+    path = "/Library/VirtualFolders/LibraryOptions",
+    tag = "Library",
+    request_body = UpdateLibraryOptionsBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_library_options(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -229,6 +284,8 @@ async fn update_library_options(
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct AvailableOptionsQuery {
     #[serde(default, alias = "libraryContentType", rename = "LibraryContentType")]
     library_content_type: Option<String>,
@@ -236,6 +293,7 @@ struct AvailableOptionsQuery {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct FetcherInfo {
     name: String,
     default_enabled: bool,
@@ -243,6 +301,7 @@ struct FetcherInfo {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct AvailableOptionsDto {
     metadata_fetchers: Vec<FetcherInfo>,
     image_fetchers: Vec<FetcherInfo>,
@@ -250,6 +309,19 @@ struct AvailableOptionsDto {
 }
 
 /// The metadata and image providers a library of this type can use, in their default order.
+#[utoipa::path(
+    get,
+    path = "/Libraries/AvailableOptions",
+    tag = "Library",
+    params(
+        AvailableOptionsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = AvailableOptionsDto),
+        (status = 403, description = "Not allowed"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn available_options(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -269,6 +341,21 @@ async fn available_options(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Library/VirtualFolders",
+    tag = "Library",
+    summary = "Add a library",
+    params(
+        AddVirtualFolderQuery,
+    ),
+    request_body = AddVirtualFolderBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn add_virtual_folder(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -325,6 +412,20 @@ async fn add_virtual_folder(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Library/VirtualFolders",
+    tag = "Library",
+    summary = "Remove a library",
+    params(
+        RemoveVirtualFolderQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn remove_virtual_folder(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -337,6 +438,20 @@ async fn remove_virtual_folder(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Library/VirtualFolders/Paths",
+    tag = "Library",
+    summary = "Add a folder to a library",
+    request_body = AddPathBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn add_media_path(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -366,6 +481,21 @@ async fn add_media_path(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Library/VirtualFolders/Paths",
+    tag = "Library",
+    summary = "Remove a folder from a library",
+    params(
+        RemovePathQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn remove_media_path(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -384,6 +514,21 @@ async fn remove_media_path(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Library/VirtualFolders/Name",
+    tag = "Library",
+    summary = "Rename a library",
+    params(
+        RenameQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security((), ("token" = [])),
+)]
 async fn rename_virtual_folder(
     maybe_auth: MaybeAuthUser,
     client: ClientIp,
@@ -401,6 +546,18 @@ async fn rename_virtual_folder(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Library/Refresh",
+    tag = "Library",
+    summary = "Scan all libraries",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn refresh_library(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -412,6 +569,17 @@ async fn refresh_library(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Library/MediaFolders",
+    tag = "Library",
+    summary = "List the user's libraries",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn user_views(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -419,6 +587,36 @@ async fn user_views(
     build_views(&state, &auth.user).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/UserViews",
+    tag = "UserLibrary",
+    summary = "List the user's libraries",
+    description = "Same as `GET /Library/MediaFolders`.",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn user_views_doc_alias_1() {}
+
+
+#[utoipa::path(
+    get,
+    path = "/Users/{user_id}/Views",
+    tag = "UserLibrary",
+    summary = "List the user's libraries",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn user_views_for_user(
     auth: AuthUser,
     State(state): State<AppState>,

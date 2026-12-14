@@ -46,6 +46,7 @@ pub struct SessionRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ApiKeyRow {
     /// Numeric like upstream's `AuthenticationInfo.Id` (int64).
     pub id: i64,
@@ -58,6 +59,7 @@ pub struct ApiKeyRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ActivityLogRow {
     pub id: i64,
     pub name: String,
@@ -528,6 +530,7 @@ impl CollectionRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct TunerHostRow {
     pub id: String,
     #[serde(rename = "Type")]
@@ -539,6 +542,7 @@ pub struct TunerHostRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct EpgProviderRow {
     pub id: String,
     #[serde(rename = "Type")]
@@ -549,6 +553,7 @@ pub struct EpgProviderRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LiveTvChannelRow {
     pub id: String,
     pub tuner_host_id: String,
@@ -562,6 +567,7 @@ pub struct LiveTvChannelRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LiveTvProgramRow {
     pub id: String,
     pub channel_id: String,
@@ -573,6 +579,7 @@ pub struct LiveTvProgramRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LiveTvTimerRow {
     pub id: String,
     pub channel_id: String,
@@ -586,6 +593,7 @@ pub struct LiveTvTimerRow {
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct LiveTvRecordingRow {
     pub id: String,
     pub channel_id: Option<String>,

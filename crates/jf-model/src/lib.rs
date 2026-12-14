@@ -43,6 +43,7 @@ pub fn stable_tag_hash(s: &str) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MediaStreamInfo {
     pub codec: Option<String>,
     #[serde(rename = "Type")]
@@ -63,6 +64,7 @@ pub struct MediaStreamInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ChapterInfo {
     pub start_position_ticks: i64,
     pub name: String,
@@ -70,6 +72,7 @@ pub struct ChapterInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MediaSegmentDto {
     pub id: String,
     pub item_id: String,

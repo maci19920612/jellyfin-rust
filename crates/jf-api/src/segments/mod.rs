@@ -77,6 +77,7 @@ pub fn segment_id(item_id: &str, provider: &str, segment_type: &str, start_ticks
 /// patterns are jellyfin-rust's own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
+#[derive(utoipa::ToSchema)]
 pub struct SegmentOptions {
     /// Segment provider names (case-insensitive) this library does not use; `None` when a save
     /// left the list out (the stored one is kept).

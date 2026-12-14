@@ -15,6 +15,7 @@ pub const MAX_PATTERN_LEN: usize = 1000;
 /// names so that "Ed's story" or "Theme park" are not segments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
+#[derive(utoipa::ToSchema)]
 pub struct ChapterPatterns {
     pub intro: String,
     pub outro: String,

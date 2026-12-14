@@ -42,14 +42,71 @@ pub fn routes() -> Router<AppState> {
         .route("/Environment/ParentPath", get(parent_path))
 }
 
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "System",
+    summary = "Health check",
+    responses(
+        (status = 200, description = "Success", body = String, content_type = "text/plain"),
+    ),
+)]
 async fn health() -> &'static str {
     "Healthy"
 }
 
+#[utoipa::path(
+    get,
+    path = "/Health",
+    tag = "System",
+    summary = "Health check",
+    description = "Same as `GET /health`.",
+    responses(
+        (status = 200, description = "Success", body = String, content_type = "text/plain"),
+    ),
+)]
+#[allow(dead_code)]
+fn health_doc_alias_1() {}
+
+
+#[utoipa::path(
+    get,
+    path = "/System/Ping",
+    tag = "System",
+    summary = "Ping the server",
+    responses(
+        (status = 200, description = "Success", body = String, content_type = "text/plain"),
+    ),
+)]
 async fn ping() -> &'static str {
     "Jellyfin Server"
 }
 
+#[utoipa::path(
+    post,
+    path = "/System/Ping",
+    tag = "System",
+    description = "Same as the GET form.",
+    summary = "Ping the server",
+    responses(
+        (status = 200, description = "Success", body = String, content_type = "text/plain"),
+    ),
+)]
+#[allow(dead_code)]
+fn ping_post() {}
+
+#[utoipa::path(
+    post,
+    path = "/System/Restart",
+    tag = "System",
+    summary = "Restart the server",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn restart_server(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -61,6 +118,18 @@ async fn restart_server(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/System/Shutdown",
+    tag = "System",
+    summary = "Shut down the server",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn shutdown_server(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -72,6 +141,18 @@ async fn shutdown_server(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/System/Info/Storage",
+    tag = "System",
+    summary = "Get storage info",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn system_storage_info(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -103,6 +184,15 @@ async fn system_storage_info(
     })))
 }
 
+#[utoipa::path(
+    get,
+    path = "/System/Info/Public",
+    tag = "System",
+    summary = "Get public server info",
+    responses(
+        (status = 200, description = "Success", body = PublicSystemInfo),
+    ),
+)]
 async fn public_system_info(
     State(state): State<AppState>,
     client: ClientIp,
@@ -127,6 +217,17 @@ async fn public_system_info(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/System/Info",
+    tag = "System",
+    summary = "Get server info",
+    responses(
+        (status = 200, description = "Success", body = SystemInfo),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn system_info(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -156,10 +257,33 @@ async fn system_info(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/System/Endpoint",
+    tag = "System",
+    summary = "Get the caller's connection info",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn system_endpoint(_auth: AuthUser) -> Json<Value> {
     Json(json!({ "IsLocal": true, "IsInNetwork": true }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/System/Configuration",
+    tag = "System",
+    summary = "Get the server settings",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_configuration(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -195,6 +319,20 @@ async fn get_configuration(
     })))
 }
 
+#[utoipa::path(
+    post,
+    path = "/System/Configuration",
+    tag = "System",
+    summary = "Save the server settings",
+    request_body = serde_json::Value,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_configuration(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -260,6 +398,8 @@ async fn update_configuration(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ActivityQuery {
     #[serde(alias = "StartIndex")]
     start_index: Option<i64>,
@@ -267,6 +407,21 @@ struct ActivityQuery {
     limit: Option<i64>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/System/ActivityLog/Entries",
+    tag = "System",
+    summary = "List activity log entries",
+    params(
+        ActivityQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<ActivityLogRow>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn activity_log_entries(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -285,6 +440,15 @@ async fn activity_log_entries(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/System/Configuration/branding",
+    tag = "System",
+    summary = "Get the branding options",
+    responses(
+        (status = 200, description = "Success", body = BrandingOptions),
+    ),
+)]
 async fn branding_configuration(
     State(state): State<AppState>,
 ) -> Result<Json<BrandingOptions>, ApiError> {
@@ -309,6 +473,33 @@ async fn branding_configuration(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Branding/Configuration",
+    tag = "Branding",
+    summary = "Get the branding options",
+    description = "Same as `GET /System/Configuration/branding`.",
+    responses(
+        (status = 200, description = "Success", body = BrandingOptions),
+    ),
+)]
+#[allow(dead_code)]
+fn branding_configuration_doc_alias_1() {}
+
+
+#[utoipa::path(
+    post,
+    path = "/System/Configuration/branding",
+    tag = "System",
+    summary = "Save the branding options",
+    request_body = serde_json::Value,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_branding_configuration(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -366,6 +557,15 @@ fn sanitize_css(raw: &str) -> String {
         .join("\n")
 }
 
+#[utoipa::path(
+    get,
+    path = "/Branding/Css",
+    tag = "Branding",
+    summary = "Get the custom CSS",
+    responses(
+        (status = 200, description = "Custom CSS", body = String, content_type = "text/css"),
+    ),
+)]
 async fn branding_css(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let raw = state
         .db
@@ -380,6 +580,29 @@ async fn branding_css(State(state): State<AppState>) -> Result<impl IntoResponse
     ))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Branding/Css.css",
+    tag = "Branding",
+    summary = "Get the custom CSS",
+    description = "Same as `GET /Branding/Css`.",
+    responses(
+        (status = 200, description = "Custom CSS", body = String, content_type = "text/css"),
+    ),
+)]
+#[allow(dead_code)]
+fn branding_css_doc_alias_1() {}
+
+
+#[utoipa::path(
+    get,
+    path = "/GetUtcTime",
+    tag = "System",
+    summary = "Get the server time",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+    ),
+)]
 async fn get_utc_time() -> Json<Value> {
     let now = Utc::now().to_rfc3339();
     Json(json!({
@@ -388,6 +611,15 @@ async fn get_utc_time() -> Json<Value> {
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Localization/Cultures",
+    tag = "Localization",
+    summary = "List languages",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+    ),
+)]
 async fn cultures() -> Json<Value> {
     Json(json!([
         { "Name": "English", "DisplayName": "English", "TwoLetterISOLanguageName": "en", "ThreeLetterISOLanguageName": "eng" },
@@ -398,6 +630,15 @@ async fn cultures() -> Json<Value> {
     ]))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Localization/Countries",
+    tag = "Localization",
+    summary = "List countries",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+    ),
+)]
 async fn countries() -> Json<Value> {
     Json(json!([
         { "Name": "United States", "DisplayName": "United States", "TwoLetterISORegionName": "US", "ThreeLetterISORegionName": "USA" },
@@ -409,6 +650,7 @@ async fn countries() -> Json<Value> {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct FsEntryDto {
     name: String,
     path: String,
@@ -420,6 +662,18 @@ fn canonical_media_root(state: &AppState) -> std::path::PathBuf {
     std::fs::canonicalize(&state.media_dir).unwrap_or_else(|_| state.media_dir.clone())
 }
 
+#[utoipa::path(
+    get,
+    path = "/Environment/Drives",
+    tag = "Environment",
+    summary = "List the server's root folders",
+    responses(
+        (status = 200, description = "Success", body = Vec<FsEntryDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn drives(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -463,6 +717,8 @@ async fn drives(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct DirQuery {
     #[serde(default)]
     path: String,
@@ -470,6 +726,22 @@ struct DirQuery {
     include_files: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/Environment/DirectoryContents",
+    tag = "Environment",
+    summary = "List a server folder",
+    params(
+        DirQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = Vec<FsEntryDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn directory_contents(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -511,6 +783,21 @@ async fn directory_contents(
     Ok(Json(entries))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Environment/ParentPath",
+    tag = "Environment",
+    summary = "Get a folder's parent",
+    params(
+        DirQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = Option<String>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn parent_path(
     auth: AuthUser,
     State(state): State<AppState>,

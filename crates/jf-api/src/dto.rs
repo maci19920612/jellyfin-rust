@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PublicSystemInfo {
     pub local_address: String,
     pub server_name: String,
@@ -22,6 +23,7 @@ pub struct PublicSystemInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SystemInfo {
     pub local_address: String,
     pub server_name: String,
@@ -40,6 +42,7 @@ pub struct SystemInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct BrandingOptions {
     pub login_disclaimer: String,
     pub custom_css: String,
@@ -48,6 +51,7 @@ pub struct BrandingOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct UserPolicyDto {
     pub is_administrator: bool,
     pub is_hidden: bool,
@@ -66,6 +70,7 @@ pub struct UserPolicyDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct UserConfigurationDto {
     pub play_default_audio_track: bool,
     pub display_missing_episodes: bool,
@@ -82,6 +87,7 @@ pub struct UserConfigurationDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct UserDto {
     pub name: String,
     pub server_id: String,
@@ -147,6 +153,7 @@ impl UserDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SessionInfoDto {
     pub id: String,
     pub user_id: String,
@@ -183,6 +190,7 @@ impl SessionInfoDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct AuthenticationResultDto {
     pub user: UserDto,
     pub session_info: SessionInfoDto,
@@ -192,6 +200,7 @@ pub struct AuthenticationResultDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct VirtualFolderInfoDto {
     pub name: String,
     pub locations: Vec<String>,
@@ -205,6 +214,7 @@ pub struct VirtualFolderInfoDto {
 
 /// A library's options as `/Library/VirtualFolders` shows them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema)]
 pub struct LibraryOptionsDto {
     #[serde(flatten)]
     pub providers: crate::providers::ProviderOptions,
@@ -227,6 +237,7 @@ impl VirtualFolderInfoDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct UserItemDataDto {
     pub playback_position_ticks: i64,
     pub play_count: i64,
@@ -251,6 +262,7 @@ impl UserItemDataDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct MediaSourceInfoDto {
     pub protocol: String,
     pub id: String,
@@ -281,6 +293,7 @@ pub struct MediaSourceInfoDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PersonDto {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,6 +354,7 @@ fn parse_people_json(raw: &str) -> Vec<PersonDto> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct BaseItemDto {
     pub name: String,
     pub server_id: String,
@@ -455,6 +469,7 @@ pub struct BaseItemDto {
 /// One width of a video's trickplay sheets (upstream `TrickplayInfoDto`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct TrickplayInfoDto {
     pub width: i64,
     pub height: i64,
@@ -484,6 +499,7 @@ impl From<&jf_db::TrickplayInfoRow> for TrickplayInfoDto {
 /// A link to the item on another site, such as its TheTVDB page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct ExternalUrlDto {
     pub name: String,
     pub url: String,
@@ -741,6 +757,7 @@ fn build_media_source_with_streams(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct QueryResult<T> {
     pub items: Vec<T>,
     pub total_record_count: i64,
@@ -751,6 +768,7 @@ pub struct QueryResult<T> {
 /// `POST /Auth/ImageToken`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct StreamTokenDto {
     pub stream_token: String,
     pub expires_in_seconds: u64,
@@ -758,6 +776,7 @@ pub struct StreamTokenDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct PlaybackInfoResponseDto {
     pub media_sources: Vec<MediaSourceInfoDto>,
     pub play_session_id: String,

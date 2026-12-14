@@ -56,6 +56,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct HlsQuery {
     #[serde(alias = "PlaySessionId")]
     play_session_id: Option<String>,
@@ -84,6 +86,8 @@ struct HlsQuery {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct StopEncodingQuery {
     #[serde(alias = "PlaySessionId")]
     play_session_id: Option<String>,
@@ -131,6 +135,47 @@ fn session_denied(denied: SessionDenied) -> ApiError {
     }
 }
 
+/// The fields `PlaybackRequest::parse` reads, for the OpenAPI description only.
+#[derive(utoipa::ToSchema, utoipa::IntoParams)]
+#[into_params(parameter_in = Query, rename_all = "PascalCase")]
+#[schema(rename_all = "PascalCase")]
+#[allow(dead_code)]
+struct PlaybackInfoDoc {
+    /// The client's device profile (upstream `DeviceProfile`): `DirectPlayProfiles`,
+    /// `CodecProfiles` and so on. Body only.
+    #[param(ignore)]
+    #[schema(value_type = Option<Object>)]
+    device_profile: Option<serde_json::Value>,
+    enable_direct_play: Option<bool>,
+    enable_direct_stream: Option<bool>,
+    /// Bits per second.
+    max_streaming_bitrate: Option<i64>,
+    audio_stream_index: Option<i32>,
+    start_time_ticks: Option<i64>,
+    allow_video_stream_copy: Option<bool>,
+    allow_audio_stream_copy: Option<bool>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/PlaybackInfo",
+    tag = "Playback",
+    summary = "Get playback info",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        PlaybackInfoDoc,
+    ),
+    request_body(content = Option<PlaybackInfoDoc>, description = "Optional; the same fields \
+        as the query, plus `DeviceProfile`. Names are matched case-insensitively, and query \
+        parameters win over the body."),
+    responses(
+        (status = 200, description = "Success", body = PlaybackInfoResponseDto),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn playback_info(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -195,6 +240,30 @@ async fn playback_info(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Items/{item_id}/PlaybackInfo",
+    tag = "Playback",
+    description = "Same as the GET form.",
+    summary = "Get playback info for a device profile",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        PlaybackInfoDoc,
+    ),
+    request_body(content = Option<PlaybackInfoDoc>, description = "Optional; the same fields \
+        as the query, plus `DeviceProfile`. Names are matched case-insensitively, and query \
+        parameters win over the body."),
+    responses(
+        (status = 200, description = "Success", body = PlaybackInfoResponseDto),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn playback_info_post() {}
+
 /// Whether an HLS transcode re-encodes the video even if it could copy it: when a bitrate is
 /// asked for, or the client says it may not copy (`allowVideoStreamCopy=false`).
 fn force_video_transcode(video_bitrate: Option<u32>, allow_video_stream_copy: Option<bool>) -> bool {
@@ -202,6 +271,8 @@ fn force_video_transcode(video_bitrate: Option<u32>, allow_video_stream_copy: Op
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct BitrateTestQuery {
     #[serde(alias = "size", alias = "Size")]
     size: Option<u64>,
@@ -213,6 +284,20 @@ const MAX_BITRATE_TEST_BYTES: u64 = 100_000_000;
 /// `GET /Playback/BitrateTest?Size=n`: n bytes that do not compress, which jellyfin-web times
 /// to pick its maximum streaming bitrate (jellyfin-web takes the larger of that and 140 Mbit/s
 /// for a client the server calls in-network). Upstream sends 102400 bytes when no size is asked.
+#[utoipa::path(
+    get,
+    path = "/Playback/BitrateTest",
+    tag = "Playback",
+    params(
+        BitrateTestQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/octet-stream"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn bitrate_test(
     _auth: AuthUser,
     Query(q): Query<BitrateTestQuery>,
@@ -246,6 +331,20 @@ async fn bitrate_test(
 }
 
 /// A token for fetching the media of an item, or of a Live TV channel, by URL.
+#[utoipa::path(
+    post,
+    path = "/Items/{item_id}/StreamToken",
+    tag = "Playback",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = StreamTokenDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn create_stream_token(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -270,6 +369,22 @@ fn item_stream_token(state: &AppState, user_id: &str, item_id: String, ttl: Dura
     state.mint_stream_token(user_id, &StreamScope::Item(item_id), ttl)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/transcode.mp4",
+    tag = "Playback",
+    summary = "Stream a video as fragmented MP4",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        HlsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "video/*"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn transcode_fmp4(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -341,6 +456,8 @@ async fn transcode_fmp4(
 }
 
 #[derive(Debug, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct StreamProgressQuery {
     #[serde(alias = "playSessionId", rename = "PlaySessionId")]
     play_session_id: String,
@@ -349,6 +466,21 @@ struct StreamProgressQuery {
 /// jellyfin-rust's own: how many seconds of the caller's fMP4 stream of the item in the play
 /// session have been sent, on the stream's own timeline (0 where it starts). `SentSeconds` is
 /// `null` until the first fragment is out; `404` when the session has no such stream.
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/StreamProgress",
+    tag = "Playback",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        StreamProgressQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn stream_progress(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -362,6 +494,23 @@ async fn stream_progress(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/master.m3u8",
+    tag = "Playback",
+    summary = "Get the HLS master playlist",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        HlsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "application/vnd.apple.mpegurl"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn hls_master_playlist(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -458,6 +607,26 @@ async fn hls_master_playlist(
         .into_response())
 }
 
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/hls/{play_session_id}/{filename}",
+    tag = "Playback",
+    summary = "Get an HLS playlist or segment",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("play_session_id" = String, Path, description = "Play session id"),
+        ("filename" = String, Path, description = "Playlist or segment file name"),
+        HlsQuery,
+    ),
+    responses(
+        (status = 200, description = "The variant playlist (`main.m3u8`) or a media segment", content(("application/vnd.apple.mpegurl"), ("video/mp2t"), ("video/mp4"))),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn hls_file(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -616,6 +785,21 @@ async fn read_worker_playlist(path: &FsPath) -> std::io::Result<String> {
     Ok(playlist)
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Videos/ActiveEncodings",
+    tag = "Playback",
+    summary = "Stop a transcode",
+    params(
+        StopEncodingQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn stop_active_encoding(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -634,6 +818,7 @@ async fn stop_active_encoding(
 /// One kind of stream (transcodes or remuxes) of `GET /Videos/TranscodeLimits`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct SlotUsageDto {
     /// The caller's streams of this kind.
     running: usize,
@@ -658,6 +843,7 @@ impl From<jf_media::SlotUsage> for SlotUsageDto {
 /// The last stream a limit refused the caller, in the last 10 minutes.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct RefusalDto {
     /// The limit's setting, such as `max_transcodes_per_user`.
     limit: &'static str,
@@ -670,6 +856,7 @@ struct RefusalDto {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct TranscodeLimitsDto {
     transcodes: SlotUsageDto,
     remuxes: SlotUsageDto,
@@ -680,6 +867,16 @@ struct TranscodeLimitsDto {
 /// The caller's transcodes and remuxes, the limits on them, and the last stream a limit
 /// refused them. A `<video>` element cannot read the `503` of a refused stream, so a player
 /// whose stream failed asks here why.
+#[utoipa::path(
+    get,
+    path = "/Videos/TranscodeLimits",
+    tag = "Playback",
+    responses(
+        (status = 200, description = "Success", body = TranscodeLimitsDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn transcode_limits(auth: AuthUser, State(state): State<AppState>) -> Json<TranscodeLimitsDto> {
     let usage = state.transcode.usage(&auth.user.id);
     Json(TranscodeLimitsDto {
@@ -696,6 +893,8 @@ async fn transcode_limits(auth: AuthUser, State(state): State<AppState>) -> Json
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct SubtitleQuery {
     #[serde(alias = "StartTimeTicks", alias = "startPositionTicks", alias = "StartPositionTicks")]
     start_time_ticks: Option<i64>,
@@ -705,6 +904,25 @@ struct SubtitleQuery {
     position: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{format}",
+    tag = "Subtitles",
+    summary = "Get a subtitle stream",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("media_source_id" = String, Path, description = "Media source id"),
+        ("index" = i32, Path, description = "Subtitle stream index"),
+        ("format" = String, Path, description = "Subtitle format, such as vtt or srt"),
+        SubtitleQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "text/*"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn get_subtitle(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -797,6 +1015,20 @@ async fn stream_item(
     Ok(resp)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/stream",
+    tag = "Playback",
+    summary = "Stream a video",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "video/*"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn stream_video(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -806,6 +1038,21 @@ async fn stream_video(
     stream_item(&state, &auth, &item_id, &headers).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/stream.{container}",
+    tag = "Playback",
+    summary = "Stream a video, with the container in the path",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("container" = String, Path, description = "Container extension, such as mp4 or mkv"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "video/*"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn stream_video_ext(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -815,6 +1062,20 @@ async fn stream_video_ext(
     stream_item(&state, &auth, &item_id, &headers).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Audio/{item_id}/stream",
+    tag = "Playback",
+    summary = "Stream an audio file",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "audio/*"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn stream_audio(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -824,6 +1085,40 @@ async fn stream_audio(
     stream_item(&state, &auth, &item_id, &headers).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Audio/{item_id}/universal",
+    tag = "Playback",
+    summary = "Stream an audio file (universal)",
+    description = "Same as `GET /Audio/{item_id}/stream`.",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "audio/*"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
+#[allow(dead_code)]
+fn stream_audio_doc_alias_1() {}
+
+
+#[utoipa::path(
+    get,
+    path = "/Audio/{item_id}/stream.{container}",
+    tag = "Playback",
+    summary = "Stream an audio file, with the container in the path",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("container" = String, Path, description = "Container extension, such as mp4 or mkv"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "audio/*"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn stream_audio_ext(
     auth: MediaAuth,
     State(state): State<AppState>,

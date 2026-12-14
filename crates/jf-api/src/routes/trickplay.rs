@@ -30,6 +30,8 @@ pub fn routes() -> Router<AppState> {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct TrickplayQuery {
     #[serde(default, alias = "MediaSourceId", alias = "mediaSourceId")]
     media_source_id: Option<String>,
@@ -38,6 +40,25 @@ struct TrickplayQuery {
 /// The playlist file name; anything else must be `{index}.jpg`.
 const PLAYLIST: &str = "tiles.m3u8";
 
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/Trickplay/{width}/{file}",
+    tag = "Trickplay",
+    summary = "Get a trickplay tile image",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("width" = String, Path, description = "Trickplay tile width"),
+        ("file" = String, Path, description = "Trickplay tile file, such as 0.jpg"),
+        TrickplayQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "image/*"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn trickplay_file(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -87,6 +108,30 @@ async fn trickplay_file(
         Some(index) => serve_sheet(&state, &row, index, &headers).await,
     }
 }
+
+#[utoipa::path(
+    get,
+    path = "/Videos/{item_id}/TrickPlay/{width}/{file}",
+    tag = "Trickplay",
+    summary = "Get a trickplay tile image",
+    description = "Same as `GET /Videos/{item_id}/Trickplay/{width}/{file}`.",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("width" = String, Path, description = "Trickplay tile width"),
+        ("file" = String, Path, description = "Trickplay tile file, such as 0.jpg"),
+        TrickplayQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "image/*"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
+#[allow(dead_code)]
+fn trickplay_file_doc_alias_1() {}
+
 
 /// Sheets an item's row lists: `thumbnail_count` frames, `tile_width * tile_height` a sheet.
 pub fn sheet_count(row: &TrickplayInfoRow) -> i64 {

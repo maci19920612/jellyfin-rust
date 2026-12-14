@@ -87,6 +87,7 @@ impl Source {
 /// providers and the trickplay switches.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
+#[derive(utoipa::ToSchema)]
 pub struct ProviderOptions {
     pub metadata_fetcher_order: Vec<String>,
     pub disabled_metadata_fetchers: Vec<String>,

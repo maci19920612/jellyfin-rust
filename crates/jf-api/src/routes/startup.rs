@@ -22,6 +22,7 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct StartupConfigurationDto {
     #[serde(alias = "uICulture", alias = "uiCulture")]
     pub u_i_culture: Option<String>,
@@ -35,6 +36,7 @@ struct StartupConfigurationDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct StartupUserDto {
     #[serde(alias = "name")]
     pub name: Option<String>,
@@ -82,6 +84,15 @@ pub fn require_setup_access(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/Startup/Configuration",
+    tag = "Startup",
+    summary = "Get the setup wizard settings",
+    responses(
+        (status = 200, description = "Success", body = StartupConfigurationDto),
+    ),
+)]
 async fn get_startup_config(
     State(state): State<AppState>,
     client: ClientIp,
@@ -97,6 +108,16 @@ async fn get_startup_config(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Startup/Configuration",
+    tag = "Startup",
+    summary = "Save the setup wizard settings",
+    request_body = StartupConfigurationDto,
+    responses(
+        (status = 204, description = "Success"),
+    ),
+)]
 async fn update_startup_config(
     State(state): State<AppState>,
     client: ClientIp,
@@ -122,6 +143,15 @@ async fn update_startup_config(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Startup/FirstUser",
+    tag = "Startup",
+    summary = "Get the first user",
+    responses(
+        (status = 200, description = "Success", body = StartupUserDto),
+    ),
+)]
 async fn get_first_user(
     State(state): State<AppState>,
     client: ClientIp,
@@ -141,6 +171,18 @@ async fn get_first_user(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Startup/User",
+    tag = "Startup",
+    summary = "Create or update the first user",
+    request_body = StartupUserDto,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 403, description = "Not allowed"),
+    ),
+)]
 async fn update_startup_user(
     State(state): State<AppState>,
     client: ClientIp,
@@ -183,6 +225,15 @@ async fn update_startup_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Startup/RemoteAccess",
+    tag = "Startup",
+    summary = "Save the remote access setting",
+    responses(
+        (status = 204, description = "Success"),
+    ),
+)]
 async fn startup_remote_access(
     State(state): State<AppState>,
     client: ClientIp,
@@ -193,6 +244,16 @@ async fn startup_remote_access(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Startup/Complete",
+    tag = "Startup",
+    summary = "Finish the setup wizard",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 403, description = "Not allowed"),
+    ),
+)]
 async fn complete_startup(
     State(state): State<AppState>,
     client: ClientIp,

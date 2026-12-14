@@ -74,6 +74,7 @@ impl OfferedImages {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct SearchBody {
     #[serde(default, alias = "searchInfo")]
     search_info: SearchInfo,
@@ -87,6 +88,7 @@ struct SearchBody {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct SearchInfo {
     #[serde(default, alias = "name")]
     name: String,
@@ -99,6 +101,7 @@ struct SearchInfo {
 /// One match, as Jellyfin's `RemoteSearchResult`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct RemoteSearchResultDto {
     #[serde(default)]
     pub name: String,
@@ -157,6 +160,22 @@ async fn search_sources(state: &AppState, library: Option<&jf_db::LibraryRow>, k
 
 /// Searches the providers concurrently; a provider that fails or takes longer than 30 s adds
 /// nothing. Results keep the providers' order.
+#[utoipa::path(
+    post,
+    path = "/Items/RemoteSearch/{kind}",
+    tag = "RemoteSearch",
+    params(
+        ("kind" = String, Path, description = "Item kind to search for, such as Movie or Series"),
+    ),
+    request_body = SearchBody,
+    responses(
+        (status = 200, description = "Success", body = Vec<RemoteSearchResultDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn search(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -271,6 +290,8 @@ async fn search(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ProxyQuery {
     #[serde(default, alias = "ImageUrl")]
     image_url: String,
@@ -289,6 +310,21 @@ fn image_content_type(bytes: &[u8]) -> Option<&'static str> {
 
 /// A remote image the server offered in the last hour (a search result's poster, an image in
 /// the picker), served from the server so the page needs no outside image sources.
+#[utoipa::path(
+    get,
+    path = "/Items/RemoteSearch/Image",
+    tag = "RemoteSearch",
+    params(
+        ProxyQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "image/*"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 async fn remote_image_proxy(
     auth: MediaAuth,
     State(state): State<AppState>,
@@ -321,6 +357,8 @@ fn map_builtin(results: Vec<jf_metadata::RemoteSearchResult>) -> Vec<RemoteSearc
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ApplyQuery {
     #[serde(default, alias = "ReplaceAllImages")]
     replace_all_images: Option<bool>,
@@ -328,6 +366,24 @@ struct ApplyQuery {
 
 /// Gives the item the chosen match's provider ids (replacing its own) and refreshes it fully,
 /// so its metadata comes from the match.
+#[utoipa::path(
+    post,
+    path = "/Items/RemoteSearch/Apply/{item_id}",
+    tag = "RemoteSearch",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ApplyQuery,
+    ),
+    request_body = RemoteSearchResultDto,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn apply(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -369,6 +425,7 @@ async fn apply(
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct ImageProviderInfo {
     name: String,
     supported_images: Vec<&'static str>,
@@ -406,6 +463,19 @@ async fn picker_target(auth: &AuthUser, state: &AppState, id: &str) -> Result<Pi
 }
 
 /// The providers the item's library uses for images that can offer remote images.
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/RemoteImages/Providers",
+    tag = "RemoteSearch",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = Vec<ImageProviderInfo>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn remote_image_providers(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -439,6 +509,8 @@ async fn remote_image_providers(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RemoteImagesQuery {
     #[serde(default, alias = "Type")]
     r#type: Option<String>,
@@ -450,6 +522,7 @@ struct RemoteImagesQuery {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct RemoteImageInfo {
     provider_name: String,
     url: String,
@@ -471,6 +544,7 @@ struct RemoteImageInfo {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct RemoteImagesResult {
     images: Vec<RemoteImageInfo>,
     total_record_count: usize,
@@ -480,6 +554,21 @@ struct RemoteImagesResult {
 /// The images the item's providers offer, of `Type` and from `ProviderName` when given; in the
 /// metadata language or without text unless `IncludeAllLanguages`. The URLs are remembered for
 /// the download that may follow.
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/RemoteImages",
+    tag = "RemoteSearch",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        RemoteImagesQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = RemoteImagesResult),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_remote_images(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -532,6 +621,8 @@ async fn list_remote_images(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct DownloadQuery {
     #[serde(default, alias = "Type")]
     r#type: String,
@@ -541,6 +632,21 @@ struct DownloadQuery {
 
 /// Downloads an image the picker offered for this item in the last hour and makes it the
 /// item's image of that type.
+#[utoipa::path(
+    post,
+    path = "/Items/{item_id}/RemoteImages/Download",
+    tag = "RemoteSearch",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        DownloadQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn download_remote_image(
     auth: AuthUser,
     State(state): State<AppState>,

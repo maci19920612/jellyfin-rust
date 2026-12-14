@@ -7,6 +7,7 @@ use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct TaskResultDto {
     pub start_time_utc: String,
     pub end_time_utc: String,
@@ -19,6 +20,7 @@ pub struct TaskResultDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct TaskTriggerDto {
     #[serde(rename = "Type")]
     pub trigger_type: String,
@@ -27,6 +29,7 @@ pub struct TaskTriggerDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct TaskInfoDto {
     pub name: String,
     pub state: String,
