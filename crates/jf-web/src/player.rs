@@ -231,54 +231,123 @@ fn needs_remux_for_platform(
     streams: &[MediaStreamDto],
     native_hls: bool,
 ) -> bool {
+    needs_remux_with(item, streams, native_hls, &browser_can_play_type)
+}
+
+/// The container's MIME type for `canPlayType`; `None` for one no browser plays directly.
+fn container_mime(container: &str) -> Option<&'static str> {
+    match container {
+        "mp4" | "m4v" | "mov" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mkv" | "matroska" => Some("video/x-matroska"),
+        _ => None,
+    }
+}
+
+/// The RFC 6381 codec string `canPlayType` takes for a video codec of the server's probe
+/// (which gives no profile or level, so a common one stands in).
+fn video_codec_string(codec: &str) -> Option<&'static str> {
+    match codec {
+        "h264" => Some("avc1.640028"),
+        "hevc" | "h265" => Some("hvc1.1.6.L120.90"),
+        "vp8" => Some("vp8"),
+        "vp9" => Some("vp09.00.10.08"),
+        "av1" => Some("av01.0.05M.08"),
+        _ => None,
+    }
+}
+
+fn audio_codec_string(codec: &str) -> Option<&'static str> {
+    match codec {
+        "aac" => Some("mp4a.40.2"),
+        "mp3" => Some("mp3"),
+        "opus" => Some("opus"),
+        "vorbis" => Some("vorbis"),
+        "flac" => Some("flac"),
+        "ac3" => Some("ac-3"),
+        "eac3" => Some("ec-3"),
+        _ => None,
+    }
+}
+
+/// Whether the file has to be remuxed or transcoded because the browser cannot play it as it
+/// is. `can_play(mime)` is the browser's `canPlayType` answer: non-empty means it can.
+///
+/// Browsers that play HLS natively (Safari, iOS) keep a short allow-list instead, since their
+/// `canPlayType` says "maybe" to containers and codecs that then fail silently.
+fn needs_remux_with(
+    item: &BaseItemDto,
+    streams: &[MediaStreamDto],
+    native_hls: bool,
+    can_play: &dyn Fn(&str) -> bool,
+) -> bool {
     let container = item
         .container
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let web_container = if native_hls {
-        // Safari (macOS & iOS) / iPhone Chrome (WKWebView) do not reliably direct-play WebM
-        matches!(container.as_str(), "mp4" | "m4v" | "mov")
-    } else {
-        matches!(container.as_str(), "mp4" | "m4v" | "webm" | "mov")
-    };
-    if !web_container {
-        return true;
-    }
-
-    // Verify video codec is directly playable by the target browser
-    if let Some(vid) = streams.iter().find(|s| s.stream_type == "Video") {
-        let vc = vid.codec.as_deref().unwrap_or("").to_ascii_lowercase();
-        let video_ok = if native_hls {
-            // Avoid hev1-tagged HEVC / VP9 / AV1 / MPEG4 failing silently on Safari/iOS
-            vc == "h264"
-        } else {
-            matches!(vc.as_str(), "h264" | "vp8" | "vp9" | "av1")
-                || (matches!(vc.as_str(), "hevc" | "h265") && browser_supports_hevc())
-        };
-        if !video_ok {
-            return true;
-        }
-    }
-
-    // Check the default (or first) audio stream; silent videos (0 audio tracks) are direct-playable
-    let default_audio = streams
+    // Matroska reports several names, such as "matroska,webm".
+    let container = container.split(',').next().unwrap_or("").trim().to_string();
+    let lower = |s: &MediaStreamDto| s.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+    let video = streams.iter().find(|s| s.stream_type == "Video").map(lower);
+    // The default (or first) audio stream; silent videos (0 audio tracks) are direct-playable.
+    let audio = streams
         .iter()
         .filter(|s| s.stream_type == "Audio")
         .find(|s| s.is_default)
-        .or_else(|| streams.iter().find(|s| s.stream_type == "Audio"));
-    if let Some(aud) = default_audio {
-        let ac = aud.codec.as_deref().unwrap_or("").to_ascii_lowercase();
-        let audio_ok = if native_hls {
-            matches!(ac.as_str(), "aac" | "mp3" | "ac3" | "eac3")
-        } else {
-            matches!(ac.as_str(), "aac" | "mp3" | "opus" | "vorbis" | "flac")
-        };
-        if !audio_ok {
+        .or_else(|| streams.iter().find(|s| s.stream_type == "Audio"))
+        .map(lower);
+
+    if native_hls {
+        if !matches!(container.as_str(), "mp4" | "m4v" | "mov") {
             return true;
         }
+        // Avoid hev1-tagged HEVC / VP9 / AV1 / MPEG4 failing silently on Safari/iOS
+        if video.as_deref().is_some_and(|vc| vc != "h264") {
+            return true;
+        }
+        return audio
+            .as_deref()
+            .is_some_and(|ac| !matches!(ac, "aac" | "mp3" | "ac3" | "eac3"));
     }
 
+    let Some(mime) = container_mime(&container) else {
+        return true;
+    };
+    let mut codecs = Vec::new();
+    if let Some(vc) = &video {
+        match video_codec_string(vc) {
+            Some(c) => codecs.push(c),
+            None => return true,
+        }
+    }
+    if let Some(ac) = &audio {
+        match audio_codec_string(ac) {
+            Some(c) => codecs.push(c),
+            None => return true,
+        }
+    }
+    let ty = if codecs.is_empty() {
+        mime.to_string()
+    } else {
+        format!(r#"{mime}; codecs="{}""#, codecs.join(", "))
+    };
+    !can_play(&ty)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_can_play_type(mime: &str) -> bool {
+    use wasm_bindgen::JsCast;
+    gloo_utils::document()
+        .create_element("video")
+        .ok()
+        .and_then(|el| el.dyn_into::<HtmlVideoElement>().ok())
+        .map(|v| !v.can_play_type(mime).is_empty())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn browser_can_play_type(_mime: &str) -> bool {
     false
 }
 
@@ -870,8 +939,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         .find(|s| s.is_default)
         .or_else(|| audio_streams.first())
         .map(|s| s.index);
-    let audio_switched = audio_idx.is_some()
-        && (*audio_idx != default_audio_idx || *base_offset > 0.5);
+    // Only another track than the default one needs a transcode; resuming does not, as a direct
+    // play seeks the element itself.
+    let audio_switched = audio_idx.is_some() && *audio_idx != default_audio_idx;
     let is_direct = !needs_remux_for_platform(&props.item, &streams, use_native_hls)
         && *quality == QualityPreset::Auto
         && !audio_switched;
@@ -3318,6 +3388,59 @@ mod tests {
         assert!(url_one.contains("&startTimeTicks=10000000"));
     }
 
+    /// What desktop Chrome answers to `canPlayType`, for the codecs it plays without hardware help.
+    fn chrome_can_play(ty: &str) -> bool {
+        let (mime, codecs) = ty.split_once("; codecs=\"").unwrap_or((ty, ""));
+        matches!(mime, "video/mp4" | "video/webm" | "video/x-matroska")
+            && codecs
+                .trim_end_matches('"')
+                .split(", ")
+                .filter(|c| !c.is_empty())
+                .all(|c| !(c.starts_with("hvc1") || c == "ac-3" || c == "ec-3"))
+    }
+
+    fn stream_of(stype: &str, codec: &str, is_default: bool) -> MediaStreamDto {
+        MediaStreamDto {
+            stream_type: stype.to_string(),
+            codec: Some(codec.to_string()),
+            is_default,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn direct_play_follows_the_browsers_can_play_type() {
+        let item = |c: &str| BaseItemDto { container: Some(c.to_string()), ..Default::default() };
+        let h264_aac = vec![stream_of("Video", "h264", true), stream_of("Audio", "aac", true)];
+        // MKV is played directly when the browser says so, and remuxed when it does not.
+        assert!(!needs_remux_with(&item("mkv"), &h264_aac, false, &chrome_can_play));
+        assert!(!needs_remux_with(&item("matroska,webm"), &h264_aac, false, &chrome_can_play));
+        let asked = std::cell::RefCell::new(String::new());
+        needs_remux_with(&item("mkv"), &h264_aac, false, &|t| {
+            *asked.borrow_mut() = t.to_string();
+            true
+        });
+        assert_eq!(*asked.borrow(), r#"video/x-matroska; codecs="avc1.640028, mp4a.40.2""#);
+        assert!(needs_remux_with(&item("mkv"), &h264_aac, false, &|_| false));
+        // Codecs the browser refuses, and containers it has no MIME type for.
+        let hevc = vec![stream_of("Video", "hevc", true), stream_of("Audio", "aac", true)];
+        assert!(needs_remux_with(&item("mkv"), &hevc, false, &chrome_can_play));
+        let ac3 = vec![stream_of("Video", "h264", true), stream_of("Audio", "ac3", true)];
+        assert!(needs_remux_with(&item("mkv"), &ac3, false, &chrome_can_play));
+        assert!(needs_remux_with(&item("avi"), &h264_aac, false, &|_| true));
+        let mpeg4 = vec![stream_of("Video", "mpeg4", true)];
+        assert!(needs_remux_with(&item("mp4"), &mpeg4, false, &|_| true));
+        // The default audio track decides, not the first.
+        let two = vec![
+            stream_of("Video", "h264", true),
+            stream_of("Audio", "ac3", false),
+            stream_of("Audio", "aac", true),
+        ];
+        assert!(!needs_remux_with(&item("mp4"), &two, false, &chrome_can_play));
+        // Safari/iOS never ask: MKV stays remuxed there.
+        assert!(needs_remux_with(&item("mkv"), &h264_aac, true, &|_| true));
+    }
+
     #[test]
     fn safari_and_ios_direct_play_and_hls_url_selection() {
         let mk_stream = |stype: &str, codec: &str, is_default: bool| MediaStreamDto {
@@ -3326,6 +3449,7 @@ mod tests {
             is_default,
             ..Default::default()
         };
+        let chrome = chrome_can_play;
         let mut item = BaseItemDto {
             id: "vid1".to_string(),
             container: Some("mp4".to_string()),
@@ -3334,24 +3458,24 @@ mod tests {
 
         // MP4 H.264 + AAC direct-plays on Safari/iOS and Chrome
         let h264_aac = vec![mk_stream("Video", "h264", true), mk_stream("Audio", "aac", true)];
-        assert!(!needs_remux_for_platform(&item, &h264_aac, true));
-        assert!(!needs_remux_for_platform(&item, &h264_aac, false));
+        assert!(!needs_remux_with(&item, &h264_aac, true, &chrome));
+        assert!(!needs_remux_with(&item, &h264_aac, false, &chrome));
 
         // Silent MP4 H.264 (0 audio tracks) direct-plays on Safari/iOS
         let silent = vec![mk_stream("Video", "h264", true)];
-        assert!(!needs_remux_for_platform(&item, &silent, true));
+        assert!(!needs_remux_with(&item, &silent, true, &chrome));
 
         // MP4 with HEVC or Opus audio forces HLS remux/transcode on Safari/iOS
         let hevc_aac = vec![mk_stream("Video", "hevc", true), mk_stream("Audio", "aac", true)];
-        assert!(needs_remux_for_platform(&item, &hevc_aac, true));
+        assert!(needs_remux_with(&item, &hevc_aac, true, &chrome));
         let h264_opus = vec![mk_stream("Video", "h264", true), mk_stream("Audio", "opus", true)];
-        assert!(needs_remux_for_platform(&item, &h264_opus, true));
+        assert!(needs_remux_with(&item, &h264_opus, true, &chrome));
 
         // WebM direct-plays on Chrome/Firefox but remuxes to HLS on Safari/iOS
         item.container = Some("webm".to_string());
         let vp9_opus = vec![mk_stream("Video", "vp9", true), mk_stream("Audio", "opus", true)];
-        assert!(needs_remux_for_platform(&item, &vp9_opus, true));
-        assert!(!needs_remux_for_platform(&item, &vp9_opus, false));
+        assert!(needs_remux_with(&item, &vp9_opus, true, &chrome));
+        assert!(!needs_remux_with(&item, &vp9_opus, false, &chrome));
 
         // HLS URL builder emits master.m3u8 with stream_token, playSessionId, and seek and
         // quality params
