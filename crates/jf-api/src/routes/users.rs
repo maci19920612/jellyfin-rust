@@ -40,6 +40,7 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct AuthenticateByNameBody {
     #[serde(alias = "username")]
     username: String,
@@ -49,6 +50,7 @@ struct AuthenticateByNameBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct CreateUserBody {
     #[serde(alias = "name")]
     name: String,
@@ -58,6 +60,7 @@ struct CreateUserBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct UpdatePolicyBody {
     /// Absent keeps the stored value (here and in `is_disabled`), like the other fields.
     #[serde(default, alias = "isAdministrator")]
@@ -84,6 +87,7 @@ where
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct UpdatePasswordBody {
     #[serde(default, alias = "currentPw")]
     current_pw: String,
@@ -94,27 +98,36 @@ struct UpdatePasswordBody {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct QuickConnectAuthorizeQuery {
     code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct CreateKeyQuery {
     app: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct DeleteDeviceQuery {
     id: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct DisplayPrefsQuery {
     client: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct DeviceInfoDto {
     id: String,
     name: String,
@@ -126,12 +139,22 @@ struct DeviceInfoDto {
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct PublicUserDto {
     id: String,
     name: String,
     server_id: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/Public",
+    tag = "Users",
+    summary = "List users shown on the sign-in page",
+    responses(
+        (status = 200, description = "Success", body = Vec<PublicUserDto>),
+    ),
+)]
 async fn public_users(State(state): State<AppState>) -> Result<Json<Vec<PublicUserDto>>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let users = state.db.list_users().await?;
@@ -148,6 +171,16 @@ async fn public_users(State(state): State<AppState>) -> Result<Json<Vec<PublicUs
     ))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Users/AuthenticateByName",
+    tag = "Users",
+    summary = "Sign in with a user name and password",
+    request_body = AuthenticateByNameBody,
+    responses(
+        (status = 200, description = "Success", body = AuthenticationResultDto),
+    ),
+)]
 async fn authenticate_by_name(
     State(state): State<AppState>,
     client: crate::client_ip::ClientIp,
@@ -176,11 +209,34 @@ async fn authenticate_by_name(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Sessions/Logout",
+    tag = "Sessions",
+    summary = "Sign out",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn logout(auth: AuthUser, State(state): State<AppState>) -> Result<StatusCode, ApiError> {
     state.db.delete_session_by_token(&auth.session.token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users",
+    tag = "Users",
+    summary = "List users",
+    responses(
+        (status = 200, description = "Success", body = Vec<UserDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_users(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -195,11 +251,38 @@ async fn list_users(
     ))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/Me",
+    tag = "Users",
+    summary = "Get the signed-in user",
+    responses(
+        (status = 200, description = "Success", body = UserDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_me(auth: AuthUser, State(state): State<AppState>) -> Result<Json<UserDto>, ApiError> {
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     Ok(Json(UserDto::from_row(&auth.user, &server_id)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/{user_id}",
+    tag = "Users",
+    summary = "Get a user",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserDto),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -218,6 +301,20 @@ async fn get_user(
     Ok(Json(UserDto::from_row(&user, &server_id)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Users/New",
+    tag = "Users",
+    summary = "Create a user",
+    request_body = CreateUserBody,
+    responses(
+        (status = 200, description = "Success", body = UserDto),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn create_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -238,6 +335,24 @@ async fn create_user(
     Ok(Json(UserDto::from_row(&user, &server_id)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Users/{user_id}/Policy",
+    tag = "Users",
+    summary = "Save a user's policy",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+    ),
+    request_body = UpdatePolicyBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_user_policy(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -303,6 +418,25 @@ fn last_admin_conflict() -> ApiError {
     ApiError::Conflict("The server needs at least one enabled administrator".to_string())
 }
 
+#[utoipa::path(
+    post,
+    path = "/Users/{user_id}/Password",
+    tag = "Users",
+    summary = "Change a user's password",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+    ),
+    request_body = UpdatePasswordBody,
+    responses(
+        (status = 200, description = "A one-time password was set; it is returned once", body = serde_json::Value, example = json!({"OneTimePassword": "123456"})),
+        (status = 204, description = "Password changed"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_user_password(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -353,6 +487,22 @@ async fn update_user_password(
     })
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Users/{user_id}",
+    tag = "Users",
+    summary = "Delete a user",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn delete_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -372,6 +522,18 @@ async fn delete_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Auth/Keys",
+    tag = "Auth",
+    summary = "List API keys",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<ApiKeyRow>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_api_keys(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -388,6 +550,21 @@ async fn list_api_keys(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Auth/Keys",
+    tag = "Auth",
+    summary = "Create an API key",
+    params(
+        CreateKeyQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn create_api_key(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -404,6 +581,21 @@ async fn create_api_key(
 /// Revokes a key given, in this order: the full key, its numeric row id (`Id` in
 /// `GET /Auth/Keys`), or the masked value listed as `AccessToken`, which upstream clients
 /// revoke by.
+#[utoipa::path(
+    delete,
+    path = "/Auth/Keys/{key}",
+    tag = "Auth",
+    params(
+        ("key" = String, Path, description = "API key"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn revoke_api_key(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -426,6 +618,18 @@ async fn revoke_api_key(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Devices",
+    tag = "Devices",
+    summary = "List devices",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<DeviceInfoDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_devices(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -453,6 +657,21 @@ async fn list_devices(
     }))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Devices",
+    tag = "Devices",
+    summary = "Delete a device and sign it out",
+    params(
+        DeleteDeviceQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn delete_device(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -465,6 +684,15 @@ async fn delete_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/QuickConnect/Enabled",
+    tag = "QuickConnect",
+    summary = "Whether Quick Connect is enabled",
+    responses(
+        (status = 200, description = "Success", body = bool),
+    ),
+)]
 async fn quick_connect_enabled(State(state): State<AppState>) -> Result<Json<bool>, ApiError> {
     let enabled = state
         .db
@@ -475,6 +703,21 @@ async fn quick_connect_enabled(State(state): State<AppState>) -> Result<Json<boo
     Ok(Json(enabled))
 }
 
+#[utoipa::path(
+    post,
+    path = "/QuickConnect/Authorize",
+    tag = "QuickConnect",
+    summary = "Authorize a Quick Connect code",
+    params(
+        QuickConnectAuthorizeQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = bool),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn quick_connect_authorize(
     _auth: AuthUser,
     Query(q): Query<QuickConnectAuthorizeQuery>,
@@ -486,6 +729,21 @@ async fn quick_connect_authorize(
     Ok(Json(true))
 }
 
+#[utoipa::path(
+    get,
+    path = "/DisplayPreferences/{display_preferences_id}",
+    tag = "DisplayPreferences",
+    summary = "Get display preferences",
+    params(
+        ("display_preferences_id" = String, Path, description = "Display preferences id"),
+        DisplayPrefsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_display_prefs(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -508,6 +766,22 @@ async fn get_display_prefs(
     })))
 }
 
+#[utoipa::path(
+    post,
+    path = "/DisplayPreferences/{display_preferences_id}",
+    tag = "DisplayPreferences",
+    summary = "Save display preferences",
+    params(
+        ("display_preferences_id" = String, Path, description = "Display preferences id"),
+        DisplayPrefsQuery,
+    ),
+    request_body = serde_json::Value,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_display_prefs(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -537,6 +811,20 @@ async fn configuration_target(auth: &AuthUser, state: &AppState, user_id: &str) 
         .ok_or_else(|| ApiError::NotFound(format!("User {user_id} not found")))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/{user_id}/Configuration",
+    tag = "Users",
+    summary = "Get a user's settings",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = crate::dto::UserConfigurationDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_user_configuration(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -549,10 +837,26 @@ async fn get_user_configuration(
 /// The settings this server stores; the client sends its whole configuration object.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct UserConfigurationBody {
     display_missing_episodes: Option<bool>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/Users/{user_id}/Configuration",
+    tag = "Users",
+    summary = "Save a user's settings",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+    ),
+    request_body = UserConfigurationBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn update_user_configuration(
     auth: AuthUser,
     State(state): State<AppState>,

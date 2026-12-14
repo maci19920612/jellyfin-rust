@@ -26,6 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 ./start.sh                                    # trunk build + release jf-server, serves on :8096 (see --help)
+./start.sh --debug                            # debug jf-server, which also serves Swagger UI at /swagger
 cargo test -p jf-library --lib rescans_        # unit tests of one crate, filtered by name
 cargo test -p jf-api --test delete_media      # one integration test file (crates/jf-api/tests/*.rs)
 cargo clippy --workspace --all-targets -- -D warnings
@@ -49,6 +50,7 @@ A Jellyfin-compatible server: the REST and WebSocket API follows upstream Jellyf
 - **`jf-api`:**
   - Routes live in `src/routes/*`, and `AppState` in `src/state.rs`.
   - Library scans, metadata refreshes and scheduled tasks start from `AppState`. After a scan, `state.rs` starts the media-segment step and pre-generates thumbnails, broadcasts `LibraryChanged`, then calls `trickplay::after_scan`.
+  - Every route handler has a `#[utoipa::path]` attribute, and `src/openapi.rs` lists them in `ApiDoc`. Debug builds serve the spec at `/api-docs/openapi.json` and Swagger UI at `/swagger`; release builds serve neither. A new route needs both, or the `openapi_covers_router` test fails. Request and response types derive `utoipa::ToSchema`, query structs `utoipa::IntoParams`.
   - Feature modules sit next to the routes: `refresh.rs` (metadata providers), `media_delete.rs`, `segments/`, `trickplay/`, `screen_grab.rs`, `missing.rs`.
 - **`jf-library`** walks the library folders and upserts rows into `items`.
   - Item identity is the file `path`. Series and seasons are container rows; a series has a folder path, or none when its episodes are loose files.

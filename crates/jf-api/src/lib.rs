@@ -9,6 +9,7 @@ pub mod external_urls;
 pub mod extractors;
 pub mod media_delete;
 pub mod net;
+pub mod openapi;
 pub mod routes;
 pub mod screen_grab;
 pub mod segments;

@@ -198,6 +198,7 @@ pub async fn save(db: &Db, options: &TrickplayOptions) -> Result<(), sqlx::Error
 /// A library's trickplay switches (upstream `LibraryOptions` names), all off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
+#[derive(utoipa::ToSchema)]
 pub struct LibraryTrickplay {
     /// Make trickplay images for the library's videos (the scheduled task does).
     pub enable_trickplay_image_extraction: bool,

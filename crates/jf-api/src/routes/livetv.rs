@@ -35,6 +35,7 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct LiveTvInfoDto {
     is_enabled: bool,
     enabled_users: Vec<String>,
@@ -42,6 +43,7 @@ struct LiveTvInfoDto {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct AddTunerBody {
     #[serde(default = "default_m3u", alias = "type")]
     #[serde(rename = "Type")]
@@ -57,12 +59,15 @@ fn default_m3u() -> String {
 }
 
 #[derive(Debug, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct DeleteTunerQuery {
     id: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct AddEpgBody {
     #[serde(default = "default_xmltv", alias = "type")]
     #[serde(rename = "Type")]
@@ -77,6 +82,8 @@ fn default_xmltv() -> String {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct ProgramsQuery {
     #[serde(alias = "ChannelIds")]
     channel_ids: Option<String>,
@@ -84,6 +91,7 @@ struct ProgramsQuery {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct CreateTimerBody {
     #[serde(alias = "channelId")]
     channel_id: String,
@@ -155,6 +163,17 @@ fn extract_m3u_attr(attrs: &str, key: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_string())
 }
 
+#[utoipa::path(
+    get,
+    path = "/LiveTv/Info",
+    tag = "LiveTv",
+    summary = "Get Live TV status",
+    responses(
+        (status = 200, description = "Success", body = LiveTvInfoDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn live_tv_info(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -166,6 +185,18 @@ async fn live_tv_info(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/LiveTv/TunerHosts",
+    tag = "LiveTv",
+    summary = "List tuners",
+    responses(
+        (status = 200, description = "Success", body = Vec<TunerHostRow>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_tuners(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -176,6 +207,19 @@ async fn list_tuners(
     Ok(Json(state.db.list_tuner_hosts().await?))
 }
 
+#[utoipa::path(
+    post,
+    path = "/LiveTv/TunerHosts",
+    tag = "LiveTv",
+    summary = "Add a tuner",
+    request_body = AddTunerBody,
+    responses(
+        (status = 200, description = "Success", body = TunerHostRow),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn add_tuner(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -208,6 +252,21 @@ async fn add_tuner(
     Ok(Json(tuner))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/LiveTv/TunerHosts",
+    tag = "LiveTv",
+    summary = "Delete a tuner",
+    params(
+        DeleteTunerQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn delete_tuner(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -220,6 +279,19 @@ async fn delete_tuner(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/LiveTv/ListingProviders",
+    tag = "LiveTv",
+    summary = "Add a guide (EPG) provider",
+    request_body = AddEpgBody,
+    responses(
+        (status = 200, description = "Success", body = EpgProviderRow),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn add_epg_provider(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -249,6 +321,18 @@ fn present_channel(mut ch: LiveTvChannelRow, is_admin: bool) -> LiveTvChannelRow
     ch
 }
 
+#[utoipa::path(
+    get,
+    path = "/LiveTv/Channels",
+    tag = "LiveTv",
+    summary = "List Live TV channels",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<LiveTvChannelRow>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_channels(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -268,6 +352,22 @@ async fn list_channels(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/LiveTv/Channels/{channel_id}",
+    tag = "LiveTv",
+    summary = "Get a Live TV channel",
+    params(
+        ("channel_id" = String, Path, description = "Channel id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = LiveTvChannelRow),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_channel(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -281,6 +381,20 @@ async fn get_channel(
     Ok(Json(present_channel(ch, auth.user.is_admin)))
 }
 
+#[utoipa::path(
+    get,
+    path = "/LiveTv/Programs",
+    tag = "LiveTv",
+    summary = "List guide programs",
+    params(
+        ProgramsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<LiveTvProgramRow>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_programs(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -300,6 +414,36 @@ async fn list_programs(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/LiveTv/Programs",
+    tag = "LiveTv",
+    description = "Same as the GET form.",
+    summary = "List guide programs",
+    params(
+        ProgramsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<LiveTvProgramRow>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn list_programs_post() {}
+
+#[utoipa::path(
+    get,
+    path = "/LiveTv/Timers",
+    tag = "LiveTv",
+    summary = "List recording timers",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<LiveTvTimerRow>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_timers(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -318,6 +462,19 @@ async fn list_timers(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/LiveTv/Timers",
+    tag = "LiveTv",
+    summary = "Create a recording timer",
+    request_body = CreateTimerBody,
+    responses(
+        (status = 200, description = "Success", body = LiveTvTimerRow),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn create_timer(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -339,6 +496,21 @@ async fn create_timer(
     Ok(Json(timer))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/LiveTv/Timers/{timer_id}",
+    tag = "LiveTv",
+    summary = "Delete a recording timer",
+    params(
+        ("timer_id" = String, Path, description = "Timer id"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn delete_timer(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -351,6 +523,18 @@ async fn delete_timer(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/LiveTv/Recordings",
+    tag = "LiveTv",
+    summary = "List recordings",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<LiveTvRecordingRow>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_recordings(
     auth: AuthUser,
     State(state): State<AppState>,

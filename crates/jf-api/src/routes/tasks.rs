@@ -15,6 +15,17 @@ pub fn routes() -> Router<AppState> {
         .route("/ScheduledTasks/Running/{task_id}", post(start_task).delete(stop_task))
 }
 
+#[utoipa::path(
+    get,
+    path = "/ScheduledTasks",
+    tag = "ScheduledTasks",
+    summary = "List scheduled tasks",
+    responses(
+        (status = 200, description = "Success", body = Vec<TaskInfoDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_tasks(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -23,6 +34,21 @@ async fn list_tasks(
     Ok(Json(state.tasks.list().await))
 }
 
+#[utoipa::path(
+    get,
+    path = "/ScheduledTasks/{task_id}",
+    tag = "ScheduledTasks",
+    summary = "Get a scheduled task",
+    params(
+        ("task_id" = String, Path, description = "Task id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = TaskInfoDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_task(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -37,6 +63,22 @@ async fn get_task(
     Ok(Json(task))
 }
 
+#[utoipa::path(
+    post,
+    path = "/ScheduledTasks/Running/{task_id}",
+    tag = "ScheduledTasks",
+    summary = "Start a scheduled task",
+    params(
+        ("task_id" = String, Path, description = "Task id"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn start_task(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -55,6 +97,21 @@ async fn start_task(
 
 /// Stops a running task. Only the trickplay task can be stopped; for the others this does
 /// nothing.
+#[utoipa::path(
+    delete,
+    path = "/ScheduledTasks/Running/{task_id}",
+    tag = "ScheduledTasks",
+    params(
+        ("task_id" = String, Path, description = "Task id"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn stop_task(
     auth: AuthUser,
     State(state): State<AppState>,

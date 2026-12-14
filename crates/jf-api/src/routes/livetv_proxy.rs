@@ -103,6 +103,21 @@ async fn validate_upstream(raw: &str) -> Result<(Url, Option<(String, Vec<Socket
     Ok((url, Some((host, addrs))))
 }
 
+#[utoipa::path(
+    get,
+    path = "/LiveTv/Channels/{channel_id}/stream",
+    tag = "LiveTv",
+    summary = "Stream a Live TV channel",
+    params(
+        ("channel_id" = String, Path, description = "Channel id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "video/*"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = []), ("stream_token" = [])),
+)]
 pub async fn stream_channel(
     auth: MediaAuth,
     State(state): State<AppState>,

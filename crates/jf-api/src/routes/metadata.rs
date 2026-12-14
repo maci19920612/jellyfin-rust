@@ -24,6 +24,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct RefreshQuery {
     #[serde(alias = "MetadataRefreshMode")]
     metadata_refresh_mode: Option<String>,
@@ -35,6 +37,7 @@ struct RefreshQuery {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct UpdateMetadataBody {
     #[serde(alias = "name")]
     name: Option<String>,
@@ -62,11 +65,30 @@ pub struct UpdateMetadataBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct SetImageUrlBody {
     #[serde(alias = "url")]
     url: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/Items/{item_id}",
+    tag = "Items",
+    summary = "Update an item's metadata",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    request_body = UpdateMetadataBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 pub async fn update_item_metadata(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -178,6 +200,7 @@ fn refresh_series_children(state: AppState, series_id: String) {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct ExternalIdInfo {
     name: String,
     key: String,
@@ -187,6 +210,7 @@ struct ExternalIdInfo {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct DisplayOrderInfo {
     id: String,
     name: String,
@@ -195,6 +219,7 @@ struct DisplayOrderInfo {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct MetadataEditorInfo {
     external_id_infos: Vec<ExternalIdInfo>,
     display_orders: Vec<DisplayOrderInfo>,
@@ -202,6 +227,21 @@ struct MetadataEditorInfo {
 
 /// What the metadata editor offers for an item: the provider ids it can carry (built-in ones and
 /// the active plugins') and, for series, the episode orders the plugins know.
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/MetadataEditor",
+    tag = "Items",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = MetadataEditorInfo),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn metadata_editor(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -275,6 +315,22 @@ fn validate_image_type(raw: &str) -> Result<&'static str, ApiError> {
     }
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Items/{item_id}/Images/{image_type}",
+    tag = "Images",
+    summary = "Delete an item image",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("image_type" = String, Path, description = "Image type, such as Primary or Backdrop"),
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 pub async fn delete_item_image(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -289,6 +345,24 @@ pub async fn delete_item_image(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Items/{item_id}/Images/{image_type}/Url",
+    tag = "Images",
+    summary = "Set an item image from a URL",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ("image_type" = String, Path, description = "Image type, such as Primary or Backdrop"),
+    ),
+    request_body = SetImageUrlBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Bad request"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn set_item_image_url(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -349,6 +423,22 @@ pub(crate) async fn clear_resized_images(state: &AppState, norm_id: &str) {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/Items/{item_id}/Refresh",
+    tag = "Items",
+    summary = "Refresh an item's metadata",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        RefreshQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn refresh_item(
     auth: AuthUser,
     State(state): State<AppState>,

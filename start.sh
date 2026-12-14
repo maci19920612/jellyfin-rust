@@ -8,6 +8,7 @@ APP_DATA_DIR="${JF_APP_DATA_DIR:-${JF_DATA_DIR:-$ROOT_DIR/app_data}}"
 MEDIA_DIR="${JF_MEDIA_DIR:-$HOME/Downloads}"
 HWACCEL="${JF_HWACCEL:-videotoolbox}"
 ENABLE_DLNA="${JF_ENABLE_DLNA:-0}"
+PROFILE="release"
 
 usage() {
   cat <<EOF
@@ -23,6 +24,8 @@ Options:
   --port <port>                   HTTP listen port [default: \$JF_PORT or 8096]
   --hwaccel <mode>                Hardware accel (videotoolbox|vaapi|nvenc|qsv|none)
                                   [default: \$JF_HWACCEL or videotoolbox]
+  --debug                         Build and run a debug jf-server, which also serves the
+                                  OpenAPI spec (/api-docs/openapi.json) and Swagger UI (/swagger)
   -h, --help                      Show this help message
 EOF
 }
@@ -48,6 +51,10 @@ while [ $# -gt 0 ]; do
     --hwaccel)
       HWACCEL="$2"
       shift 2
+      ;;
+    --debug)
+      PROFILE="debug"
+      shift
       ;;
     -h|--help)
       usage
@@ -87,15 +94,19 @@ echo "    media   (ro): ${MEDIA_DIR}"
 echo "==> Building Rust WASM frontend (crates/jf-web)..."
 (cd "$ROOT_DIR/crates/jf-web" && trunk build --release)
 
-echo "==> Building jf-server (release)..."
-cargo build --release --bin jf-server
+echo "==> Building jf-server (${PROFILE})..."
+if [ "$PROFILE" = "release" ]; then
+  cargo build --release --bin jf-server
+else
+  cargo build --bin jf-server
+fi
 
 echo "==> Starting Jellyfin Rust server on http://${HOST}:${PORT} ..."
 DLNA_ARGS=()
 if [ "$ENABLE_DLNA" = "1" ]; then
   DLNA_ARGS+=(--enable-dlna)
 fi
-"$ROOT_DIR/target/release/jf-server" \
+"$ROOT_DIR/target/${PROFILE}/jf-server" \
   --host "$HOST" \
   --port "$PORT" \
   --data-dir "$APP_DATA_DIR" \
@@ -130,5 +141,8 @@ if [ "$HOST" = "0.0.0.0" ]; then
   fi
 else
   echo "==> Jellyfin Rust is ready at http://${HOST}:${PORT}/web/index.html"
+fi
+if [ "$PROFILE" = "debug" ]; then
+  echo "    Swagger UI: http://127.0.0.1:${PORT}/swagger/"
 fi
 wait "$SERVER_PID"

@@ -53,6 +53,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ItemsQueryParams {
     #[serde(alias = "ParentId")]
     pub parent_id: Option<String>,
@@ -98,6 +100,8 @@ pub struct ItemsQueryParams {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct LatestQueryParams {
     #[serde(alias = "ParentId")]
     parent_id: Option<String>,
@@ -109,6 +113,8 @@ struct LatestQueryParams {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct SearchHintsQuery {
     #[serde(alias = "SearchTerm")]
     search_term: Option<String>,
@@ -118,6 +124,7 @@ struct SearchHintsQuery {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct ItemCountsDto {
     movie_count: i64,
     series_count: i64,
@@ -129,6 +136,7 @@ struct ItemCountsDto {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct CreatePlaylistBody {
     #[serde(alias = "name")]
     name: String,
@@ -143,11 +151,15 @@ fn default_video() -> String {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct IdsQuery {
     ids: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct CreateCollectionQuery {
     name: String,
     ids: Option<String>,
@@ -250,6 +262,20 @@ async fn run_item_query(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items",
+    tag = "Items",
+    summary = "Query items",
+    params(
+        ItemsQueryParams,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn query_items(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -258,6 +284,21 @@ async fn query_items(
     run_item_query(&state, &auth.user, params).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/{user_id}/Items",
+    tag = "Items",
+    summary = "Query items",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        ItemsQueryParams,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn query_items_for_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -267,6 +308,22 @@ async fn query_items_for_user(
     run_item_query(&state, &auth.user, params).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}/Similar",
+    tag = "Items",
+    summary = "Similar items",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        ItemsQueryParams,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn similar_items(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -306,6 +363,21 @@ async fn similar_items(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/UserItems/Resume",
+    tag = "Items",
+    summary = "Items to resume",
+    params(
+        ItemsQueryParams,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn resume_items(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -326,6 +398,22 @@ async fn resume_items(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/{user_id}/Items/Resume",
+    tag = "Items",
+    summary = "Items to resume",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        ItemsQueryParams,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn resume_items_for_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -389,6 +477,20 @@ async fn fetch_single_item(
     Ok(Json(dto))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/{item_id}",
+    tag = "Items",
+    summary = "Get an item",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = BaseItemDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_item(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -397,6 +499,21 @@ async fn get_item(
     fetch_single_item(&state, &auth.user, &item_id).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/{user_id}/Items/{item_id}",
+    tag = "Items",
+    summary = "Get an item",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = BaseItemDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_item_for_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -406,12 +523,31 @@ async fn get_item_for_user(
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct DeleteItemQuery {
     /// jellyfin-rust's own: take the item out of the library and leave its files on disk.
     #[serde(default, alias = "keepFiles", rename = "KeepFiles")]
     keep_files: bool,
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Items/{item_id}",
+    tag = "Items",
+    summary = "Delete an item and its files",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+        DeleteItemQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn delete_item(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -435,6 +571,21 @@ async fn delete_item(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/Latest",
+    tag = "Items",
+    summary = "Latest items",
+    params(
+        LatestQueryParams,
+    ),
+    responses(
+        (status = 200, description = "Success", body = Vec<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn latest_items(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -451,6 +602,21 @@ async fn latest_items(
     Ok(Json(items))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Users/{user_id}/Items/Latest",
+    tag = "Items",
+    summary = "Latest items",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        LatestQueryParams,
+    ),
+    responses(
+        (status = 200, description = "Success", body = Vec<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn latest_items_for_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -460,6 +626,17 @@ async fn latest_items_for_user(
     latest_items(auth, State(state), Query(params)).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/Counts",
+    tag = "Items",
+    summary = "Count items by type",
+    responses(
+        (status = 200, description = "Success", body = ItemCountsDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn item_counts(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -476,6 +653,17 @@ async fn item_counts(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/Filters",
+    tag = "Items",
+    summary = "List the filter values for items",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn item_filters(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -494,6 +682,36 @@ async fn item_filters(
     })))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Items/Filters2",
+    tag = "Items",
+    summary = "List the filter values for items",
+    description = "Same as `GET /Items/Filters`.",
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn item_filters_doc_alias_1() {}
+
+
+#[utoipa::path(
+    get,
+    path = "/Search/Hints",
+    tag = "Items",
+    summary = "Search",
+    params(
+        SearchHintsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn search_hints(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -524,6 +742,17 @@ async fn search_hints(
     Ok(Json(json!({ "SearchHints": hints, "TotalRecordCount": total })))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Genres",
+    tag = "Filters",
+    summary = "List genres",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<serde_json::Value>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_genres(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -545,6 +774,33 @@ async fn list_genres(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/MusicGenres",
+    tag = "Filters",
+    summary = "List music genres",
+    description = "Same as `GET /Genres`.",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<serde_json::Value>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn list_genres_doc_alias_1() {}
+
+
+#[utoipa::path(
+    get,
+    path = "/Studios",
+    tag = "Filters",
+    summary = "List studios",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<serde_json::Value>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_studios(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -566,6 +822,17 @@ async fn list_studios(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Years",
+    tag = "Filters",
+    summary = "List years",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<serde_json::Value>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_years(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -584,6 +851,18 @@ async fn list_years(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Artists",
+    tag = "Filters",
+    summary = "List artists",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_artists(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -604,8 +883,26 @@ async fn list_artists(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Artists/AlbumArtists",
+    tag = "Filters",
+    summary = "List album artists",
+    description = "Same as `GET /Artists`.",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn list_artists_doc_alias_1() {}
+
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct SetMediaSegmentInput {
     #[serde(rename = "Type", alias = "type", alias = "segmentType")]
     segment_type: Value,
@@ -628,6 +925,20 @@ fn include_segment_types(query: &[(String, String)]) -> Option<Vec<&'static str>
     found
 }
 
+#[utoipa::path(
+    get,
+    path = "/MediaSegments/{item_id}",
+    tag = "MediaSegments",
+    summary = "Get an item's media segments",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<MediaSegmentDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn media_segments(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -652,6 +963,22 @@ async fn media_segments(
 }
 
 /// Replaces the segments set through this endpoint (those from providers and imports stay).
+#[utoipa::path(
+    post,
+    path = "/MediaSegments/{item_id}",
+    tag = "MediaSegments",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    request_body = Vec<SetMediaSegmentInput>,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn set_media_segments(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -698,6 +1025,21 @@ async fn set_media_segments(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/Audio/{item_id}/Lyrics",
+    tag = "Items",
+    summary = "Get an item's lyrics",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = jf_metadata::LyricDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn item_lyrics(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -718,6 +1060,18 @@ async fn item_lyrics(
     Ok(Json(parse_lrc_str(&content)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Playlists",
+    tag = "Playlists",
+    summary = "Create a playlist",
+    request_body = CreatePlaylistBody,
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn create_playlist(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -730,6 +1084,22 @@ async fn create_playlist(
     Ok(Json(json!({ "Id": pl.id })))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Playlists/{playlist_id}/Items",
+    tag = "Playlists",
+    summary = "List a playlist's items",
+    params(
+        ("playlist_id" = String, Path, description = "Playlist id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_playlist_items(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -754,6 +1124,23 @@ async fn get_playlist_items(
     }))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Playlists/{playlist_id}/Items",
+    tag = "Playlists",
+    summary = "Add items to a playlist",
+    params(
+        ("playlist_id" = String, Path, description = "Playlist id"),
+        IdsQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn add_playlist_items(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -778,6 +1165,21 @@ async fn add_playlist_items(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Collections",
+    tag = "Collections",
+    summary = "Create a collection",
+    params(
+        CreateCollectionQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = serde_json::Value),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn create_collection(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -793,6 +1195,23 @@ async fn create_collection(
     Ok(Json(json!({ "Id": col.id })))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Collections/{collection_id}/Items",
+    tag = "Collections",
+    summary = "Add items to a collection",
+    params(
+        ("collection_id" = String, Path, description = "Collection id"),
+        IdsQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn add_collection_items(
     auth: AuthUser,
     State(state): State<AppState>,

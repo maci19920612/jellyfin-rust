@@ -20,6 +20,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct EpisodesQuery {
     #[serde(alias = "SeasonId")]
     season_id: Option<String>,
@@ -37,6 +39,8 @@ struct EpisodesQuery {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct SeasonsQuery {
     #[serde(alias = "IsMissing")]
     is_missing: Option<bool>,
@@ -44,6 +48,22 @@ struct SeasonsQuery {
     location_types: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/Shows/{series_id}/Seasons",
+    tag = "TvShows",
+    summary = "List a series' seasons",
+    params(
+        ("series_id" = String, Path, description = "Series id"),
+        SeasonsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_seasons(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -71,6 +91,22 @@ async fn get_seasons(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Shows/{series_id}/Episodes",
+    tag = "TvShows",
+    summary = "List a series' episodes",
+    params(
+        ("series_id" = String, Path, description = "Series id"),
+        EpisodesQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_episodes(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -109,6 +145,18 @@ async fn get_episodes(
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Shows/NextUp",
+    tag = "TvShows",
+    summary = "Next episodes to watch",
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn next_up(
     auth: AuthUser,
     State(state): State<AppState>,

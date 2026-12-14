@@ -23,7 +23,7 @@ use crate::state::AppState;
 use crate::{syncplay, ws};
 
 pub fn router() -> Router<AppState> {
-    Router::new()
+    let router = Router::new()
         .merge(system::routes())
         .merge(startup::routes())
         .merge(users::routes())
@@ -42,5 +42,9 @@ pub fn router() -> Router<AppState> {
         .merge(livetv::routes())
         .merge(dlna::routes())
         .merge(plugins::routes())
-        .merge(trickplay::routes())
+        .merge(trickplay::routes());
+    // The Swagger UI and the OpenAPI spec are served by debug builds only.
+    #[cfg(debug_assertions)]
+    let router = router.merge(crate::openapi::routes());
+    router
 }

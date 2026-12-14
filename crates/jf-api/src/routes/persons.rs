@@ -19,6 +19,8 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct PersonsQuery {
     #[serde(alias = "SearchTerm")]
     search_term: Option<String>,
@@ -29,6 +31,19 @@ struct PersonsQuery {
 }
 
 /// People who appear in an item the user may see.
+#[utoipa::path(
+    get,
+    path = "/Persons",
+    tag = "Filters",
+    params(
+        PersonsQuery,
+    ),
+    responses(
+        (status = 200, description = "Success", body = QueryResult<BaseItemDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_persons(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -45,6 +60,21 @@ async fn list_persons(
     Ok(Json(QueryResult { items, total_record_count: total, start_index: start }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/Persons/{name}",
+    tag = "Filters",
+    summary = "Get a person by name",
+    params(
+        ("name" = String, Path, description = "Person name"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = BaseItemDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn get_person_by_name(
     auth: AuthUser,
     State(state): State<AppState>,

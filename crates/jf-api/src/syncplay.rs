@@ -17,6 +17,7 @@ use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 pub struct SyncPlayGroupDto {
     pub group_id: String,
     pub group_name: String,
@@ -230,6 +231,7 @@ async fn notify_group(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct NewGroupBody {
     #[serde(alias = "groupName")]
     group_name: Option<String>,
@@ -237,6 +239,7 @@ struct NewGroupBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct JoinGroupBody {
     #[serde(alias = "groupId")]
     group_id: String,
@@ -244,6 +247,7 @@ struct JoinGroupBody {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct SeekBody {
     #[serde(alias = "positionTicks")]
     position_ticks: i64,
@@ -251,6 +255,7 @@ struct SeekBody {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct SetQueueBody {
     #[serde(default, alias = "playingQueue")]
     playing_queue: Vec<String>,
@@ -260,10 +265,33 @@ struct SetQueueBody {
     start_position_ticks: i64,
 }
 
+#[utoipa::path(
+    get,
+    path = "/SyncPlay/List",
+    tag = "SyncPlay",
+    summary = "List SyncPlay groups",
+    responses(
+        (status = 200, description = "Success", body = Vec<SyncPlayGroupDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_groups(auth: AuthUser, State(state): State<AppState>) -> Json<Vec<SyncPlayGroupDto>> {
     Json(state.syncplay.list_groups(&auth.user.id).await)
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/New",
+    tag = "SyncPlay",
+    summary = "Create a SyncPlay group",
+    request_body = NewGroupBody,
+    responses(
+        (status = 200, description = "Success", body = SyncPlayGroupDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn new_group(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -299,6 +327,19 @@ async fn notify_left(state: &AppState, auth: &AuthUser, left: Option<&str>) {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/Join",
+    tag = "SyncPlay",
+    summary = "Join a SyncPlay group",
+    request_body = JoinGroupBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn join_group(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -324,6 +365,17 @@ async fn join_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/Leave",
+    tag = "SyncPlay",
+    summary = "Leave the SyncPlay group",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn leave_group(auth: AuthUser, State(state): State<AppState>) -> StatusCode {
     if let Some(gid) = state.syncplay.leave_group(&auth.user.id, &auth.user.name).await {
         notify_group(
@@ -337,6 +389,18 @@ async fn leave_group(auth: AuthUser, State(state): State<AppState>) -> StatusCod
     StatusCode::NO_CONTENT
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/Pause",
+    tag = "SyncPlay",
+    summary = "Pause the SyncPlay group",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn pause_group(auth: AuthUser, State(state): State<AppState>) -> Result<StatusCode, ApiError> {
     let group = state
         .syncplay
@@ -353,6 +417,18 @@ async fn pause_group(auth: AuthUser, State(state): State<AppState>) -> Result<St
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/Unpause",
+    tag = "SyncPlay",
+    summary = "Resume the SyncPlay group",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn unpause_group(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -372,6 +448,19 @@ async fn unpause_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/Seek",
+    tag = "SyncPlay",
+    summary = "Seek the SyncPlay group",
+    request_body = SeekBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn seek_group(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -392,6 +481,19 @@ async fn seek_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/SetNewQueue",
+    tag = "SyncPlay",
+    summary = "Set the SyncPlay queue",
+    request_body = SetQueueBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn set_queue(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -417,9 +519,36 @@ async fn set_queue(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/Ping",
+    tag = "SyncPlay",
+    summary = "SyncPlay ping (ignored)",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn ping_noop(_auth: AuthUser) -> StatusCode {
     StatusCode::NO_CONTENT
 }
+
+#[utoipa::path(
+    post,
+    path = "/SyncPlay/Ready",
+    tag = "SyncPlay",
+    summary = "SyncPlay ready (ignored)",
+    description = "Same as `POST /SyncPlay/Ping`.",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn ping_noop_doc_alias_1() {}
+
 
 #[cfg(test)]
 mod tests {

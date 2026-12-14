@@ -105,6 +105,17 @@ pub fn routes() -> Router<AppState> {
         .route("/embywebsocket", get(ws_handler))
 }
 
+#[utoipa::path(
+    get,
+    path = "/socket",
+    tag = "WebSocket",
+    summary = "Open the WebSocket",
+    responses(
+        (status = 101, description = "Switched to the WebSocket protocol"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn ws_handler(
     ws: WebSocketUpgrade,
     auth: AuthUser,
@@ -114,6 +125,22 @@ async fn ws_handler(
     let user_name = auth.user.name.clone();
     ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, user_name))
 }
+
+#[utoipa::path(
+    get,
+    path = "/embywebsocket",
+    tag = "WebSocket",
+    summary = "Open the WebSocket (Emby path)",
+    description = "Same as `GET /socket`.",
+    responses(
+        (status = 101, description = "Switched to the WebSocket protocol"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn ws_handler_doc_alias_1() {}
+
 
 /// Forwards hub events addressed to `user_id`, plus direct replies, to `sink`. A client that
 /// falls behind the broadcast channel misses the skipped messages but keeps receiving.

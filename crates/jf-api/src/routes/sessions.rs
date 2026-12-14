@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct PlaybackReportBody {
     #[serde(alias = "itemId")]
     item_id: Option<String>,
@@ -49,6 +50,18 @@ struct PlaybackReportBody {
     play_session_id: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/Sessions",
+    tag = "Sessions",
+    summary = "List sessions",
+    responses(
+        (status = 200, description = "Success", body = Vec<SessionInfoDto>),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn list_sessions(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -67,9 +80,36 @@ async fn list_sessions(
     Ok(Json(dtos))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Sessions/Capabilities",
+    tag = "Sessions",
+    summary = "Report client capabilities (ignored)",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn capabilities_noop(_auth: AuthUser) -> StatusCode {
     StatusCode::NO_CONTENT
 }
+
+#[utoipa::path(
+    post,
+    path = "/Sessions/Capabilities/Full",
+    tag = "Sessions",
+    summary = "Report client capabilities (ignored)",
+    description = "Same as `POST /Sessions/Capabilities`.",
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
+#[allow(dead_code)]
+fn capabilities_noop_doc_alias_1() {}
+
 
 /// What a playback report's `ItemId` allows us to record. Every case answers 204,
 /// so a report doesn't reveal whether a hidden item exists.
@@ -114,6 +154,19 @@ async fn classify_report(
     Ok(Reported::Other(id.to_string()))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Sessions/Playing",
+    tag = "Sessions",
+    summary = "Report that playback started",
+    request_body = PlaybackReportBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn report_playing_start(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -140,6 +193,19 @@ async fn report_playing_start(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Sessions/Playing/Progress",
+    tag = "Sessions",
+    summary = "Report playback progress",
+    request_body = PlaybackReportBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn report_playing_progress(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -177,6 +243,19 @@ async fn report_playing_progress(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/Sessions/Playing/Stopped",
+    tag = "Sessions",
+    summary = "Report that playback stopped",
+    request_body = PlaybackReportBody,
+    responses(
+        (status = 204, description = "Success"),
+        (status = 401, description = "Not signed in"),
+        (status = 403, description = "Not allowed"),
+    ),
+    security(("token" = [])),
+)]
 async fn report_playing_stopped(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -207,6 +286,21 @@ async fn report_playing_stopped(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/UserPlayedItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Mark an item played",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn mark_played(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -217,6 +311,21 @@ async fn mark_played(
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/UserPlayedItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Mark an item unplayed",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn mark_unplayed(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -227,6 +336,21 @@ async fn mark_unplayed(
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Users/{user_id}/PlayedItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Mark an item played",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn mark_played_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -235,6 +359,21 @@ async fn mark_played_user(
     mark_played(auth, State(state), Path(item_id)).await
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Users/{user_id}/PlayedItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Mark an item unplayed",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn mark_unplayed_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -243,6 +382,21 @@ async fn mark_unplayed_user(
     mark_unplayed(auth, State(state), Path(item_id)).await
 }
 
+#[utoipa::path(
+    post,
+    path = "/UserFavoriteItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Mark an item as a favorite",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn mark_favorite(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -256,6 +410,21 @@ async fn mark_favorite(
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/UserFavoriteItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Remove an item from favorites",
+    params(
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
 async fn unmark_favorite(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -269,6 +438,21 @@ async fn unmark_favorite(
     Ok(Json(UserItemDataDto::from_row(&ud)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/Users/{user_id}/FavoriteItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Mark an item as a favorite",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn mark_favorite_user(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -277,6 +461,21 @@ async fn mark_favorite_user(
     mark_favorite(auth, State(state), Path(item_id)).await
 }
 
+#[utoipa::path(
+    delete,
+    path = "/Users/{user_id}/FavoriteItems/{item_id}",
+    tag = "UserLibrary",
+    summary = "Remove an item from favorites",
+    params(
+        ("user_id" = String, Path, description = "User id"),
+        ("item_id" = String, Path, description = "Item id"),
+    ),
+    responses(
+        (status = 200, description = "Success", body = UserItemDataDto),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn unmark_favorite_user(
     auth: AuthUser,
     State(state): State<AppState>,

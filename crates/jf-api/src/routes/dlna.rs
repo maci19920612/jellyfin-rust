@@ -33,6 +33,7 @@ pub fn routes() -> Router<AppState> {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
 struct DeviceProfileInfoDto {
     id: String,
     name: String,
@@ -40,6 +41,17 @@ struct DeviceProfileInfoDto {
     profile_type: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/Dlna/ProfileInfos",
+    tag = "Dlna",
+    summary = "List DLNA profiles",
+    responses(
+        (status = 200, description = "Success", body = Vec<DeviceProfileInfoDto>),
+        (status = 401, description = "Not signed in"),
+    ),
+    security(("token" = [])),
+)]
 async fn profile_infos(_auth: AuthUser) -> Json<Vec<DeviceProfileInfoDto>> {
     Json(vec![DeviceProfileInfoDto {
         id: "default-dlna".to_string(),
@@ -84,6 +96,18 @@ async fn ensure_dlna_server_id(state: &AppState, server_id: &str) -> Result<Stri
     Ok(xml_escape(server_id))
 }
 
+#[utoipa::path(
+    get,
+    path = "/dlna/{server_id}/description.xml",
+    tag = "Dlna",
+    summary = "DLNA device description",
+    params(
+        ("server_id" = String, Path, description = "Server id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "text/xml"),
+    ),
+)]
 async fn device_description(
     State(state): State<AppState>,
     Path(server_id): Path<String>,
@@ -129,6 +153,18 @@ async fn device_description(
         .into_response())
 }
 
+#[utoipa::path(
+    get,
+    path = "/dlna/{server_id}/contentdirectory/contentdirectory.xml",
+    tag = "Dlna",
+    summary = "DLNA ContentDirectory service description",
+    params(
+        ("server_id" = String, Path, description = "Server id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "text/xml"),
+    ),
+)]
 async fn content_directory_scpd(
     State(state): State<AppState>,
     Path(server_id): Path<String>,
@@ -150,6 +186,18 @@ async fn content_directory_scpd(
         .into_response())
 }
 
+#[utoipa::path(
+    post,
+    path = "/dlna/{server_id}/contentdirectory/control",
+    tag = "Dlna",
+    summary = "DLNA ContentDirectory SOAP control",
+    params(
+        ("server_id" = String, Path, description = "Server id"),
+    ),
+    responses(
+        (status = 200, description = "Success", content_type = "text/xml"),
+    ),
+)]
 async fn content_directory_control(
     State(state): State<AppState>,
     Path(server_id): Path<String>,

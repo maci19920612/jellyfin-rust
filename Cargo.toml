@@ -53,6 +53,8 @@ tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+utoipa = { version = "6", features = ["axum_extras", "uuid", "chrono", "preserve_order"] }
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 walkdir = "2"
 
 jf-model = { path = "crates/jf-model" }
