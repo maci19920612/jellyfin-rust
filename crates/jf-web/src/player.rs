@@ -338,8 +338,8 @@ fn needs_remux_with(
         return false;
     }
     // The probe names WebM files "matroska" too. As upstream, a file is WebM only when every
-    // stream is VP8/VP9/AV1 video or Opus/Vorbis audio, with no subtitles or other streams.
-    let webm_streams = streams.iter().all(|s| {
+    // stream is VP8/VP9/AV1 video or Opus/Vorbis audio, with no subtitles or other streams (a sidecar file is no stream of it).
+    let webm_streams = streams.iter().filter(|s| !s.is_external).all(|s| {
         let codec = s.codec.as_deref().unwrap_or("").to_ascii_lowercase();
         match s.stream_type.as_str() {
             "Video" => matches!(codec.as_str(), "vp8" | "vp9" | "av1"),
@@ -3533,6 +3533,10 @@ mod tests {
         let mut subbed = vp9_opus.clone();
         subbed.push(stream_of("Subtitle", "subrip", false));
         assert!(needs_remux_with(&item, &subbed, false, &webm_only));
+        // A sidecar subtitle is no stream of the file.
+        let mut sidecar = vp9_opus.clone();
+        sidecar.push(MediaStreamDto { is_external: true, ..stream_of("Subtitle", "srt", false) });
+        assert!(!needs_remux_with(&item, &sidecar, false, &webm_only));
     }
 
     #[test]
