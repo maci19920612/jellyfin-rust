@@ -70,6 +70,9 @@ pub enum SessionDenied {
     OtherUser,
 }
 
+/// The audio bitrate of a transcode that is not asked for another.
+pub const DEFAULT_AUDIO_BITRATE: u32 = 192_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HlsParams {
     pub video_bitrate: u32,
@@ -88,7 +91,7 @@ impl Default for HlsParams {
     fn default() -> Self {
         Self {
             video_bitrate: 4_000_000,
-            audio_bitrate: 192_000,
+            audio_bitrate: DEFAULT_AUDIO_BITRATE,
             max_width: None,
             max_height: Some(1080),
             hwaccel: HwAccel::None,
@@ -1963,7 +1966,7 @@ pub(crate) fn run_fmp4_stream_sync(
     };
 
     let mut audio_tx = match &audio_info {
-        Some((_, _, params)) => Some(AudioTranscoder::new(params.clone(), 192_000)?),
+        Some((_, _, params)) => Some(AudioTranscoder::new(params.clone(), DEFAULT_AUDIO_BITRATE as usize)?),
         None => None,
     };
 

@@ -68,6 +68,8 @@ pub struct PlaybackRequest {
     pub max_streaming_bitrate: Option<i64>,
     pub audio_stream_index: Option<i32>,
     pub start_time_ticks: Option<i64>,
+    pub allow_video_stream_copy: Option<bool>,
+    pub allow_audio_stream_copy: Option<bool>,
 }
 
 /// Lower-cases every object key, recursively.
@@ -99,6 +101,8 @@ impl PlaybackRequest {
             req.max_streaming_bitrate = map.get("maxstreamingbitrate").and_then(Value::as_i64);
             req.audio_stream_index = map.get("audiostreamindex").and_then(Value::as_i64).map(|i| i as i32);
             req.start_time_ticks = map.get("starttimeticks").and_then(Value::as_i64);
+            req.allow_video_stream_copy = map.get("allowvideostreamcopy").and_then(Value::as_bool);
+            req.allow_audio_stream_copy = map.get("allowaudiostreamcopy").and_then(Value::as_bool);
         }
         for (k, v) in query {
             match k.to_ascii_lowercase().as_str() {
@@ -107,6 +111,8 @@ impl PlaybackRequest {
                 "maxstreamingbitrate" => req.max_streaming_bitrate = v.parse().ok().or(req.max_streaming_bitrate),
                 "audiostreamindex" => req.audio_stream_index = v.parse().ok().or(req.audio_stream_index),
                 "starttimeticks" => req.start_time_ticks = v.parse().ok().or(req.start_time_ticks),
+                "allowvideostreamcopy" => req.allow_video_stream_copy = parse_bool(v).or(req.allow_video_stream_copy),
+                "allowaudiostreamcopy" => req.allow_audio_stream_copy = parse_bool(v).or(req.allow_audio_stream_copy),
                 _ => {}
             }
         }

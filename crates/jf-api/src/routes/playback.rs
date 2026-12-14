@@ -11,6 +11,7 @@ use jf_auth::stream_token::{StreamScope, ITEM_TOKEN_TTL};
 use jf_db::UserRow;
 use jf_db::new_id;
 use jf_media::{
+    DEFAULT_AUDIO_BITRATE,
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
     extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
     shift_vtt_timestamps, HlsParams, SessionDenied, SessionRequester, TranscodeError,
@@ -72,6 +73,13 @@ struct HlsQuery {
     audio_stream_index: Option<usize>,
     #[serde(default, alias = "AllowHevc")]
     allow_hevc: bool,
+    /// `false` forces the video to be re-encoded rather than copied (the client's retry after a
+    /// playback error). Audio is always re-encoded in an HLS transcode, so its flag changes
+    /// nothing here but is handed on all the same.
+    #[serde(alias = "AllowVideoStreamCopy")]
+    allow_video_stream_copy: Option<bool>,
+    #[serde(alias = "AllowAudioStreamCopy")]
+    allow_audio_stream_copy: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -165,11 +173,17 @@ async fn playback_info(
                 if let Some(i) = request.audio_stream_index {
                     url.push_str(&format!("&AudioStreamIndex={i}"));
                 }
+                if request.allow_video_stream_copy == Some(false) {
+                    url.push_str("&allowVideoStreamCopy=false");
+                }
+                if request.allow_audio_stream_copy == Some(false) {
+                    url.push_str("&allowAudioStreamCopy=false");
+                }
                 // No StartTimeTicks: an HLS playlist starts at 0 and the player seeks itself.
                 if let Some(limit) = can.over_bitrate_limit {
                     // The HLS transcode encodes its audio at the default output bitrate,
                     // whatever the source's was.
-                    url.push_str(&format!("&VideoBitrate={}", (limit - OUTPUT_AUDIO_BITRATE).max(150_000)));
+                    url.push_str(&format!("&VideoBitrate={}", (limit - i64::from(DEFAULT_AUDIO_BITRATE)).max(150_000)));
                 }
             }
         }
@@ -181,8 +195,11 @@ async fn playback_info(
     }))
 }
 
-/// The audio bitrate of an HLS transcode when the request names none (see `hls_file`).
-const OUTPUT_AUDIO_BITRATE: i64 = 192_000;
+/// Whether an HLS transcode re-encodes the video even if it could copy it: when a bitrate is
+/// asked for, or the client says it may not copy (`allowVideoStreamCopy=false`).
+fn force_video_transcode(video_bitrate: Option<u32>, allow_video_stream_copy: Option<bool>) -> bool {
+    video_bitrate.is_some() || allow_video_stream_copy == Some(false)
+}
 
 #[derive(Debug, Default, Deserialize)]
 struct BitrateTestQuery {
@@ -386,6 +403,12 @@ async fn hls_master_playlist(
     if let Some(ai) = q.audio_stream_index {
         query_parts.push(format!("audioStreamIndex={ai}"));
     }
+    if q.allow_video_stream_copy == Some(false) {
+        query_parts.push("allowVideoStreamCopy=false".to_string());
+    }
+    if q.allow_audio_stream_copy == Some(false) {
+        query_parts.push("allowAudioStreamCopy=false".to_string());
+    }
     let streams = item.media_streams();
     let video_stream = streams.iter().find(|s| s.stream_type == "Video");
     let has_audio = streams.iter().any(|s| s.stream_type == "Audio");
@@ -469,7 +492,7 @@ async fn hls_file(
         let input_path = state.resolve_media_file(&input_path)?;
         let params = HlsParams {
             video_bitrate: q.video_bitrate.unwrap_or(4_000_000).clamp(150_000, 40_000_000),
-            audio_bitrate: q.audio_bitrate.unwrap_or(192_000).clamp(64_000, 512_000),
+            audio_bitrate: q.audio_bitrate.unwrap_or(DEFAULT_AUDIO_BITRATE).clamp(64_000, 512_000),
             max_width: q.max_width.map(|w| w.clamp(160, 3840)),
             max_height: q.max_height.map(|h| h.clamp(144, 2160)),
             hwaccel: state.transcode.default_hwaccel(),
@@ -478,7 +501,7 @@ async fn hls_file(
                 .start_time_ticks
                 .map(|t| (t.max(0) as f64) / 10_000_000.0),
             audio_stream_index: q.audio_stream_index,
-            force_video_transcode: q.video_bitrate.is_some(),
+            force_video_transcode: force_video_transcode(q.video_bitrate, q.allow_video_stream_copy),
         };
         state
             .transcode
@@ -812,7 +835,15 @@ async fn stream_audio_ext(
 
 #[cfg(test)]
 mod playlist_tests {
-    use super::sanitize_worker_playlist;
+    use super::{force_video_transcode, sanitize_worker_playlist};
+
+    #[test]
+    fn stream_copy_flags_and_bitrate_force_a_video_transcode() {
+        assert!(!force_video_transcode(None, None));
+        assert!(!force_video_transcode(None, Some(true)));
+        assert!(force_video_transcode(None, Some(false)));
+        assert!(force_video_transcode(Some(2_000_000), None));
+    }
 
     const NORMAL: &str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n\
         #EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4.000000,\nseg_00000.ts\n\
