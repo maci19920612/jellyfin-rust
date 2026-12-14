@@ -1802,14 +1802,14 @@ fn item_detail_view(props: &ItemDetailProps) -> Html {
                     not_found.set(true);
                 }
                 if let Ok(fetched) = fetched {
-                    let first_audio = fetched
+                    let default_audio = fetched
                         .media_streams
                         .iter()
                         .filter(|s| s.stream_type == "Audio")
                         .find(|s| s.is_default)
                         .or_else(|| fetched.media_streams.iter().find(|s| s.stream_type == "Audio"))
                         .map(|s| s.index);
-                    selected_audio.set(first_audio);
+                    selected_audio.set(default_audio);
                     let prefs = api::load_subtitle_prefs();
                     selected_sub.set(api::select_default_subtitle(&fetched.media_streams, &prefs));
 
