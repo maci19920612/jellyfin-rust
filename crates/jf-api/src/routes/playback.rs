@@ -41,6 +41,7 @@ pub fn routes() -> Router<AppState> {
             "/Videos/{item_id}/hls/{play_session_id}/{filename}",
             get(hls_file),
         )
+        .route("/Playback/BitrateTest", get(bitrate_test))
         .route("/Videos/ActiveEncodings", delete(stop_active_encoding))
         .route("/Videos/TranscodeLimits", get(transcode_limits))
         .route(
@@ -149,17 +150,29 @@ async fn playback_info(
                 is_audio: item.item_type == "Audio",
                 streams: &streams,
                 bitrate,
+                can_transcode: s.supports_transcoding,
             };
             let can = evaluate(&source, &request);
             s.supports_direct_play = can.direct_play;
             s.supports_direct_stream = can.direct_stream;
             if let Some(url) = s.transcoding_url.as_mut() {
-                url.push_str(&format!("&PlaySessionId={play_session_id}"));
+                // The player fetches the URL as it is, so it carries a token for this item
+                // that lasts the whole item (never the session token).
+                let runtime = Duration::from_secs((item.runtime_ticks.unwrap_or(0).max(0) / 10_000_000) as u64);
+                let ttl = ITEM_TOKEN_TTL.max(runtime + Duration::from_secs(1_800));
+                let token = item_stream_token(&state, &auth.user.id, item.id.clone(), ttl);
+                url.push_str(&format!("&PlaySessionId={play_session_id}&stream_token={token}"));
                 if let Some(i) = request.audio_stream_index {
                     url.push_str(&format!("&AudioStreamIndex={i}"));
                 }
-                if let Some(t) = request.start_time_ticks.filter(|t| *t > 0) {
-                    url.push_str(&format!("&StartTimeTicks={t}"));
+                // No StartTimeTicks: an HLS playlist starts at 0 and the player seeks itself.
+                if let Some(limit) = can.over_bitrate_limit {
+                    let audio = streams
+                        .iter()
+                        .filter(|st| st.stream_type == "Audio")
+                        .find_map(|st| st.bit_rate)
+                        .unwrap_or(192_000);
+                    url.push_str(&format!("&VideoBitrate={}", (limit - audio).max(150_000)));
                 }
             }
         }
@@ -169,6 +182,48 @@ async fn playback_info(
         media_sources,
         play_session_id,
     }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BitrateTestQuery {
+    #[serde(alias = "size", alias = "Size")]
+    size: Option<u64>,
+}
+
+/// The most bytes a bitrate test sends, as upstream.
+const MAX_BITRATE_TEST_BYTES: u64 = 100_000_000;
+
+/// `GET /Playback/BitrateTest?Size=n`: n bytes that do not compress, which jellyfin-web times
+/// to pick its maximum streaming bitrate. Without it the client falls back to 1.5 Mbit/s.
+async fn bitrate_test(
+    _auth: AuthUser,
+    Query(q): Query<BitrateTestQuery>,
+) -> Result<Response, ApiError> {
+    let size = q
+        .size
+        .filter(|s| (1..=MAX_BITRATE_TEST_BYTES).contains(s))
+        .ok_or_else(|| ApiError::BadRequest("Size must be 1 to 100000000".to_string()))?;
+    const CHUNK: u64 = 65_536;
+    let mut state = new_id().bytes().fold(0x9E37_79B9_7F4A_7C15_u64, |a, b| a.rotate_left(5) ^ u64::from(b));
+    let chunks = (0..size.div_ceil(CHUNK)).map(move |i| {
+        let len = (size - i * CHUNK).min(CHUNK) as usize;
+        let mut buf = Vec::with_capacity(len);
+        while buf.len() < len {
+            // xorshift64*: cheap noise
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+            buf.extend_from_slice(&word[..word.len().min(len - buf.len())]);
+        }
+        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(buf))
+    });
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, size)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(tokio_stream::iter(chunks)))
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?)
 }
 
 /// A token for fetching the media of an item, or of a Live TV channel, by URL.
