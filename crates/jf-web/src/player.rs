@@ -327,16 +327,63 @@ fn needs_remux_with(
             None => return true,
         }
     }
-    let ty = if codecs.is_empty() {
-        mime.to_string()
-    } else {
-        format!(r#"{mime}; codecs="{}""#, codecs.join(", "))
+    let typed = |mime: &str| {
+        if codecs.is_empty() {
+            mime.to_string()
+        } else {
+            format!(r#"{mime}; codecs="{}""#, codecs.join(", "))
+        }
     };
-    !can_play(&ty)
+    if can_play(&typed(mime)) {
+        return false;
+    }
+    // The probe names WebM files "matroska" too: with what WebM can hold, the browser may know
+    // it as WebM only.
+    let webm_video = video.as_deref().is_none_or(|v| matches!(v, "vp8" | "vp9" | "av1"));
+    let webm_audio = audio.as_deref().is_none_or(|a| matches!(a, "opus" | "vorbis"));
+    let is_matroska = mime == "video/x-matroska";
+    !(is_matroska && webm_video && webm_audio && can_play(&typed("video/webm")))
+}
+
+/// Whether a direct play that failed with MediaError `code` is retried as a remux or transcode:
+/// a decode or unsupported-source error, once per item.
+fn direct_play_fallback(is_direct: bool, code: u16, already_fell_back: bool) -> bool {
+    is_direct && matches!(code, 3 | 4) && !already_fell_back
+}
+
+/// Where the media a token must cover starts: a direct play is the whole file whatever its
+/// resume point, as a seek back can come later.
+fn direct_token_start(is_direct: bool, start_secs: f64) -> f64 {
+    if is_direct { 0.0 } else { start_secs }
+}
+
+/// `can_play(mime)` answered from `cache` when asked before.
+fn memoized_can_play(
+    cache: &std::cell::RefCell<std::collections::HashMap<String, bool>>,
+    mime: &str,
+    can_play: &dyn Fn(&str) -> bool,
+) -> bool {
+    if let Some(known) = cache.borrow().get(mime) {
+        return *known;
+    }
+    let answer = can_play(mime);
+    cache.borrow_mut().insert(mime.to_string(), answer);
+    answer
+}
+
+thread_local! {
+    static CAN_PLAY_CACHE: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The browser's `canPlayType` answer, asked once per MIME type (it needs a new element, and the
+/// player decides on every render).
+fn browser_can_play_type(mime: &str) -> bool {
+    CAN_PLAY_CACHE.with(|cache| memoized_can_play(cache, mime, &ask_browser_can_play_type))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn browser_can_play_type(mime: &str) -> bool {
+fn ask_browser_can_play_type(mime: &str) -> bool {
     use wasm_bindgen::JsCast;
     gloo_utils::document()
         .create_element("video")
@@ -347,7 +394,7 @@ fn browser_can_play_type(mime: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn browser_can_play_type(_mime: &str) -> bool {
+fn ask_browser_can_play_type(_mime: &str) -> bool {
     false
 }
 
@@ -846,6 +893,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
         )
     });
     let quality = use_state(|| QualityPreset::Auto);
+    // Set once a direct play failed to decode: the item is then remuxed or transcoded.
+    let direct_play_failed = use_state(|| false);
     let aspect = use_state(|| AspectRatio::Auto);
     let repeat_mode = use_state(|| RepeatMode::None);
     let show_sub_offset = use_state(|| false);
@@ -944,7 +993,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let audio_switched = audio_idx.is_some() && *audio_idx != default_audio_idx;
     let is_direct = !needs_remux_for_platform(&props.item, &streams, use_native_hls)
         && *quality == QualityPreset::Auto
-        && !audio_switched;
+        && !audio_switched
+        && !*direct_play_failed;
 
     // Focus root on mount for keyboard shortcuts & abort active video HTTP stream on unmount
     {
@@ -1078,7 +1128,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let wanted_url = wanted_url.clone();
         let playback_error = playback_error.clone();
         let is_buffering = is_buffering.clone();
-        let need = stream_token_need(is_direct, use_native_hls, *duration_secs, *base_offset);
+        let need = stream_token_need(
+            is_direct,
+            use_native_hls,
+            *duration_secs,
+            direct_token_start(is_direct, *base_offset),
+        );
         use_effect_with(for_url.clone(), move |for_url| {
             let for_url = for_url.clone();
             *wanted_url.borrow_mut() = for_url.clone();
@@ -2237,8 +2292,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     // The user's pause, not the element's: an element that has not started
                     // yet is paused too.
                     let user_paused = *is_paused;
+                    let direct_play_failed = direct_play_failed.clone();
+                    let direct_play_failed_before = *direct_play_failed;
                     move |_| {
                         let error = video_ref.cast::<HtmlVideoElement>().and_then(|v| v.error());
+                        if error
+                            .as_ref()
+                            .is_some_and(|e| direct_play_fallback(is_direct, e.code(), direct_play_failed_before))
+                        {
+                            // The browser accepted the file but cannot play it: remux or
+                            // transcode it from here instead of showing an error.
+                            direct_play_failed.set(true);
+                            restart_at.emit(position);
+                            return;
+                        }
                         let restartable = error
                             .as_ref()
                             .is_some_and(|e| is_restartable_stream_error(e.code(), is_direct));
@@ -3439,6 +3506,56 @@ mod tests {
         assert!(!needs_remux_with(&item("mp4"), &two, false, &chrome_can_play));
         // Safari/iOS never ask: MKV stays remuxed there.
         assert!(needs_remux_with(&item("mkv"), &h264_aac, true, &|_| true));
+    }
+
+    #[test]
+    fn webm_in_matroska_is_also_asked_as_webm() {
+        let item = BaseItemDto { container: Some("matroska".to_string()), ..Default::default() };
+        let vp9_opus = vec![stream_of("Video", "vp9", true), stream_of("Audio", "opus", true)];
+        // A browser that knows WebM but not Matroska plays it directly.
+        let webm_only = |t: &str| t.starts_with("video/webm");
+        assert!(!needs_remux_with(&item, &vp9_opus, false, &webm_only));
+        // The WebM question is not asked for what WebM cannot hold.
+        let h264_aac = vec![stream_of("Video", "h264", true), stream_of("Audio", "aac", true)];
+        assert!(needs_remux_with(&item, &h264_aac, false, &webm_only));
+        let vp9_aac = vec![stream_of("Video", "vp9", true), stream_of("Audio", "aac", true)];
+        assert!(needs_remux_with(&item, &vp9_aac, false, &webm_only));
+    }
+
+    #[test]
+    fn direct_play_falls_back_to_a_transcode_once() {
+        // Decode (3) and unsupported (4) errors of a direct play; not network (2) or aborts (1).
+        assert!(direct_play_fallback(true, 3, false));
+        assert!(direct_play_fallback(true, 4, false));
+        assert!(!direct_play_fallback(true, 2, false));
+        assert!(!direct_play_fallback(true, 1, false));
+        // Only once, and only for direct play.
+        assert!(!direct_play_fallback(true, 3, true));
+        assert!(!direct_play_fallback(false, 3, false));
+    }
+
+    #[test]
+    fn direct_play_tokens_cover_the_whole_file() {
+        use api::TokenNeed;
+        let covering = TokenNeed::Covering { remaining_secs: 7200.0 };
+        // A seek back to the start must not outlive the token, wherever playback resumed.
+        assert_eq!(stream_token_need(true, false, 7200.0, 0.0), covering);
+        assert_eq!(direct_token_start(true, 2700.0), 0.0);
+        assert_eq!(direct_token_start(false, 2700.0), 2700.0);
+    }
+
+    #[test]
+    fn can_play_answers_are_asked_once() {
+        let asked = std::cell::Cell::new(0);
+        let cache = std::cell::RefCell::new(std::collections::HashMap::new());
+        let ask = |_: &str| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert!(memoized_can_play(&cache, "video/mp4", &ask));
+        assert!(memoized_can_play(&cache, "video/mp4", &ask));
+        assert!(memoized_can_play(&cache, "video/webm", &ask));
+        assert_eq!(asked.get(), 2);
     }
 
     #[test]
