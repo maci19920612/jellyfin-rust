@@ -289,3 +289,22 @@ async fn stream_copy_flags_reach_the_transcoding_url() {
     let variant = master.lines().find(|l| l.contains("main.m3u8")).unwrap();
     assert!(variant.contains("allowVideoStreamCopy=false") && variant.contains("allowAudioStreamCopy=false"), "{variant}");
 }
+
+#[tokio::test]
+async fn disallowed_video_stream_copy_is_no_direct_stream() {
+    let h = TestHarness::new("pbi_no_copy").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    movie(&h, MP4, "mov", "h264", &["aac"]).await;
+    let body = json!({
+        "EnableDirectPlay": false, "AllowVideoStreamCopy": false,
+        "DeviceProfile": chrome()["DeviceProfile"].clone()
+    });
+    let s = info(&h, &token, MP4, "", Some(body.clone())).await;
+    assert_eq!(s["SupportsDirectPlay"], false);
+    assert_eq!(s["SupportsDirectStream"], false);
+    // An audio item cannot be transcoded, so its file stays playable.
+    media(&h, MKV, "Audio", "mp3", None, &["mp3"]).await;
+    let s = info(&h, &token, MKV, "", Some(body)).await;
+    assert_eq!(s["SupportsTranscoding"], false);
+    assert_eq!(s["SupportsDirectStream"], true);
+}
