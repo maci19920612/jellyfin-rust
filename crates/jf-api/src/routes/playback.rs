@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
+use crate::direct_play::{evaluate, source_bitrate, PlaybackRequest, Source};
 use crate::dto::{build_media_source, PlaybackInfoResponseDto, StreamTokenDto};
 use crate::error::ApiError;
 use crate::extractors::{AuthUser, MediaAuth};
@@ -125,8 +126,12 @@ async fn playback_info(
     auth: AuthUser,
     State(state): State<AppState>,
     Path(item_id): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
+    body: axum::body::Bytes,
 ) -> Result<Json<PlaybackInfoResponseDto>, ApiError> {
     let item = state.get_accessible_item(&auth.user, &item_id).await?;
+    let request = PlaybackRequest::parse(&body, &query);
+    let play_session_id = new_id();
 
     let mut media_sources = if item.path.is_some() {
         vec![build_media_source(&item, auth.user.is_admin)]
@@ -135,12 +140,34 @@ async fn playback_info(
     };
     if !media_sources.is_empty() {
         let has_segments = !crate::segments::item_segments(&state, &item).await?.is_empty();
-        media_sources.iter_mut().for_each(|s| s.has_segments = has_segments);
+        let streams = item.media_streams();
+        let bitrate = source_bitrate(&streams, item.size_bytes, item.runtime_ticks);
+        for s in media_sources.iter_mut() {
+            s.has_segments = has_segments;
+            let source = Source {
+                container: item.container.as_deref(),
+                is_audio: item.item_type == "Audio",
+                streams: &streams,
+                bitrate,
+            };
+            let can = evaluate(&source, &request);
+            s.supports_direct_play = can.direct_play;
+            s.supports_direct_stream = can.direct_stream;
+            if let Some(url) = s.transcoding_url.as_mut() {
+                url.push_str(&format!("&PlaySessionId={play_session_id}"));
+                if let Some(i) = request.audio_stream_index {
+                    url.push_str(&format!("&AudioStreamIndex={i}"));
+                }
+                if let Some(t) = request.start_time_ticks.filter(|t| *t > 0) {
+                    url.push_str(&format!("&StartTimeTicks={t}"));
+                }
+            }
+        }
     }
 
     Ok(Json(PlaybackInfoResponseDto {
         media_sources,
-        play_session_id: new_id(),
+        play_session_id,
     }))
 }
 

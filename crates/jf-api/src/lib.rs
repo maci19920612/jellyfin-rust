@@ -1,4 +1,5 @@
 pub mod client_ip;
+pub mod direct_play;
 pub mod dto;
 pub mod error;
 pub mod missing;
