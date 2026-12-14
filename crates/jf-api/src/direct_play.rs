@@ -125,18 +125,28 @@ pub struct Playability {
     pub over_bitrate_limit: Option<i64>,
 }
 
+/// Whether a Matroska file is WebM: as upstream, only when every stream is VP8/VP9/AV1 video or
+/// Opus/Vorbis audio (no subtitles or other streams).
+fn is_webm(streams: &[MediaStreamInfo]) -> bool {
+    streams.iter().all(|s| {
+        let codec = s.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+        match s.stream_type.as_str() {
+            "Video" => matches!(codec.as_str(), "vp8" | "vp9" | "av1"),
+            "Audio" => matches!(codec.as_str(), "opus" | "vorbis"),
+            _ => false,
+        }
+    })
+}
+
 /// The container names a source answers to in a profile. The probe stores FFmpeg's demuxer
 /// name, which is "matroska" for WebM too and "mpegts" for TS.
-fn container_names(c: &str, video: Option<&str>, audio: Option<&str>) -> Vec<String> {
+fn container_names(c: &str, streams: &[MediaStreamInfo]) -> Vec<String> {
     let mut names = Vec::new();
     for name in c.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         match name.as_str() {
             "matroska" => {
                 names.push("mkv".to_string());
-                // WebM is Matroska with VP8/VP9/AV1 and Opus/Vorbis only.
-                let webm_video = video.map_or(true, |v| matches!(v, "vp8" | "vp9" | "av1"));
-                let webm_audio = audio.map_or(true, |a| matches!(a, "opus" | "vorbis"));
-                if webm_video && webm_audio {
+                if is_webm(streams) {
                     names.push("webm".to_string());
                 }
             }
@@ -250,7 +260,7 @@ pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
             .unwrap_or_default();
         let containers = source
             .container
-            .map(|c| container_names(c, video.first().map(String::as_str), audio.first().map(String::as_str)))
+            .map(|c| container_names(c, source.streams))
             .unwrap_or_default();
         let wanted_type = if source.is_audio { "audio" } else { "video" };
         let matches = profile.direct_play_profiles.iter().any(|p| {
@@ -259,7 +269,7 @@ pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
                     None => true,
                     Some(c) => {
                         let (neg, c) = c.strip_prefix('-').map_or((false, c), |r| (true, r));
-                        let listed = container_names(c, None, None);
+                        let listed = container_names(c, &[]);
                         containers.iter().any(|n| listed.contains(n)) != neg
                     }
                 }
@@ -277,6 +287,8 @@ pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
             && source.is_secondary_audio(req.audio_stream_index)
         {
             direct_play = false;
+            // The static file would play the default track.
+            direct_stream = !source.can_transcode && direct_stream;
         }
     }
     Playability { direct_play, direct_stream, over_bitrate_limit }

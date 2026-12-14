@@ -167,12 +167,9 @@ async fn playback_info(
                 }
                 // No StartTimeTicks: an HLS playlist starts at 0 and the player seeks itself.
                 if let Some(limit) = can.over_bitrate_limit {
-                    let audio = streams
-                        .iter()
-                        .filter(|st| st.stream_type == "Audio")
-                        .find_map(|st| st.bit_rate)
-                        .unwrap_or(192_000);
-                    url.push_str(&format!("&VideoBitrate={}", (limit - audio).max(150_000)));
+                    // The HLS transcode encodes its audio at the default output bitrate,
+                    // whatever the source's was.
+                    url.push_str(&format!("&VideoBitrate={}", (limit - OUTPUT_AUDIO_BITRATE).max(150_000)));
                 }
             }
         }
@@ -184,6 +181,9 @@ async fn playback_info(
     }))
 }
 
+/// The audio bitrate of an HLS transcode when the request names none (see `hls_file`).
+const OUTPUT_AUDIO_BITRATE: i64 = 192_000;
+
 #[derive(Debug, Default, Deserialize)]
 struct BitrateTestQuery {
     #[serde(alias = "size", alias = "Size")]
@@ -194,13 +194,15 @@ struct BitrateTestQuery {
 const MAX_BITRATE_TEST_BYTES: u64 = 100_000_000;
 
 /// `GET /Playback/BitrateTest?Size=n`: n bytes that do not compress, which jellyfin-web times
-/// to pick its maximum streaming bitrate. Without it the client falls back to 1.5 Mbit/s.
+/// to pick its maximum streaming bitrate (jellyfin-web takes the larger of that and 140 Mbit/s
+/// for a client the server calls in-network). Upstream sends 102400 bytes when no size is asked.
 async fn bitrate_test(
     _auth: AuthUser,
     Query(q): Query<BitrateTestQuery>,
 ) -> Result<Response, ApiError> {
     let size = q
         .size
+        .or(Some(102_400))
         .filter(|s| (1..=MAX_BITRATE_TEST_BYTES).contains(s))
         .ok_or_else(|| ApiError::BadRequest("Size must be 1 to 100000000".to_string()))?;
     const CHUNK: u64 = 65_536;

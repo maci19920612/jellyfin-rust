@@ -25,14 +25,18 @@ async fn movie(h: &TestHarness, id: &str, container: &str, video: &str, audio: &
 }
 
 async fn media(h: &TestHarness, id: &str, item_type: &str, container: &str, video: Option<&str>, audio: &[&str]) {
-    let lib = match h.state.db.get_library_by_name("Movies").await.unwrap() {
-        Some(lib) => lib,
-        None => h.state.db.create_library("Movies", "movies", &[]).await.unwrap(),
-    };
     let mut streams: Vec<Value> = video.map(|v| stream(v, "Video", 0, true)).into_iter().collect();
     for (i, a) in audio.iter().enumerate() {
         streams.push(stream(a, "Audio", 1 + i as i32, i == 0));
     }
+    put(h, id, item_type, container, streams).await
+}
+
+async fn put(h: &TestHarness, id: &str, item_type: &str, container: &str, streams: Vec<Value>) {
+    let lib = match h.state.db.get_library_by_name("Movies").await.unwrap() {
+        Some(lib) => lib,
+        None => h.state.db.create_library("Movies", "movies", &[]).await.unwrap(),
+    };
     let item = ItemRow {
         id: id.into(),
         library_id: lib.id,
@@ -223,7 +227,39 @@ async fn secondary_audio_condition() {
         { "Type": "VideoAudio", "Conditions": [{ "Condition": "Equals", "Property": "IsSecondaryAudio", "Value": "false", "IsRequired": false }] }
     ]);
     assert_eq!(info(&h, &token, MP4, "?AudioStreamIndex=1", Some(profile.clone())).await["SupportsDirectPlay"], true);
-    assert_eq!(info(&h, &token, MP4, "?AudioStreamIndex=2", Some(profile)).await["SupportsDirectPlay"], false);
+    let s = info(&h, &token, MP4, "?AudioStreamIndex=2", Some(profile)).await;
+    assert_eq!(s["SupportsDirectPlay"], false);
+    // The static file would play the default track, so it is no direct stream either.
+    assert_eq!(s["SupportsDirectStream"], false);
     // Without the condition a second AAC track direct plays, as before.
     assert_eq!(info(&h, &token, MP4, "?AudioStreamIndex=2", Some(chrome())).await["SupportsDirectPlay"], true);
+}
+
+#[tokio::test]
+async fn video_bitrate_leaves_room_for_the_output_audio() {
+    let h = TestHarness::new("pbi_audio_room").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    // The transcode re-encodes the audio at 192 kbit/s whatever the source's was.
+    let mut audio = stream("flac", "Audio", 1, true);
+    audio["BitRate"] = json!(1_000_000);
+    put(&h, MP4, "Movie", "mov", vec![stream("h264", "Video", 0, true), audio]).await;
+    let s = info(&h, &token, MP4, "?MaxStreamingBitrate=500000", Some(chrome())).await;
+    let url = s["TranscodingUrl"].as_str().unwrap();
+    assert!(url.contains("VideoBitrate=308000"), "{url}");
+}
+
+#[tokio::test]
+async fn webm_needs_every_stream_to_be_webm() {
+    let h = TestHarness::new("pbi_webm_strict").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let webm = json!({ "DeviceProfile": { "DirectPlayProfiles": [{ "Container": "webm", "Type": "Video" }] } });
+    let vp9 = stream("vp9", "Video", 0, true);
+    let opus = stream("opus", "Audio", 1, true);
+    put(&h, MKV, "Movie", "matroska", vec![vp9.clone(), opus.clone()]).await;
+    assert_eq!(info(&h, &token, MKV, "", Some(webm.clone())).await["SupportsDirectPlay"], true);
+    // An extra AC-3 track, or an embedded subtitle, makes it Matroska.
+    put(&h, MKV, "Movie", "matroska", vec![vp9.clone(), opus.clone(), stream("ac3", "Audio", 2, false)]).await;
+    assert_eq!(info(&h, &token, MKV, "", Some(webm.clone())).await["SupportsDirectPlay"], false);
+    put(&h, MKV, "Movie", "matroska", vec![vp9, opus, stream("subrip", "Subtitle", 2, false)]).await;
+    assert_eq!(info(&h, &token, MKV, "", Some(webm)).await["SupportsDirectPlay"], false);
 }
