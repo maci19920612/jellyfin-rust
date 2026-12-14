@@ -26,6 +26,37 @@ pub struct DeviceProfile {
     pub direct_play_profiles: Vec<DirectPlayProfile>,
     #[serde(default, rename = "maxstreamingbitrate")]
     pub max_streaming_bitrate: Option<i64>,
+    #[serde(default, rename = "codecprofiles")]
+    pub codec_profiles: Vec<CodecProfile>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CodecProfile {
+    #[serde(default, rename = "conditions")]
+    pub conditions: Vec<ProfileCondition>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfileCondition {
+    #[serde(default, rename = "condition")]
+    pub condition: Option<String>,
+    #[serde(default, rename = "property")]
+    pub property: Option<String>,
+    #[serde(default, rename = "value")]
+    pub value: Option<String>,
+}
+
+impl DeviceProfile {
+    /// Whether the client asked, as jellyfin-web does on browsers that cannot switch audio
+    /// tracks, that a secondary audio track never be direct played (`IsSecondaryAudio Equals
+    /// false`).
+    fn refuses_secondary_audio(&self) -> bool {
+        self.codec_profiles.iter().flat_map(|p| &p.conditions).any(|c| {
+            c.property.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("IsSecondaryAudio"))
+                && c.condition.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("Equals"))
+                && c.value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("false"))
+        })
+    }
 }
 
 /// What a client asked for, from the body and the query of a `PlaybackInfo` request.
@@ -79,6 +110,8 @@ impl PlaybackRequest {
                 _ => {}
             }
         }
+        // A negative index (jellyfin-web sends -1 for "none") is no choice.
+        req.audio_stream_index = req.audio_stream_index.filter(|i| *i >= 0);
         req
     }
 }
@@ -88,18 +121,35 @@ impl PlaybackRequest {
 pub struct Playability {
     pub direct_play: bool,
     pub direct_stream: bool,
+    /// The source is over the bitrate limit, so a transcode has to bring it under.
+    pub over_bitrate_limit: Option<i64>,
 }
 
-fn container_names(c: &str) -> Vec<String> {
-    c.split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.as_str() {
-            "matroska" => "mkv".to_string(),
-            "m4v" | "mov" | "m4a" => "mp4".to_string(),
-            _ => s,
-        })
-        .collect()
+/// The container names a source answers to in a profile. The probe stores FFmpeg's demuxer
+/// name, which is "matroska" for WebM too and "mpegts" for TS.
+fn container_names(c: &str, video: Option<&str>, audio: Option<&str>) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in c.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        match name.as_str() {
+            "matroska" => {
+                names.push("mkv".to_string());
+                // WebM is Matroska with VP8/VP9/AV1 and Opus/Vorbis only.
+                let webm_video = video.map_or(true, |v| matches!(v, "vp8" | "vp9" | "av1"));
+                let webm_audio = audio.map_or(true, |a| matches!(a, "opus" | "vorbis"));
+                if webm_video && webm_audio {
+                    names.push("webm".to_string());
+                }
+            }
+            "m4v" | "mov" | "m4a" => names.push("mp4".to_string()),
+            "mpegts" => {
+                names.push("ts".to_string());
+                names.push("mpegts".to_string());
+            }
+            "mpegvideo" => names.push("mpeg".to_string()),
+            _ => names.push(name),
+        }
+    }
+    names
 }
 
 fn codec_name(c: &str) -> String {
@@ -140,6 +190,9 @@ pub struct Source<'a> {
     pub is_audio: bool,
     pub streams: &'a [MediaStreamInfo],
     pub bitrate: Option<i64>,
+    /// Whether the server can transcode it (not so for audio); a source it cannot is always
+    /// left a direct stream.
+    pub can_transcode: bool,
 }
 
 impl Source<'_> {
@@ -153,6 +206,14 @@ impl Source<'_> {
     }
 }
 
+impl Source<'_> {
+    /// Whether the requested track is not the default one.
+    fn is_secondary_audio(&self, index: Option<i32>) -> bool {
+        let default = self.audio(None).map(|s| s.index);
+        index.is_some() && index != default
+    }
+}
+
 /// What `req` allows for `source`. Without a device profile (or any of the limits) a source can
 /// be direct played.
 pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
@@ -163,14 +224,18 @@ pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
         .max_streaming_bitrate
         .or(req.device_profile.as_ref().and_then(|p| p.max_streaming_bitrate))
         .filter(|l| *l > 0);
+    let mut over_bitrate_limit = None;
     if let (Some(limit), Some(bitrate)) = (limit, source.bitrate) {
-        if bitrate > limit {
+        if bitrate > limit && source.can_transcode {
+            direct_play = false;
+            direct_stream = false;
+            over_bitrate_limit = Some(limit);
+        } else if bitrate > limit {
             direct_play = false;
         }
     }
 
     if let Some(profile) = &req.device_profile {
-        let containers = source.container.map(container_names).unwrap_or_default();
         let video: Vec<String> = source
             .streams
             .iter()
@@ -183,6 +248,10 @@ pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
             .and_then(|s| s.codec.as_deref())
             .map(|c| vec![codec_name(c)])
             .unwrap_or_default();
+        let containers = source
+            .container
+            .map(|c| container_names(c, video.first().map(String::as_str), audio.first().map(String::as_str)))
+            .unwrap_or_default();
         let wanted_type = if source.is_audio { "audio" } else { "video" };
         let matches = profile.direct_play_profiles.iter().any(|p| {
             p.profile_type.as_deref().map_or(true, |t| t.eq_ignore_ascii_case(wanted_type))
@@ -190,7 +259,7 @@ pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
                     None => true,
                     Some(c) => {
                         let (neg, c) = c.strip_prefix('-').map_or((false, c), |r| (true, r));
-                        let listed = container_names(c);
+                        let listed = container_names(c, None, None);
                         containers.iter().any(|n| listed.contains(n)) != neg
                     }
                 }
@@ -199,11 +268,18 @@ pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
         });
         if !matches {
             direct_play = false;
-            // A direct stream sends the file as it is, so it needs the same match.
-            direct_stream = false;
+            // A direct stream sends the file as it is, so it needs the same match, unless
+            // nothing else can play it.
+            direct_stream = !source.can_transcode && direct_stream;
+        }
+        if req.audio_stream_index.is_some()
+            && profile.refuses_secondary_audio()
+            && source.is_secondary_audio(req.audio_stream_index)
+        {
+            direct_play = false;
         }
     }
-    Playability { direct_play, direct_stream }
+    Playability { direct_play, direct_stream, over_bitrate_limit }
 }
 
 #[cfg(test)]
@@ -223,7 +299,7 @@ mod tests {
     }
 
     fn eval(container: &str, streams: &[MediaStreamInfo], r: &PlaybackRequest) -> Playability {
-        evaluate(&Source { container: Some(container), is_audio: false, streams, bitrate: Some(800_000) }, r)
+        evaluate(&Source { container: Some(container), is_audio: false, streams, bitrate: Some(800_000), can_transcode: true }, r)
     }
 
     #[test]
@@ -263,7 +339,7 @@ mod tests {
             br#"{"EnableDirectPlay":true,"MaxStreamingBitrate":900000}"#,
             &[("enableDirectPlay".into(), "false".into())],
         );
-        assert_eq!(eval("mp4", &s, &r), Playability { direct_play: false, direct_stream: true });
+        assert_eq!(eval("mp4", &s, &r), Playability { direct_play: false, direct_stream: true, over_bitrate_limit: None });
         let r = req(r#"{"MaxStreamingBitrate":500000}"#);
         assert!(!eval("mp4", &s, &r).direct_play);
         assert!(eval("mp4", &s, &PlaybackRequest::default()).direct_play);

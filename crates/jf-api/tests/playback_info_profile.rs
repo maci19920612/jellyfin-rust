@@ -21,21 +21,25 @@ fn stream(codec: &str, kind: &str, index: i32, default: bool) -> Value {
 
 /// A 100 s, 10 MB movie (800 kbit/s) of `container` with H.264 video and `audio` tracks.
 async fn movie(h: &TestHarness, id: &str, container: &str, video: &str, audio: &[&str]) {
+    media(h, id, "Movie", container, Some(video), audio).await
+}
+
+async fn media(h: &TestHarness, id: &str, item_type: &str, container: &str, video: Option<&str>, audio: &[&str]) {
     let lib = match h.state.db.get_library_by_name("Movies").await.unwrap() {
         Some(lib) => lib,
         None => h.state.db.create_library("Movies", "movies", &[]).await.unwrap(),
     };
-    let mut streams = vec![stream(video, "Video", 0, true)];
+    let mut streams: Vec<Value> = video.map(|v| stream(v, "Video", 0, true)).into_iter().collect();
     for (i, a) in audio.iter().enumerate() {
         streams.push(stream(a, "Audio", 1 + i as i32, i == 0));
     }
     let item = ItemRow {
         id: id.into(),
         library_id: lib.id,
-        item_type: "Movie".into(),
+        item_type: item_type.into(),
         name: format!("Movie {id}"),
         sort_name: format!("movie {id}"),
-        path: Some(format!("/nowhere/{id}.{container}")),
+        path: Some(format!("/nowhere/{id}.{}", if container == "matroska" { "mkv" } else { "mp4" })),
         container: Some(container.into()),
         runtime_ticks: Some(100 * TICKS),
         size_bytes: Some(10_000_000),
@@ -63,7 +67,7 @@ fn chrome() -> Value {
 async fn no_profile_direct_plays() {
     let h = TestHarness::new("pbi_noprofile").await;
     let (token, _) = h.complete_setup_and_login().await;
-    movie(&h, MKV, "mkv", "hevc", &["ac3"]).await;
+    movie(&h, MKV, "matroska", "hevc", &["ac3"]).await;
     for body in [None, Some(json!({}))] {
         let s = info(&h, &token, MKV, "", body).await;
         assert_eq!(s["SupportsDirectPlay"], true);
@@ -76,8 +80,8 @@ async fn no_profile_direct_plays() {
 async fn matching_profile_direct_plays() {
     let h = TestHarness::new("pbi_match").await;
     let (token, _) = h.complete_setup_and_login().await;
-    movie(&h, MKV, "mkv", "h264", &["aac"]).await;
-    movie(&h, MP4, "mp4", "h264", &["aac"]).await;
+    movie(&h, MKV, "matroska", "h264", &["aac"]).await;
+    movie(&h, MP4, "mov", "h264", &["aac"]).await;
     for id in [MKV, MP4] {
         let s = info(&h, &token, id, "", Some(chrome())).await;
         assert_eq!(s["SupportsDirectPlay"], true, "{id}");
@@ -92,8 +96,8 @@ async fn matching_profile_direct_plays() {
 async fn non_matching_profile_transcodes() {
     let h = TestHarness::new("pbi_nomatch").await;
     let (token, _) = h.complete_setup_and_login().await;
-    movie(&h, MKV, "mkv", "hevc", &["aac"]).await; // video codec
-    movie(&h, MP4, "mp4", "h264", &["ac3"]).await; // audio codec
+    movie(&h, MKV, "matroska", "hevc", &["aac"]).await; // video codec
+    movie(&h, MP4, "mov", "h264", &["ac3"]).await; // audio codec
     let s = info(&h, &token, MKV, "", Some(chrome())).await;
     assert_eq!(s["SupportsDirectPlay"], false);
     assert_eq!(s["SupportsDirectStream"], false);
@@ -117,7 +121,7 @@ async fn non_matching_profile_transcodes() {
 async fn chosen_audio_track_decides() {
     let h = TestHarness::new("pbi_audio").await;
     let (token, _) = h.complete_setup_and_login().await;
-    movie(&h, MP4, "mp4", "h264", &["aac", "ac3"]).await;
+    movie(&h, MP4, "mov", "h264", &["aac", "ac3"]).await;
     assert_eq!(info(&h, &token, MP4, "", Some(chrome())).await["SupportsDirectPlay"], true);
     let s = info(&h, &token, MP4, "?AudioStreamIndex=2", Some(chrome())).await;
     assert_eq!(s["SupportsDirectPlay"], false);
@@ -128,7 +132,7 @@ async fn chosen_audio_track_decides() {
 async fn enable_direct_play_false() {
     let h = TestHarness::new("pbi_disabled").await;
     let (token, _) = h.complete_setup_and_login().await;
-    movie(&h, MP4, "mp4", "h264", &["aac"]).await;
+    movie(&h, MP4, "mov", "h264", &["aac"]).await;
     let s = info(&h, &token, MP4, "?EnableDirectPlay=false", Some(chrome())).await;
     assert_eq!(s["SupportsDirectPlay"], false);
     assert_eq!(s["SupportsDirectStream"], true);
@@ -141,7 +145,7 @@ async fn enable_direct_play_false() {
 async fn bitrate_limit() {
     let h = TestHarness::new("pbi_bitrate").await;
     let (token, _) = h.complete_setup_and_login().await;
-    movie(&h, MP4, "mp4", "h264", &["aac"]).await; // 800 kbit/s
+    movie(&h, MP4, "mov", "h264", &["aac"]).await; // 800 kbit/s
     assert_eq!(info(&h, &token, MP4, "?MaxStreamingBitrate=900000", Some(chrome())).await["SupportsDirectPlay"], true);
     assert_eq!(info(&h, &token, MP4, "?MaxStreamingBitrate=500000", Some(chrome())).await["SupportsDirectPlay"], false);
     let s = info(&h, &token, MP4, "", Some(json!({ "MaxStreamingBitrate": 500000 }))).await;
@@ -149,4 +153,77 @@ async fn bitrate_limit() {
     let mut profile = chrome();
     profile["DeviceProfile"]["MaxStreamingBitrate"] = json!(500000);
     assert_eq!(info(&h, &token, MP4, "", Some(profile)).await["SupportsDirectPlay"], false);
+}
+
+#[tokio::test]
+async fn stored_container_names_match() {
+    let h = TestHarness::new("pbi_stored").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    // The probe stores FFmpeg's demuxer names: WebM files as "matroska", TS as "mpegts".
+    movie(&h, MKV, "matroska", "vp9", &["opus"]).await;
+    movie(&h, MP4, "mpegts", "h264", &["aac"]).await;
+    let webm = json!({ "DeviceProfile": { "DirectPlayProfiles": [{ "Container": "webm", "Type": "Video", "VideoCodec": "vp8,vp9", "AudioCodec": "opus,vorbis" }] } });
+    assert_eq!(info(&h, &token, MKV, "", Some(webm.clone())).await["SupportsDirectPlay"], true);
+    let ts = json!({ "DeviceProfile": { "DirectPlayProfiles": [{ "Container": "ts", "Type": "Video" }] } });
+    assert_eq!(info(&h, &token, MP4, "", Some(ts)).await["SupportsDirectPlay"], true);
+    // An h264/aac Matroska file is not WebM.
+    movie(&h, "a3000000000000000000000000000003", "matroska", "h264", &["aac"]).await;
+    assert_eq!(info(&h, &token, "a3000000000000000000000000000003", "", Some(webm)).await["SupportsDirectPlay"], false);
+}
+
+#[tokio::test]
+async fn transcoding_url_needs_no_header() {
+    let h = TestHarness::new("pbi_url").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    movie(&h, MKV, "matroska", "hevc", &["aac"]).await;
+    let s = info(&h, &token, MKV, "?StartTimeTicks=600000000&AudioStreamIndex=-1", Some(chrome())).await;
+    let url = s["TranscodingUrl"].as_str().unwrap();
+    assert!(url.contains("stream_token="), "{url}");
+    assert!(!url.contains("StartTimeTicks"), "{url}");
+    assert!(!url.contains("AudioStreamIndex"), "{url}");
+    assert!(!url.contains(&token), "session token in {url}");
+    let (st, _) = h.json_req(Method::GET, url, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bitrate_limit_transcodes_the_video() {
+    let h = TestHarness::new("pbi_bitrate_url").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    movie(&h, MP4, "mov", "h264", &["aac"]).await; // 800 kbit/s
+    let s = info(&h, &token, MP4, "?MaxStreamingBitrate=500000", Some(chrome())).await;
+    assert_eq!(s["SupportsDirectPlay"], false);
+    assert_eq!(s["SupportsDirectStream"], false);
+    let url = s["TranscodingUrl"].as_str().unwrap();
+    assert!(url.contains("VideoBitrate=308000"), "{url}"); // 500000 less 192000 of audio
+    let s = info(&h, &token, MP4, "?MaxStreamingBitrate=900000", Some(chrome())).await;
+    assert_eq!(s["SupportsDirectStream"], true);
+    assert!(!s["TranscodingUrl"].as_str().unwrap().contains("VideoBitrate"));
+}
+
+#[tokio::test]
+async fn audio_items_stay_playable() {
+    let h = TestHarness::new("pbi_audio_item").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    media(&h, MP4, "Audio", "mp3", None, &["mp3"]).await;
+    let video_only = json!({ "DeviceProfile": { "DirectPlayProfiles": [{ "Container": "mp4", "Type": "Video" }] } });
+    let s = info(&h, &token, MP4, "", Some(video_only)).await;
+    assert_eq!(s["SupportsTranscoding"], false);
+    assert_eq!(s["SupportsDirectPlay"], false);
+    assert_eq!(s["SupportsDirectStream"], true);
+}
+
+#[tokio::test]
+async fn secondary_audio_condition() {
+    let h = TestHarness::new("pbi_secondary").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    movie(&h, MP4, "mov", "h264", &["aac", "aac"]).await;
+    let mut profile = chrome();
+    profile["DeviceProfile"]["CodecProfiles"] = json!([
+        { "Type": "VideoAudio", "Conditions": [{ "Condition": "Equals", "Property": "IsSecondaryAudio", "Value": "false", "IsRequired": false }] }
+    ]);
+    assert_eq!(info(&h, &token, MP4, "?AudioStreamIndex=1", Some(profile.clone())).await["SupportsDirectPlay"], true);
+    assert_eq!(info(&h, &token, MP4, "?AudioStreamIndex=2", Some(profile)).await["SupportsDirectPlay"], false);
+    // Without the condition a second AAC track direct plays, as before.
+    assert_eq!(info(&h, &token, MP4, "?AudioStreamIndex=2", Some(chrome())).await["SupportsDirectPlay"], true);
 }
