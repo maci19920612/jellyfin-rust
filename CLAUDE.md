@@ -17,6 +17,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   3. If anything under `crates/jf-web` changed: `cargo test --locked` and `trunk build --release` inside `crates/jf-web`.
 
   CI runs the same commands (`.github/workflows/ci.yml`); a PR to `main` can only merge when both checks pass.
+- **Before every push, start a review agent to find sensitive information in the outgoing commits.** The repository is public.
+  - It reviews every commit that will leave the machine (`git log <remote>..HEAD`): author and committer, message, and every added line of the diff.
+  - It looks for emails, LAN or public IPs, hostnames, device names, home-directory paths, user names, passwords, tokens or keys, and real media or library names.
+  - If it finds any, fix the commits locally (amend or rebase), rerun the gates, and review again before pushing; never fix it after the push.
 
 ## Commands
 
