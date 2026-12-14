@@ -234,7 +234,10 @@ impl Source<'_> {
 /// be direct played.
 pub fn evaluate(source: &Source, req: &PlaybackRequest) -> Playability {
     let mut direct_play = req.enable_direct_play != Some(false);
-    let mut direct_stream = req.enable_direct_stream != Some(false);
+    // A client that may not copy the video (its retry after a playback error) gets no direct
+    // stream either, unless nothing else can play the source.
+    let mut direct_stream = req.enable_direct_stream != Some(false)
+        && (req.allow_video_stream_copy != Some(false) || !source.can_transcode);
 
     let limit = req
         .max_streaming_bitrate
