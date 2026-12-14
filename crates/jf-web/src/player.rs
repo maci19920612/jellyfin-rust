@@ -337,12 +337,18 @@ fn needs_remux_with(
     if can_play(&typed(mime)) {
         return false;
     }
-    // The probe names WebM files "matroska" too: with what WebM can hold, the browser may know
-    // it as WebM only.
-    let webm_video = video.as_deref().is_none_or(|v| matches!(v, "vp8" | "vp9" | "av1"));
-    let webm_audio = audio.as_deref().is_none_or(|a| matches!(a, "opus" | "vorbis"));
+    // The probe names WebM files "matroska" too. As upstream, a file is WebM only when every
+    // stream is VP8/VP9/AV1 video or Opus/Vorbis audio, with no subtitles or other streams.
+    let webm_streams = streams.iter().all(|s| {
+        let codec = s.codec.as_deref().unwrap_or("").to_ascii_lowercase();
+        match s.stream_type.as_str() {
+            "Video" => matches!(codec.as_str(), "vp8" | "vp9" | "av1"),
+            "Audio" => matches!(codec.as_str(), "opus" | "vorbis"),
+            _ => false,
+        }
+    });
     let is_matroska = mime == "video/x-matroska";
-    !(is_matroska && webm_video && webm_audio && can_play(&typed("video/webm")))
+    !(is_matroska && webm_streams && can_play(&typed("video/webm")))
 }
 
 /// Whether a direct play that failed with MediaError `code` is retried as a remux or transcode:
@@ -3520,6 +3526,13 @@ mod tests {
         assert!(needs_remux_with(&item, &h264_aac, false, &webm_only));
         let vp9_aac = vec![stream_of("Video", "vp9", true), stream_of("Audio", "aac", true)];
         assert!(needs_remux_with(&item, &vp9_aac, false, &webm_only));
+        // Nor with another audio track WebM cannot hold, or a subtitle.
+        let mut extra_ac3 = vp9_opus.clone();
+        extra_ac3.push(stream_of("Audio", "ac3", false));
+        assert!(needs_remux_with(&item, &extra_ac3, false, &webm_only));
+        let mut subbed = vp9_opus.clone();
+        subbed.push(stream_of("Subtitle", "subrip", false));
+        assert!(needs_remux_with(&item, &subbed, false, &webm_only));
     }
 
     #[test]
