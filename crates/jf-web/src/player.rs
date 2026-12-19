@@ -1375,19 +1375,24 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
-    // The size the element decodes, for the playback info: known from `loadedmetadata` on, and
-    // `resize` tells when a stream changes it.
+    // The size the element decodes, for the playback info. `loadedmetadata` and `resize` tell
+    // it, but Safari's own HLS can still report 0x0 at the first and may never send the second,
+    // so the events of a playing element read it too: two integers, and no update when they
+    // are the ones already known.
     let refresh_decoded_size = {
         let video_ref = video_ref.clone();
         let decoded_size = decoded_size.clone();
         let video_key = video_key.clone();
-        Callback::from(move |_: Event| {
-            if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
-                decoded_size.set(Some(DecodedSize {
-                    video_key: video_key.clone(),
-                    width: v.video_width(),
-                    height: v.video_height(),
-                }));
+        Callback::from(move |_: ()| {
+            let Some(v) = video_ref.cast::<HtmlVideoElement>() else {
+                return;
+            };
+            let (width, height) = (v.video_width(), v.video_height());
+            let known = (*decoded_size)
+                .as_ref()
+                .is_some_and(|d| d.width == width && d.height == height && d.video_key == video_key);
+            if !known {
+                decoded_size.set(Some(DecodedSize { video_key: video_key.clone(), width, height }));
             }
         })
     };
@@ -1395,6 +1400,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let on_timeupdate = {
         let video_ref = video_ref.clone();
         let refresh_loaded = refresh_loaded.clone();
+        let refresh_decoded_size = refresh_decoded_size.clone();
         let current_time = current_time.clone();
         let duration_secs = duration_secs.clone();
         let is_buffering = is_buffering.clone();
@@ -1419,6 +1425,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 }
                 *last_video_time.borrow_mut() = t;
                 refresh_loaded.emit(());
+                refresh_decoded_size.emit(());
                 if scrubbing_active {
                     return;
                 }
@@ -2174,15 +2181,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 playsinline=true
                 ontimeupdate={on_timeupdate}
                 onended={on_ended}
-                onresize={refresh_decoded_size.clone()}
+                onresize={refresh_decoded_size.reform(|_: Event| ())}
                 onloadedmetadata={Callback::from({
                     let video_ref = video_ref.clone();
                     let duration_secs = duration_secs.clone();
                     let refresh_loaded = refresh_loaded.clone();
                     let refresh_decoded_size = refresh_decoded_size.clone();
                     let base = *base_offset;
-                    move |e: Event| {
-                        refresh_decoded_size.emit(e);
+                    move |_| {
+                        refresh_decoded_size.emit(());
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && is_direct
                         {
@@ -2287,8 +2294,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let autoplay_blocked = autoplay_blocked.clone();
                     let osd_visible = osd_visible.clone();
                     let video_ref = video_ref.clone();
+                    let refresh_decoded_size = refresh_decoded_size.clone();
                     move |_| {
                         is_buffering.set(false);
+                        refresh_decoded_size.emit(());
                         if !*is_paused
                             && let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.paused()
@@ -2320,12 +2329,14 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let autoplay_blocked = autoplay_blocked.clone();
                     let playback_error = playback_error.clone();
                     let auto_restart = auto_restart.clone();
+                    let refresh_decoded_size = refresh_decoded_size.clone();
                     move |_| {
                         is_buffering.set(false);
                         is_paused.set(false);
                         autoplay_blocked.set(false);
                         playback_error.set(None);
                         auto_restart.borrow_mut().played();
+                        refresh_decoded_size.emit(());
                     }
                 })}
                 onseeked={Callback::from({
