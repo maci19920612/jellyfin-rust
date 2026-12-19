@@ -213,16 +213,22 @@ fn decoded_size_for(
         .map(|r| (r.width, r.height))
 }
 
+/// How many pixels the shorter side of the played picture may be under the source's before the
+/// stream counts as scaled down: an encoder rounds odd sizes to even ones.
+const SCALED_DOWN_TOLERANCE_PX: i64 = 2;
+
 /// The "Video resolution" line of the playback info: the decoded size, and the file's own
-/// when the stream is scaled to another one. None until the element knows its size.
+/// when the stream is scaled down from it. The shorter sides are compared, as the element
+/// reports an anamorphic picture at its display width and a rotated one turned. None until
+/// the element knows its size.
 fn video_resolution_label(
     decoded: Option<(u32, u32)>,
     source: Option<(i32, i32)>,
 ) -> Option<String> {
     let (w, h) = decoded.filter(|(w, h)| *w > 0 && *h > 0)?;
-    let scaled_from = source
-        .filter(|(sw, sh)| *sw > 0 && *sh > 0)
-        .filter(|(sw, sh)| (i64::from(*sw), i64::from(*sh)) != (i64::from(w), i64::from(h)));
+    let scaled_from = source.filter(|(sw, sh)| *sw > 0 && *sh > 0).filter(|(sw, sh)| {
+        i64::from(w.min(h)) + SCALED_DOWN_TOLERANCE_PX < i64::from(*sw.min(sh))
+    });
     Some(match scaled_from {
         Some((sw, sh)) => format!("Video resolution: {w}x{h} (source {sw}x{sh})"),
         None => format!("Video resolution: {w}x{h}"),
@@ -3325,6 +3331,39 @@ mod tests {
         assert_eq!(
             video_resolution_label(Some((1280, 720)), Some((0, 0))).as_deref(),
             Some("Video resolution: 1280x720"),
+        );
+    }
+
+    #[test]
+    fn video_resolution_names_the_source_only_when_scaled_down() {
+        // Anamorphic video played directly: the element reports the display-aspect width.
+        assert_eq!(
+            video_resolution_label(Some((1024, 576)), Some((720, 576))).as_deref(),
+            Some("Video resolution: 1024x576"),
+        );
+        // Rotated phone video: the element reports the turned picture.
+        assert_eq!(
+            video_resolution_label(Some((1080, 1920)), Some((1920, 1080))).as_deref(),
+            Some("Video resolution: 1080x1920"),
+        );
+        // A transcode rounds an odd source size to an even one.
+        assert_eq!(
+            video_resolution_label(Some((854, 480)), Some((853, 480))).as_deref(),
+            Some("Video resolution: 854x480"),
+        );
+        assert_eq!(
+            video_resolution_label(Some((1918, 1078)), Some((1920, 1080))).as_deref(),
+            Some("Video resolution: 1918x1078"),
+        );
+        // An anamorphic source scaled down by a quality preset.
+        assert_eq!(
+            video_resolution_label(Some((854, 480)), Some((720, 576))).as_deref(),
+            Some("Video resolution: 854x480 (source 720x576)"),
+        );
+        // A rotated source scaled down.
+        assert_eq!(
+            video_resolution_label(Some((480, 854)), Some((1920, 1080))).as_deref(),
+            Some("Video resolution: 480x854 (source 1920x1080)"),
         );
     }
 
