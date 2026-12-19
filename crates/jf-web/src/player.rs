@@ -2249,6 +2249,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let is_buffering = is_buffering.clone();
                     let video_ref = video_ref.clone();
                     let refresh_loaded = refresh_loaded.clone();
+                    let refresh_decoded_size = refresh_decoded_size.clone();
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.ready_state() >= 2
@@ -2256,6 +2257,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             is_buffering.set(false);
                         }
                         refresh_loaded.emit(());
+                        // A player that knew no size at `loadedmetadata` and never starts.
+                        refresh_decoded_size.emit(());
                     }
                 })}
                 onprogress={Callback::from({
@@ -2800,9 +2803,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     "Loaded ahead: {:.0} s",
                                     loaded_ahead_secs(&drawn_loaded, *current_time, *duration_secs)
                                 )}</div>
-                            }
-                            // On a receiver the element here does not show the picture.
-                            if !casting {
+                                // On a receiver the element here does not show the picture.
                                 <div>{resolution_line}</div>
                             }
                             <div>{format!("Quality: {}", quality.summary_label())}</div>
@@ -3358,6 +3359,11 @@ mod tests {
         assert_eq!(
             video_resolution_label(Some((1918, 1078)), Some((1920, 1080))),
             "Video resolution: 1918x1078",
+        );
+        // The first size past that rounding counts as scaled down.
+        assert_eq!(
+            video_resolution_label(Some((1916, 1077)), Some((1920, 1080))),
+            "Video resolution: 1916x1077 (source 1920x1080)",
         );
         // An anamorphic source scaled down by a quality preset.
         assert_eq!(
