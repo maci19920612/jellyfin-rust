@@ -201,16 +201,9 @@ struct DecodedSize {
 
 /// The size of the picture the player decodes now. `reported` is from the element with its
 /// key: a new stream (quality, audio track, seek restart, direct-play fallback) gets a new
-/// element, whose size is unknown until it reports one. While a receiver plays, the element
-/// here does not show the picture.
-fn decoded_size_for(
-    reported: Option<&DecodedSize>,
-    video_key: &str,
-    casting: bool,
-) -> Option<(u32, u32)> {
-    reported
-        .filter(|r| r.video_key == video_key && !casting)
-        .map(|r| (r.width, r.height))
+/// element, whose size is unknown until it reports one.
+fn decoded_size_for(reported: Option<&DecodedSize>, video_key: &str) -> Option<(u32, u32)> {
+    reported.filter(|r| r.video_key == video_key).map(|r| (r.width, r.height))
 }
 
 /// How many pixels the shorter side of the played picture may be under the source's before the
@@ -219,20 +212,19 @@ const SCALED_DOWN_TOLERANCE_PX: i64 = 2;
 
 /// The "Video resolution" line of the playback info: the decoded size, and the file's own
 /// when the stream is scaled down from it. The shorter sides are compared, as the element
-/// reports an anamorphic picture at its display width and a rotated one turned. None until
-/// the element knows its size.
-fn video_resolution_label(
-    decoded: Option<(u32, u32)>,
-    source: Option<(i32, i32)>,
-) -> Option<String> {
-    let (w, h) = decoded.filter(|(w, h)| *w > 0 && *h > 0)?;
+/// reports an anamorphic picture at its display width and a rotated one turned. Until the
+/// element knows its size the line is a placeholder, so the lines under it stay in place.
+fn video_resolution_label(decoded: Option<(u32, u32)>, source: Option<(i32, i32)>) -> String {
+    let Some((w, h)) = decoded.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return "Video resolution: …".to_string();
+    };
     let scaled_from = source.filter(|(sw, sh)| *sw > 0 && *sh > 0).filter(|(sw, sh)| {
         i64::from(w.min(h)) + SCALED_DOWN_TOLERANCE_PX < i64::from(*sw.min(sh))
     });
-    Some(match scaled_from {
+    match scaled_from {
         Some((sw, sh)) => format!("Video resolution: {w}x{h} (source {sw}x{sh})"),
         None => format!("Video resolution: {w}x{h}"),
-    })
+    }
 }
 
 fn episode_tooltip_label(ep: &BaseItemDto) -> String {
@@ -2764,7 +2756,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         })
                         .unwrap_or_else(|| "Unknown".to_string());
                     let resolution_line = video_resolution_label(
-                        decoded_size_for((*decoded_size).as_ref(), &video_key, casting),
+                        decoded_size_for((*decoded_size).as_ref(), &video_key),
                         video_stream.as_ref().and_then(|v| v.width.zip(v.height)),
                     );
                     let vid_codec = video_stream
@@ -2798,8 +2790,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     loaded_ahead_secs(&drawn_loaded, *current_time, *duration_secs)
                                 )}</div>
                             }
-                            if let Some(line) = resolution_line {
-                                <div>{line}</div>
+                            // On a receiver the element here does not show the picture.
+                            if !casting {
+                                <div>{resolution_line}</div>
                             }
                             <div>{format!("Quality: {}", quality.summary_label())}</div>
                             <div>{format!("Aspect ratio: {}", aspect.label())}</div>
@@ -3315,22 +3308,22 @@ mod tests {
     fn video_resolution_is_the_decoded_size() {
         // Direct play, or a transcode that keeps the size: one resolution.
         assert_eq!(
-            video_resolution_label(Some((1920, 1080)), Some((1920, 1080))).as_deref(),
-            Some("Video resolution: 1920x1080"),
+            video_resolution_label(Some((1920, 1080)), Some((1920, 1080))),
+            "Video resolution: 1920x1080",
         );
         // A quality preset scaled the stream down: both, the played one first.
         assert_eq!(
-            video_resolution_label(Some((854, 480)), Some((1920, 1080))).as_deref(),
-            Some("Video resolution: 854x480 (source 1920x1080)"),
+            video_resolution_label(Some((854, 480)), Some((1920, 1080))),
+            "Video resolution: 854x480 (source 1920x1080)",
         );
         // The item has no size for its video stream.
         assert_eq!(
-            video_resolution_label(Some((1280, 720)), None).as_deref(),
-            Some("Video resolution: 1280x720"),
+            video_resolution_label(Some((1280, 720)), None),
+            "Video resolution: 1280x720",
         );
         assert_eq!(
-            video_resolution_label(Some((1280, 720)), Some((0, 0))).as_deref(),
-            Some("Video resolution: 1280x720"),
+            video_resolution_label(Some((1280, 720)), Some((0, 0))),
+            "Video resolution: 1280x720",
         );
     }
 
@@ -3338,54 +3331,56 @@ mod tests {
     fn video_resolution_names_the_source_only_when_scaled_down() {
         // Anamorphic video played directly: the element reports the display-aspect width.
         assert_eq!(
-            video_resolution_label(Some((1024, 576)), Some((720, 576))).as_deref(),
-            Some("Video resolution: 1024x576"),
+            video_resolution_label(Some((1024, 576)), Some((720, 576))),
+            "Video resolution: 1024x576",
         );
         // Rotated phone video: the element reports the turned picture.
         assert_eq!(
-            video_resolution_label(Some((1080, 1920)), Some((1920, 1080))).as_deref(),
-            Some("Video resolution: 1080x1920"),
+            video_resolution_label(Some((1080, 1920)), Some((1920, 1080))),
+            "Video resolution: 1080x1920",
         );
         // A transcode rounds an odd source size to an even one.
         assert_eq!(
-            video_resolution_label(Some((854, 480)), Some((853, 480))).as_deref(),
-            Some("Video resolution: 854x480"),
+            video_resolution_label(Some((854, 480)), Some((853, 480))),
+            "Video resolution: 854x480",
         );
         assert_eq!(
-            video_resolution_label(Some((1918, 1078)), Some((1920, 1080))).as_deref(),
-            Some("Video resolution: 1918x1078"),
+            video_resolution_label(Some((1918, 1078)), Some((1920, 1080))),
+            "Video resolution: 1918x1078",
         );
         // An anamorphic source scaled down by a quality preset.
         assert_eq!(
-            video_resolution_label(Some((854, 480)), Some((720, 576))).as_deref(),
-            Some("Video resolution: 854x480 (source 720x576)"),
+            video_resolution_label(Some((854, 480)), Some((720, 576))),
+            "Video resolution: 854x480 (source 720x576)",
         );
         // A rotated source scaled down.
         assert_eq!(
-            video_resolution_label(Some((480, 854)), Some((1920, 1080))).as_deref(),
-            Some("Video resolution: 480x854 (source 1920x1080)"),
+            video_resolution_label(Some((480, 854)), Some((1920, 1080))),
+            "Video resolution: 480x854 (source 1920x1080)",
         );
     }
 
     #[test]
-    fn video_resolution_is_not_shown_before_the_size_is_known() {
-        assert_eq!(video_resolution_label(None, Some((1920, 1080))), None);
-        assert_eq!(video_resolution_label(None, None), None);
+    fn video_resolution_is_a_placeholder_until_the_size_is_known() {
+        // The line keeps its place while a new stream starts: no size yet, never a wrong one.
+        assert_eq!(video_resolution_label(None, Some((1920, 1080))), "Video resolution: …");
+        assert_eq!(video_resolution_label(None, None), "Video resolution: …");
         // An element without metadata reports 0x0.
-        assert_eq!(video_resolution_label(Some((0, 0)), Some((1920, 1080))), None);
-        assert_eq!(video_resolution_label(Some((1920, 0)), None), None);
+        assert_eq!(
+            video_resolution_label(Some((0, 0)), Some((1920, 1080))),
+            "Video resolution: …",
+        );
+        assert_eq!(video_resolution_label(Some((1920, 0)), None), "Video resolution: …");
     }
 
     #[test]
     fn decoded_size_belongs_to_the_current_stream() {
         let reported = DecodedSize { video_key: "a:0".to_string(), width: 1920, height: 1080 };
-        assert_eq!(decoded_size_for(Some(&reported), "a:0", false), Some((1920, 1080)));
+        assert_eq!(decoded_size_for(Some(&reported), "a:0"), Some((1920, 1080)));
         // Another quality, audio track or seek restart: a new element, size not known yet.
-        assert_eq!(decoded_size_for(Some(&reported), "b:0", false), None);
-        assert_eq!(decoded_size_for(Some(&reported), "a:1", false), None);
-        // A receiver plays, not this element.
-        assert_eq!(decoded_size_for(Some(&reported), "a:0", true), None);
-        assert_eq!(decoded_size_for(None, "a:0", false), None);
+        assert_eq!(decoded_size_for(Some(&reported), "b:0"), None);
+        assert_eq!(decoded_size_for(Some(&reported), "a:1"), None);
+        assert_eq!(decoded_size_for(None, "a:0"), None);
     }
 
     #[test]
