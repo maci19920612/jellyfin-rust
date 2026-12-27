@@ -191,6 +191,42 @@ fn format_offset(sec: f64) -> String {
     }
 }
 
+/// The `videoWidth`×`videoHeight` a video element reported, with the key of that element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecodedSize {
+    video_key: String,
+    width: u32,
+    height: u32,
+}
+
+/// The size of the picture the player decodes now. `reported` is from the element with its
+/// key: a new stream (quality, audio track, seek restart, direct-play fallback) gets a new
+/// element, whose size is unknown until it reports one.
+fn decoded_size_for(reported: Option<&DecodedSize>, video_key: &str) -> Option<(u32, u32)> {
+    reported.filter(|r| r.video_key == video_key).map(|r| (r.width, r.height))
+}
+
+/// How many pixels the shorter side of the played picture may be under the source's before the
+/// stream counts as scaled down: an encoder rounds odd sizes to even ones.
+const SCALED_DOWN_TOLERANCE_PX: i64 = 2;
+
+/// The "Video resolution" line of the playback info: the decoded size, and the file's own
+/// when the stream is scaled down from it. The shorter sides are compared, as the element
+/// reports an anamorphic picture at its display width and a rotated one turned. Until the
+/// element knows its size the line is a placeholder, so the lines under it stay in place.
+fn video_resolution_label(decoded: Option<(u32, u32)>, source: Option<(i32, i32)>) -> String {
+    let Some((w, h)) = decoded.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return "Video resolution: …".to_string();
+    };
+    let scaled_from = source.filter(|(sw, sh)| *sw > 0 && *sh > 0).filter(|(sw, sh)| {
+        i64::from(w.min(h)) + SCALED_DOWN_TOLERANCE_PX < i64::from(*sw.min(sh))
+    });
+    match scaled_from {
+        Some((sw, sh)) => format!("Video resolution: {w}x{h} (source {sw}x{sh})"),
+        None => format!("Video resolution: {w}x{h}"),
+    }
+}
+
 fn episode_tooltip_label(ep: &BaseItemDto) -> String {
     match ep.episode_code() {
         Some(code) => format!("{code} - {}", ep.name),
@@ -936,6 +972,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let base_offset = use_state(|| if resume_secs > 5.0 { resume_secs } else { 0.0 });
     let seek_generation = use_state(|| 0u64);
     let loaded = use_state_eq(LoadedBar::default);
+    let decoded_size = use_state_eq(|| Option::<DecodedSize>::None);
     // How many seconds the server has sent of the fMP4 stream of a play session.
     let server_sent = use_state_eq(|| Option::<(String, f64)>::None);
     let current_time = use_state(|| *base_offset);
@@ -1185,6 +1222,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             &hls_session_id,
         )
     });
+    let video_key = format!("{}:{}", stream_url.as_deref().unwrap_or(""), *seek_generation);
 
     // For a remux or transcode the element reports only the seconds it has parsed as loaded,
     // though it has downloaded more: every 2 s while such a stream plays, ask the server how
@@ -1337,9 +1375,32 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    // The size the element decodes, for the playback info. `loadedmetadata` and `resize` tell
+    // it, but Safari's own HLS can still report 0x0 at the first and may never send the second,
+    // so the events of a playing element read it too: two integers, and no update when they
+    // are the ones already known.
+    let refresh_decoded_size = {
+        let video_ref = video_ref.clone();
+        let decoded_size = decoded_size.clone();
+        let video_key = video_key.clone();
+        Callback::from(move |_: ()| {
+            let Some(v) = video_ref.cast::<HtmlVideoElement>() else {
+                return;
+            };
+            let (width, height) = (v.video_width(), v.video_height());
+            let known = (*decoded_size)
+                .as_ref()
+                .is_some_and(|d| d.width == width && d.height == height && d.video_key == video_key);
+            if !known {
+                decoded_size.set(Some(DecodedSize { video_key: video_key.clone(), width, height }));
+            }
+        })
+    };
+
     let on_timeupdate = {
         let video_ref = video_ref.clone();
         let refresh_loaded = refresh_loaded.clone();
+        let refresh_decoded_size = refresh_decoded_size.clone();
         let current_time = current_time.clone();
         let duration_secs = duration_secs.clone();
         let is_buffering = is_buffering.clone();
@@ -1364,6 +1425,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 }
                 *last_video_time.borrow_mut() = t;
                 refresh_loaded.emit(());
+                refresh_decoded_size.emit(());
                 if scrubbing_active {
                     return;
                 }
@@ -2059,7 +2121,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
         None => html! {},
     };
     let ends_at = format_ends_at(remaining);
-    let video_key = format!("{}:{}", stream_url.as_deref().unwrap_or(""), *seek_generation);
     let osd_cls = if *osd_visible { "" } else { "jf-osd-hidden" };
     let root_osd_cls = if *osd_visible {
         "jf-osd-active"
@@ -2111,7 +2172,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         >
             <video
                 ref={video_ref.clone()}
-                key={video_key}
+                key={video_key.clone()}
                 class="jf-player-video"
                 style={format!("object-fit:{};", aspect.css_object_fit())}
                 src={stream_url}
@@ -2120,12 +2181,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 playsinline=true
                 ontimeupdate={on_timeupdate}
                 onended={on_ended}
+                onresize={refresh_decoded_size.reform(|_: Event| ())}
                 onloadedmetadata={Callback::from({
                     let video_ref = video_ref.clone();
                     let duration_secs = duration_secs.clone();
                     let refresh_loaded = refresh_loaded.clone();
+                    let refresh_decoded_size = refresh_decoded_size.clone();
                     let base = *base_offset;
                     move |_| {
+                        refresh_decoded_size.emit(());
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && is_direct
                         {
@@ -2185,6 +2249,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let is_buffering = is_buffering.clone();
                     let video_ref = video_ref.clone();
                     let refresh_loaded = refresh_loaded.clone();
+                    let refresh_decoded_size = refresh_decoded_size.clone();
                     move |_| {
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.ready_state() >= 2
@@ -2192,6 +2257,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             is_buffering.set(false);
                         }
                         refresh_loaded.emit(());
+                        // A player that knew no size at `loadedmetadata` and never starts.
+                        refresh_decoded_size.emit(());
                     }
                 })}
                 onprogress={Callback::from({
@@ -2230,8 +2297,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let autoplay_blocked = autoplay_blocked.clone();
                     let osd_visible = osd_visible.clone();
                     let video_ref = video_ref.clone();
+                    let refresh_decoded_size = refresh_decoded_size.clone();
                     move |_| {
                         is_buffering.set(false);
+                        refresh_decoded_size.emit(());
                         if !*is_paused
                             && let Some(v) = video_ref.cast::<HtmlVideoElement>()
                             && v.paused()
@@ -2263,12 +2332,14 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     let autoplay_blocked = autoplay_blocked.clone();
                     let playback_error = playback_error.clone();
                     let auto_restart = auto_restart.clone();
+                    let refresh_decoded_size = refresh_decoded_size.clone();
                     move |_| {
                         is_buffering.set(false);
                         is_paused.set(false);
                         autoplay_blocked.set(false);
                         playback_error.set(None);
                         auto_restart.borrow_mut().played();
+                        refresh_decoded_size.emit(());
                     }
                 })}
                 onseeked={Callback::from({
@@ -2698,6 +2769,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
                             _ => None,
                         })
                         .unwrap_or_else(|| "Unknown".to_string());
+                    let resolution_line = video_resolution_label(
+                        decoded_size_for((*decoded_size).as_ref(), &video_key),
+                        video_stream.as_ref().and_then(|v| v.width.zip(v.height)),
+                    );
                     let vid_codec = video_stream
                         .as_ref()
                         .and_then(|v| v.codec.clone())
@@ -2728,6 +2803,8 @@ pub fn video_player(props: &PlayerProps) -> Html {
                                     "Loaded ahead: {:.0} s",
                                     loaded_ahead_secs(&drawn_loaded, *current_time, *duration_secs)
                                 )}</div>
+                                // On a receiver the element here does not show the picture.
+                                <div>{resolution_line}</div>
                             }
                             <div>{format!("Quality: {}", quality.summary_label())}</div>
                             <div>{format!("Aspect ratio: {}", aspect.label())}</div>
@@ -3238,6 +3315,90 @@ pub fn video_player(props: &PlayerProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_resolution_is_the_decoded_size() {
+        // Direct play, or a transcode that keeps the size: one resolution.
+        assert_eq!(
+            video_resolution_label(Some((1920, 1080)), Some((1920, 1080))),
+            "Video resolution: 1920x1080",
+        );
+        // A quality preset scaled the stream down: both, the played one first.
+        assert_eq!(
+            video_resolution_label(Some((854, 480)), Some((1920, 1080))),
+            "Video resolution: 854x480 (source 1920x1080)",
+        );
+        // The item has no size for its video stream.
+        assert_eq!(
+            video_resolution_label(Some((1280, 720)), None),
+            "Video resolution: 1280x720",
+        );
+        assert_eq!(
+            video_resolution_label(Some((1280, 720)), Some((0, 0))),
+            "Video resolution: 1280x720",
+        );
+    }
+
+    #[test]
+    fn video_resolution_names_the_source_only_when_scaled_down() {
+        // Anamorphic video played directly: the element reports the display-aspect width.
+        assert_eq!(
+            video_resolution_label(Some((1024, 576)), Some((720, 576))),
+            "Video resolution: 1024x576",
+        );
+        // Rotated phone video: the element reports the turned picture.
+        assert_eq!(
+            video_resolution_label(Some((1080, 1920)), Some((1920, 1080))),
+            "Video resolution: 1080x1920",
+        );
+        // A transcode rounds an odd source size to an even one.
+        assert_eq!(
+            video_resolution_label(Some((854, 480)), Some((853, 480))),
+            "Video resolution: 854x480",
+        );
+        assert_eq!(
+            video_resolution_label(Some((1918, 1078)), Some((1920, 1080))),
+            "Video resolution: 1918x1078",
+        );
+        // The first size past that rounding counts as scaled down.
+        assert_eq!(
+            video_resolution_label(Some((1916, 1077)), Some((1920, 1080))),
+            "Video resolution: 1916x1077 (source 1920x1080)",
+        );
+        // An anamorphic source scaled down by a quality preset.
+        assert_eq!(
+            video_resolution_label(Some((854, 480)), Some((720, 576))),
+            "Video resolution: 854x480 (source 720x576)",
+        );
+        // A rotated source scaled down.
+        assert_eq!(
+            video_resolution_label(Some((480, 854)), Some((1920, 1080))),
+            "Video resolution: 480x854 (source 1920x1080)",
+        );
+    }
+
+    #[test]
+    fn video_resolution_is_a_placeholder_until_the_size_is_known() {
+        // The line keeps its place while a new stream starts: no size yet, never a wrong one.
+        assert_eq!(video_resolution_label(None, Some((1920, 1080))), "Video resolution: …");
+        assert_eq!(video_resolution_label(None, None), "Video resolution: …");
+        // An element without metadata reports 0x0.
+        assert_eq!(
+            video_resolution_label(Some((0, 0)), Some((1920, 1080))),
+            "Video resolution: …",
+        );
+        assert_eq!(video_resolution_label(Some((1920, 0)), None), "Video resolution: …");
+    }
+
+    #[test]
+    fn decoded_size_belongs_to_the_current_stream() {
+        let reported = DecodedSize { video_key: "a:0".to_string(), width: 1920, height: 1080 };
+        assert_eq!(decoded_size_for(Some(&reported), "a:0"), Some((1920, 1080)));
+        // Another quality, audio track or seek restart: a new element, size not known yet.
+        assert_eq!(decoded_size_for(Some(&reported), "b:0"), None);
+        assert_eq!(decoded_size_for(Some(&reported), "a:1"), None);
+        assert_eq!(decoded_size_for(None, "a:0"), None);
+    }
 
     #[test]
     fn only_progressive_transcodes_use_short_tokens() {
