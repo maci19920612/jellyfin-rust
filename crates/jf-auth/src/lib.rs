@@ -283,6 +283,15 @@ pub async fn authenticate_token(
                 now_playing_item_id: None,
                 position_ticks: 0,
                 is_paused: false,
+                audio_stream_index: None,
+                subtitle_stream_index: None,
+                media_source_id: None,
+                play_method: None,
+                last_playback_check_in: None,
+                playback_item_id: None,
+                playback_started_at: None,
+                stop_requested_at: None,
+                uses_socket: false,
             };
             return Ok((admin, synthetic));
         }

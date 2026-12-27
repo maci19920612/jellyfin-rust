@@ -167,6 +167,53 @@ pub struct SessionInfoDto {
     pub supports_media_control: bool,
     pub supports_remote_control: bool,
     pub server_id: String,
+    /// Always empty: what a client says it can do isn't kept.
+    pub playable_media_types: Vec<String>,
+    /// Always empty, as `PlayableMediaTypes`.
+    pub supported_commands: Vec<String>,
+    pub has_custom_device_name: bool,
+    pub play_state: PlayerStateInfoDto,
+    /// What the session plays, if it is a library item that the caller may see. Absent also when
+    /// the session is taken to be gone: its last report is too old, or it doesn't answer a stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub now_playing_item: Option<Box<BaseItemDto>>,
+    /// When the session last sent a playback report; the year 1 if it never did, as upstream.
+    pub last_playback_check_in: String,
+}
+
+/// How a session plays its item, from its last playback report.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+#[derive(utoipa::ToSchema)]
+pub struct PlayerStateInfoDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ticks: Option<i64>,
+    pub can_seek: bool,
+    pub is_paused: bool,
+    /// Always false: reports of it aren't kept.
+    pub is_muted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_stream_index: Option<i64>,
+    /// -1 when subtitles are off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_stream_index: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub play_method: Option<String>,
+    pub repeat_mode: String,
+    pub playback_order: String,
+}
+
+impl PlayerStateInfoDto {
+    fn idle() -> Self {
+        Self {
+            repeat_mode: "RepeatNone".to_string(),
+            playback_order: "Default".to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 impl SessionInfoDto {
@@ -184,7 +231,32 @@ impl SessionInfoDto {
             supports_media_control: false,
             supports_remote_control: false,
             server_id: server_id.to_string(),
+            playable_media_types: Vec::new(),
+            supported_commands: Vec::new(),
+            has_custom_device_name: false,
+            play_state: PlayerStateInfoDto::idle(),
+            now_playing_item: None,
+            last_playback_check_in: session
+                .last_playback_check_in
+                .clone()
+                .unwrap_or_else(|| "0001-01-01T00:00:00.0000000Z".to_string()),
         }
+    }
+
+    /// Adds what the session plays: `item`, as its last playback report says.
+    pub fn with_now_playing(mut self, session: &SessionRow, item: BaseItemDto) -> Self {
+        self.play_state = PlayerStateInfoDto {
+            position_ticks: Some(session.position_ticks),
+            can_seek: true,
+            is_paused: session.is_paused,
+            audio_stream_index: session.audio_stream_index,
+            subtitle_stream_index: session.subtitle_stream_index,
+            media_source_id: session.media_source_id.clone(),
+            play_method: session.play_method.clone(),
+            ..PlayerStateInfoDto::idle()
+        };
+        self.now_playing_item = Some(Box::new(item));
+        self
     }
 }
 

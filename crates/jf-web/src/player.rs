@@ -1082,6 +1082,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let item_id = props.item.id.clone();
         let streams = streams.clone();
         let duration_secs = duration_secs.clone();
+        let start_ticks = (*base_offset * 10_000_000.0) as i64;
         use_effect_with(item_id.clone(), move |_| {
             spawn_local(async move {
                 if let Ok(info) = api::fetch_playback_info(&auth, &item_id).await
@@ -1099,7 +1100,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 let _ = api::post_empty(
                     "/Sessions/Playing",
                     Some(&auth.token),
-                    Some(&json!({ "ItemId": item_id, "PositionTicks": 0 })),
+                    Some(&json!({ "ItemId": item_id, "PositionTicks": start_ticks })),
                 )
                 .await;
             });
@@ -1132,14 +1133,16 @@ pub fn video_player(props: &PlayerProps) -> Html {
     {
         let auth = props.auth.clone();
         let item_id = props.item.id.clone();
-        let current_time = current_time.clone();
-        let is_paused = is_paused.clone();
+        // A state handle keeps the value of the render it was cloned in, and the interval outlives
+        // that render: it reads what the latest one left here.
+        let now = use_mut_ref(|| (0.0, false));
+        *now.borrow_mut() = (*current_time, *is_paused);
         use_effect_with(item_id.clone(), move |_| {
             let interval = Interval::new(10_000, move || {
                 let auth = auth.clone();
                 let item_id = item_id.clone();
-                let ticks = (*current_time * 10_000_000.0) as i64;
-                let paused = *is_paused;
+                let (seconds, paused) = *now.borrow();
+                let ticks = (seconds * 10_000_000.0) as i64;
                 spawn_local(async move {
                     let _ = api::post_empty(
                         "/Sessions/Playing/Progress",

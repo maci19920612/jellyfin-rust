@@ -119,6 +119,7 @@ use utoipa::{Modify, OpenApi};
         crate::routes::remote::remote_image_providers,
         crate::routes::remote::download_remote_image,
         crate::routes::sessions::list_sessions,
+        crate::routes::sessions::send_playstate_command,
         crate::routes::sessions::report_playing_start,
         crate::routes::sessions::report_playing_progress,
         crate::routes::sessions::report_playing_stopped,

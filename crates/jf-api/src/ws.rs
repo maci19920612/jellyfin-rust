@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
@@ -53,9 +57,61 @@ pub struct HubEvent {
     message: WsOutboundMessage,
 }
 
+/// How often a client must be heard from, in seconds, as it is told in `ForceKeepAlive`.
+const KEEP_ALIVE_SECS: u64 = 60;
+
+/// A socket that wasn't heard from for this long is closed: its device is gone, or lost its
+/// network without a word.
+const SILENCE_LIMIT: Duration = Duration::from_secs(KEEP_ALIVE_SECS * 3 / 2);
+
+/// The connected sockets by session, for messages that are for one session only.
+#[derive(Default)]
+struct SessionSockets {
+    next_socket: u64,
+    by_session: HashMap<String, Vec<SessionSocket>>,
+}
+
+struct SessionSocket {
+    id: u64,
+    tx: mpsc::Sender<WsOutboundMessage>,
+    since: Instant,
+    /// When the client last sent anything.
+    heard: Instant,
+}
+
+/// Takes the socket off the hub when it is dropped.
+struct SocketRegistration {
+    hub: WsHub,
+    session_id: String,
+    socket: u64,
+}
+
+impl SocketRegistration {
+    fn heard(&self) {
+        let mut sessions = self.hub.sessions();
+        let sockets = sessions.by_session.get_mut(&self.session_id).into_iter().flatten();
+        for socket in sockets.filter(|s| s.id == self.socket) {
+            socket.heard = Instant::now();
+        }
+    }
+}
+
+impl Drop for SocketRegistration {
+    fn drop(&mut self) {
+        let mut sessions = self.hub.sessions();
+        if let Some(sockets) = sessions.by_session.get_mut(&self.session_id) {
+            sockets.retain(|s| s.id != self.socket);
+            if sockets.is_empty() {
+                sessions.by_session.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WsHub {
     tx: broadcast::Sender<HubEvent>,
+    sessions: Arc<Mutex<SessionSockets>>,
 }
 
 impl Default for WsHub {
@@ -67,7 +123,56 @@ impl Default for WsHub {
 impl WsHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
-        Self { tx }
+        Self { tx, sessions: Arc::default() }
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, SessionSockets> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a socket of `session_id`, which gets the session's messages through `tx`.
+    fn register(&self, session_id: &str, tx: mpsc::Sender<WsOutboundMessage>) -> SocketRegistration {
+        let mut sessions = self.sessions();
+        sessions.next_socket += 1;
+        let socket = sessions.next_socket;
+        sessions.by_session.entry(session_id.to_string()).or_default().push(SessionSocket {
+            id: socket,
+            tx,
+            since: Instant::now(),
+            heard: Instant::now(),
+        });
+        SocketRegistration { hub: self.clone(), session_id: session_id.to_string(), socket }
+    }
+
+    /// Whether the session has a socket open, so that it gets playback commands.
+    pub fn is_connected(&self, session_id: &str) -> bool {
+        self.sessions().by_session.contains_key(session_id)
+    }
+
+    /// How long a client has surely had something it was sent `ago`: from then, or from its
+    /// connection if that is later, until it was last heard from on the same socket. A socket whose
+    /// network is away counts only until it went.
+    pub fn received_for(&self, session_id: &str, ago: Duration) -> Duration {
+        let now = Instant::now();
+        let sent = now.checked_sub(ago).unwrap_or(now);
+        let sessions = self.sessions();
+        let sockets = sessions.by_session.get(session_id).into_iter().flatten();
+        sockets
+            .map(|s| s.heard.saturating_duration_since(s.since.max(sent)))
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Asks the player of one session for something, as upstream's `Playstate` message. A session
+    /// without a socket doesn't get it.
+    pub fn send_playstate(&self, session_id: &str, data: Value) {
+        let message = playstate_message(data);
+        for socket in self.sessions().by_session.get(session_id).into_iter().flatten() {
+            // Its queue is full (the client doesn't read), or the connection is just ending.
+            if socket.tx.try_send(message.clone()).is_err() {
+                warn!("a websocket took no playstate command; dropped");
+            }
+        }
     }
 
     fn publish(&self, audience: Audience, message_type: impl Into<String>, data: Option<Value>) {
@@ -99,6 +204,14 @@ impl WsHub {
     }
 }
 
+fn playstate_message(data: Value) -> WsOutboundMessage {
+    WsOutboundMessage {
+        message_type: "Playstate".to_string(),
+        message_id: new_id(),
+        data: Some(data),
+    }
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/socket", get(ws_handler))
@@ -123,7 +236,8 @@ async fn ws_handler(
 ) -> Response {
     let user_id = auth.user.id.clone();
     let user_name = auth.user.name.clone();
-    ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, user_name))
+    let session_id = auth.session.id;
+    ws.on_upgrade(move |socket| handle_socket(socket, state, user_id, user_name, session_id))
 }
 
 #[utoipa::path(
@@ -142,7 +256,8 @@ async fn ws_handler(
 fn ws_handler_doc_alias_1() {}
 
 
-/// Forwards hub events addressed to `user_id`, plus direct replies, to `sink`. A client that
+/// Forwards hub events addressed to `user_id`, plus direct messages (replies, and commands for the
+/// socket's session), to `sink`. A client that
 /// falls behind the broadcast channel misses the skipped messages but keeps receiving.
 pub async fn pump_messages<S>(
     mut sink: S,
@@ -179,7 +294,13 @@ pub async fn pump_messages<S>(
     }
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, user_id: String, user_name: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    user_id: String,
+    user_name: String,
+    session_id: String,
+) {
     debug!(user = %user_name, "websocket connected");
     let (mut sender, mut receiver) = socket.split();
     let rx = state.ws_hub.subscribe();
@@ -188,15 +309,27 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String, user
     let hello = WsOutboundMessage {
         message_type: "ForceKeepAlive".to_string(),
         message_id: new_id(),
-        data: Some(json!(60)),
+        data: Some(json!(KEEP_ALIVE_SECS)),
     };
     if let Ok(text) = serde_json::to_string(&hello) {
         let _ = sender.send(Message::Text(text.into())).await;
     }
 
+    let registration = state.ws_hub.register(&session_id, direct_tx.clone());
+    if let Err(err) = state.db.mark_session_uses_socket(&session_id).await {
+        warn!(error = %err, "couldn't note the session's websocket");
+    }
+    // A stop that the session hasn't answered may have been lost with its last connection. Looked
+    // up after the registration, so that one asked for meanwhile comes one way or the other.
+    if let Ok(Some(session)) = state.db.get_session_by_id(&session_id).await
+        && session.stop_requested_at.is_some()
+    {
+        let _ = direct_tx.try_send(playstate_message(json!({ "Command": "Stop" })));
+    }
     let send_task = tokio::spawn(pump_messages(sender, rx, direct_rx, user_id));
 
-    while let Some(Ok(frame)) = receiver.next().await {
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(SILENCE_LIMIT, receiver.next()).await {
+        registration.heard();
         match frame {
             Message::Text(text) => {
                 if let Ok(inbound) = serde_json::from_str::<WsInboundMessage>(&text)
@@ -217,4 +350,49 @@ async fn handle_socket(socket: WebSocket, state: AppState, user_id: String, user
     }
 
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_socket_has_received_nothing_since() {
+        let hub = WsHub::new();
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        assert_eq!(hub.received_for("s1", Duration::from_secs(40)), Duration::ZERO);
+        let (tx, _rx) = mpsc::channel(4);
+        let socket = hub.register("s1", tx);
+        // Connected ten minutes ago and last heard from before the command was sent.
+        let set = |since, heard| {
+            let mut sessions = hub.sessions();
+            let s = &mut sessions.by_session.get_mut("s1").unwrap()[0];
+            (s.since, s.heard) = (since, heard);
+        };
+        set(ago(600), ago(45));
+        assert_eq!(hub.received_for("s1", Duration::from_secs(40)), Duration::ZERO);
+        socket.heard();
+        let had = hub.received_for("s1", Duration::from_secs(40));
+        assert!((39..=41).contains(&had.as_secs()), "{had:?}");
+        // Sent long ago, but the client is only just back.
+        set(ago(2), ago(0));
+        assert!(hub.received_for("s1", Duration::from_secs(600)).as_secs() <= 3);
+    }
+
+    #[test]
+    fn a_closed_socket_is_forgotten() {
+        let hub = WsHub::new();
+        let (first_tx, mut first_rx) = mpsc::channel(4);
+        let (second_tx, mut second_rx) = mpsc::channel(4);
+        let first = hub.register("s1", first_tx);
+        let second = hub.register("s1", second_tx);
+        drop(first);
+        assert!(hub.is_connected("s1"));
+        hub.send_playstate("s1", json!({ "Command": "Pause" }));
+        assert!(first_rx.try_recv().is_err());
+        assert_eq!(second_rx.try_recv().unwrap().message_type, "Playstate");
+        drop(second);
+        assert!(!hub.is_connected("s1"));
+        assert!(hub.sessions().by_session.is_empty());
+    }
 }

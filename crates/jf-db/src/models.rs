@@ -42,6 +42,37 @@ pub struct SessionRow {
     pub now_playing_item_id: Option<String>,
     pub position_ticks: i64,
     pub is_paused: bool,
+    /// The tracks in use, as media stream indexes; a subtitle of -1 is off, null is not known.
+    pub audio_stream_index: Option<i64>,
+    pub subtitle_stream_index: Option<i64>,
+    pub media_source_id: Option<String>,
+    pub play_method: Option<String>,
+    /// When the session last sent a playback report.
+    pub last_playback_check_in: Option<String>,
+    /// The session's playback, also after it stopped: its item and when it started.
+    pub playback_item_id: Option<String>,
+    pub playback_started_at: Option<String>,
+    /// When the session was asked to stop; null once it stopped or started another playback.
+    pub stop_requested_at: Option<String>,
+    /// Whether the session ever opened a WebSocket, on which it gets playback commands.
+    pub uses_socket: bool,
+}
+
+/// What a playback report says of its session, see [`crate::Db::update_session_playback`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionPlayback {
+    /// Null when nothing plays.
+    pub item_id: Option<String>,
+    pub position_ticks: i64,
+    pub is_paused: bool,
+    pub audio_stream_index: Option<i64>,
+    pub subtitle_stream_index: Option<i64>,
+    pub media_source_id: Option<String>,
+    pub play_method: Option<String>,
+    /// See the same fields of [`SessionRow`].
+    pub playback_item_id: Option<String>,
+    pub playback_started_at: Option<String>,
+    pub stop_requested_at: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

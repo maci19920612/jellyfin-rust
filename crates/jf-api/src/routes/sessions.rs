@@ -1,11 +1,13 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Duration, Utc};
 use http::StatusCode;
-use jf_db::{ItemAccess, ItemRow, UserRow};
-use serde::Deserialize;
+use jf_db::{ItemAccess, ItemRow, SessionPlayback, SessionRow, UserRow};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
 
-use crate::dto::{SessionInfoDto, UserItemDataDto};
+use crate::dto::{BaseItemDto, SessionInfoDto, UserItemDataDto};
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
 use crate::state::AppState;
@@ -16,6 +18,7 @@ pub fn routes() -> Router<AppState> {
         .route("/Sessions/Playing", post(report_playing_start))
         .route("/Sessions/Playing/Progress", post(report_playing_progress))
         .route("/Sessions/Playing/Stopped", post(report_playing_stopped))
+        .route("/Sessions/{session_id}/Playing/{command}", post(send_playstate_command))
         .route("/Sessions/Capabilities", post(capabilities_noop))
         .route("/Sessions/Capabilities/Full", post(capabilities_noop))
         .route(
@@ -48,6 +51,85 @@ struct PlaybackReportBody {
     is_paused: bool,
     #[serde(default, alias = "playSessionId")]
     play_session_id: Option<String>,
+    /// The tracks in use, as media stream indexes; a subtitle of -1 is off.
+    #[serde(default, alias = "audioStreamIndex", deserialize_with = "number_or_none")]
+    audio_stream_index: Option<i64>,
+    #[serde(default, alias = "subtitleStreamIndex", deserialize_with = "number_or_none")]
+    subtitle_stream_index: Option<i64>,
+    #[serde(default, alias = "mediaSourceId", deserialize_with = "text_or_none")]
+    media_source_id: Option<String>,
+    #[serde(default, alias = "playMethod", deserialize_with = "play_method_or_none")]
+    play_method: Option<String>,
+}
+
+/// A number, also written as a string; anything else is none, so that an odd detail doesn't cost
+/// the whole report.
+fn number_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(value.as_i64().or_else(|| value.as_str()?.parse().ok()))
+}
+
+/// A string; anything else is none, as in [`number_or_none`].
+fn text_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(d)?.as_str().map(str::to_string))
+}
+
+/// One of upstream's play methods; anything else is none, since a client may fail on it.
+fn play_method_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let known = ["DirectPlay", "DirectStream", "Transcode"];
+    Ok(text_or_none(d)?.filter(|method| known.contains(&method.as_str())))
+}
+
+/// How long after its last playback report a session is still taken to play. A player reports
+/// every few seconds while it plays, so after this it is gone (upstream's time).
+const PLAYING_FOR: Duration = Duration::minutes(5);
+
+/// The same for a paused session: many players report nothing during a pause.
+const PAUSED_FOR: Duration = Duration::minutes(15);
+
+/// How long a session that was asked to stop has for its last report. Without one it is gone, and
+/// no longer listed as playing: its playback went on elsewhere.
+const STOPPING_FOR: Duration = Duration::seconds(5);
+
+/// A session that still plays on after it has had a stop command for this long doesn't obey such
+/// commands, and is taken to play on for its user.
+const OBEYS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A progress report of a playback that stopped so short a time ago was sent before the stop and
+/// overtaken by it.
+const OVERTAKEN_FOR: Duration = Duration::seconds(5);
+
+fn parse_date(date: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(date).ok().map(|d| d.with_timezone(&Utc))
+}
+
+/// The id of the item the session plays, unless its last report is too old, or it was asked to stop
+/// since and doesn't answer.
+fn now_playing_id(session: &SessionRow, now: DateTime<Utc>) -> Option<&str> {
+    let id = session.now_playing_item_id.as_deref()?;
+    let reported = parse_date(session.last_playback_check_in.as_deref()?)?;
+    let asked_to_stop = session.stop_requested_at.as_deref().and_then(parse_date);
+    if asked_to_stop.is_some_and(|asked| reported < asked && now - asked > STOPPING_FOR) {
+        return None;
+    }
+    let limit = if session.is_paused { PAUSED_FOR } else { PLAYING_FOR };
+    (now - reported <= limit).then_some(id)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct SessionsQuery {
+    /// Only the sessions that take playback commands now.
+    #[serde(alias = "ControllableByUserId")]
+    controllable_by_user_id: Option<String>,
+    /// Only the sessions of this device.
+    #[serde(alias = "DeviceId")]
+    device_id: Option<String>,
+    /// Only the sessions that sent a request in the last so many seconds, if more than 0.
+    #[serde(alias = "ActiveWithinSeconds")]
+    active_within_seconds: Option<i64>,
 }
 
 #[utoipa::path(
@@ -55,6 +137,8 @@ struct PlaybackReportBody {
     path = "/Sessions",
     tag = "Sessions",
     summary = "List sessions",
+    description = "The user's own sessions, or everyone's for an admin, with the library item each plays.",
+    params(SessionsQuery),
     responses(
         (status = 200, description = "Success", body = Vec<SessionInfoDto>),
         (status = 401, description = "Not signed in"),
@@ -65,7 +149,9 @@ struct PlaybackReportBody {
 async fn list_sessions(
     auth: AuthUser,
     State(state): State<AppState>,
+    Query(q): Query<SessionsQuery>,
 ) -> Result<Json<Vec<SessionInfoDto>>, ApiError> {
+    let now = Utc::now();
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let sessions = state.db.list_sessions().await?;
     let mut dtos = Vec::with_capacity(sessions.len());
@@ -73,11 +159,121 @@ async fn list_sessions(
         if !auth.user.is_admin && s.user_id != auth.user.id {
             continue;
         }
-        if let Some(user) = state.db.get_user_by_id(&s.user_id).await? {
-            dtos.push(SessionInfoDto::from_rows(&s, &user, &server_id));
+        if q.device_id.as_ref().is_some_and(|id| !id.eq_ignore_ascii_case(&s.device_id)) {
+            continue;
         }
+        let connected = state.ws_hub.is_connected(&s.id);
+        if q.controllable_by_user_id.is_some() && !connected {
+            continue;
+        }
+        if let Some(seconds) = q.active_within_seconds.filter(|s| *s > 0)
+            && parse_date(&s.last_activity_date)
+                .is_none_or(|active| (now - active).num_seconds() > seconds)
+        {
+            continue;
+        }
+        let Some(user) = state.db.get_user_by_id(&s.user_id).await? else {
+            continue;
+        };
+        let mut dto = SessionInfoDto::from_rows(&s, &user, &server_id);
+        dto.supports_media_control = connected;
+        dto.supports_remote_control = connected;
+        if let Some(item) = now_playing_item(&state, &auth.user, &s, &server_id, now).await? {
+            dto = dto.with_now_playing(&s, item);
+        }
+        dtos.push(dto);
     }
     Ok(Json(dtos))
+}
+
+/// What `session` plays now, if it is a library item that `viewer` may see.
+async fn now_playing_item(
+    state: &AppState,
+    viewer: &UserRow,
+    session: &SessionRow,
+    server_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<BaseItemDto>, ApiError> {
+    let Some(id) = now_playing_id(session, now) else {
+        return Ok(None);
+    };
+    let access = ItemAccess::for_user(viewer);
+    let Some(item) = state.db.get_item_with_access(id, access.as_ref()).await? else {
+        return Ok(None);
+    };
+    let images = state.db.get_item_images(&item.id).await?;
+    Ok(Some(BaseItemDto::from_item(&item, server_id, Some(&images), None, viewer.is_admin)))
+}
+
+/// Upstream's `PlaystateCommand`s.
+const PLAYSTATE_COMMANDS: [&str; 9] = [
+    "Stop",
+    "Pause",
+    "Unpause",
+    "NextTrack",
+    "PreviousTrack",
+    "Seek",
+    "Rewind",
+    "FastForward",
+    "PlayPause",
+];
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct PlaystateQuery {
+    /// Where to seek to, for `Seek`.
+    #[serde(alias = "SeekPositionTicks")]
+    seek_position_ticks: Option<i64>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/Sessions/{session_id}/Playing/{command}",
+    tag = "Sessions",
+    summary = "Send a playback command to a session",
+    description = "Sends a `Playstate` message to the WebSockets of the session. One without a WebSocket doesn't get it, but for a `Stop`: that is sent when it connects, unless it has reported a stop or a new playback by then. A user may command their own sessions, an admin every session; any other is not found. Success doesn't mean that the session obeyed: its next playback report shows that.",
+    params(
+        ("session_id" = String, Path, description = "Session id"),
+        ("command" = String, Path, description = "Stop, Pause, Unpause, NextTrack, PreviousTrack, Seek, Rewind, FastForward or PlayPause"),
+        PlaystateQuery,
+    ),
+    responses(
+        (status = 204, description = "Success"),
+        (status = 400, description = "Unknown command"),
+        (status = 401, description = "Not signed in"),
+        (status = 404, description = "Not found"),
+    ),
+    security(("token" = [])),
+)]
+async fn send_playstate_command(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path((session_id, command)): Path<(String, String)>,
+    Query(q): Query<PlaystateQuery>,
+) -> Result<StatusCode, ApiError> {
+    let Some(command) = PLAYSTATE_COMMANDS.into_iter().find(|c| c.eq_ignore_ascii_case(&command))
+    else {
+        return Err(ApiError::BadRequest("Unknown playback command".to_string()));
+    };
+    let session = state
+        .db
+        .get_session_by_id(&session_id)
+        .await?
+        // The same answer as for no session, so nobody can probe for other users' sessions.
+        .filter(|s| auth.user.is_admin || s.user_id == auth.user.id)
+        .ok_or_else(|| ApiError::NotFound("Session not found".to_string()))?;
+    let mut data = json!({ "Command": command, "ControllingUserId": auth.user.id });
+    if let Some(ticks) = q.seek_position_ticks {
+        data["SeekPositionTicks"] = json!(ticks);
+    }
+    if command == "Stop" {
+        let _not_during_a_report = state.playback_reports.lock().await;
+        state.db.request_session_stop(&session.id).await?;
+    }
+    state.ws_hub.send_playstate(&session.id, data);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
@@ -154,6 +350,150 @@ async fn classify_report(
     Ok(Reported::Other(id.to_string()))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReportKind {
+    Start,
+    Progress,
+    Stopped,
+}
+
+/// Records a playback report: what the session plays, and the user's position of the item.
+///
+/// The position is the latest playback's. One that started earlier, on another device, sets it
+/// only by playing on, and is the latest from then: when it is paused or stops after the later one
+/// set the position, it says nothing new (it was left paused there, or gave the playback away). A
+/// session that was asked to stop and hasn't yet (its network was away) doesn't set it by playing
+/// on either, unless it doesn't obey such commands: it never had a WebSocket, or it has had the
+/// command for a while and plays on all the same. A session's playback is that of the item it
+/// reported last: a report of another item counts as a new playback.
+async fn record_report(
+    state: &AppState,
+    auth: &AuthUser,
+    body: &PlaybackReportBody,
+    kind: ReportKind,
+) -> Result<(), ApiError> {
+    let reported = classify_report(state, &auth.user, body.item_id.as_deref()).await?;
+    if matches!(reported, Reported::Hidden) && kind != ReportKind::Stopped {
+        return Ok(());
+    }
+    let _one_at_a_time = state.playback_reports.lock().await;
+    let now = Utc::now();
+    // As the report before this one left it. An API key's session is not stored.
+    let session = state
+        .db
+        .get_session_by_id(&auth.session.id)
+        .await?
+        .unwrap_or_else(|| auth.session.clone());
+
+    let id = reported.now_playing_id();
+    // How long ago the session's playback stopped, if it did.
+    let stopped_ago = match session.now_playing_item_id {
+        Some(_) => None,
+        None => session.last_playback_check_in.as_deref().and_then(parse_date).map(|at| now - at),
+    };
+    // A report long after the stop is of a new playback, whose start got lost.
+    let continues = kind != ReportKind::Start
+        && id.is_some()
+        && session.playback_item_id.as_deref() == id
+        && stopped_ago.is_none_or(|ago| ago < PLAYING_FOR);
+    if kind == ReportKind::Progress
+        && continues
+        && stopped_ago.is_some_and(|ago| ago < OVERTAKEN_FOR)
+    {
+        return Ok(());
+    }
+    let mut started_at = session
+        .playback_started_at
+        .clone()
+        .filter(|_| continues)
+        .unwrap_or_else(|| now.to_rfc3339());
+
+    let asked_ago = session
+        .stop_requested_at
+        .as_deref()
+        .and_then(parse_date)
+        .and_then(|asked| (now - asked).to_std().ok());
+    let disobeys = asked_ago
+        .is_some_and(|ago| state.ws_hub.received_for(&session.id, ago) > OBEYS_WITHIN);
+    let stop_requested_at = session.stop_requested_at.clone().filter(|_| continues && !disobeys);
+    let stopping = stop_requested_at.is_some() && session.uses_socket;
+
+    if let Reported::Item(item) = &reported
+        && kind != ReportKind::Start
+    {
+        let superseded =
+            continues && set_by_later_playback(state, &auth.user.id, &item.id, &started_at).await?;
+        // A report of the same place again, or one after the stop, is no playing on.
+        let plays_on = kind == ReportKind::Progress
+            && !body.is_paused
+            && !stopping
+            && session.now_playing_item_id.is_some()
+            && body.position_ticks != session.position_ticks;
+        if superseded && plays_on {
+            started_at = now.to_rfc3339();
+        }
+        if !superseded || plays_on {
+            state
+                .db
+                .update_playback_position(
+                    &auth.user.id,
+                    &item.id,
+                    body.position_ticks,
+                    item.runtime_ticks,
+                )
+                .await?;
+            state
+                .db
+                .set_position_playback_started_at(&auth.user.id, &item.id, &started_at)
+                .await?;
+        }
+    }
+
+    // The stop of the item before, overtaken by the start of this one.
+    if kind == ReportKind::Stopped
+        && matches!(reported, Reported::Item(_))
+        && !continues
+        && session.now_playing_item_id.is_some()
+    {
+        return Ok(());
+    }
+    let playback = if kind == ReportKind::Stopped {
+        SessionPlayback {
+            playback_item_id: session.playback_item_id,
+            playback_started_at: session.playback_started_at,
+            ..Default::default()
+        }
+    } else {
+        SessionPlayback {
+            item_id: id.map(str::to_string),
+            position_ticks: body.position_ticks,
+            is_paused: body.is_paused,
+            audio_stream_index: body.audio_stream_index,
+            subtitle_stream_index: body.subtitle_stream_index,
+            media_source_id: body.media_source_id.clone(),
+            play_method: body.play_method.clone(),
+            playback_item_id: id.map(str::to_string),
+            playback_started_at: Some(started_at),
+            stop_requested_at,
+        }
+    };
+    state.db.update_session_playback(&auth.session.id, &playback, now).await?;
+    Ok(())
+}
+
+/// Whether the user's position of the item was last set by a playback that started after
+/// `started_at`.
+async fn set_by_later_playback(
+    state: &AppState,
+    user_id: &str,
+    item_id: &str,
+    started_at: &str,
+) -> Result<bool, ApiError> {
+    let setter = state.db.position_playback_started_at(user_id, item_id).await?;
+    let setter = setter.as_deref().and_then(parse_date);
+    Ok(setter.zip(parse_date(started_at)).is_some_and(|(setter, this)| setter > this))
+}
+
 #[utoipa::path(
     post,
     path = "/Sessions/Playing",
@@ -172,18 +512,7 @@ async fn report_playing_start(
     State(state): State<AppState>,
     Json(body): Json<PlaybackReportBody>,
 ) -> Result<StatusCode, ApiError> {
-    let reported = classify_report(&state, &auth.user, body.item_id.as_deref()).await?;
-    if !matches!(reported, Reported::Hidden) {
-        state
-            .db
-            .update_session_playback(
-                &auth.session.id,
-                reported.now_playing_id(),
-                body.position_ticks,
-                body.is_paused,
-            )
-            .await?;
-    }
+    record_report(&state, &auth, &body, ReportKind::Start).await?;
     if let Some(ref psid) = body.play_session_id {
         let _ = state
             .transcode
@@ -211,29 +540,7 @@ async fn report_playing_progress(
     State(state): State<AppState>,
     Json(body): Json<PlaybackReportBody>,
 ) -> Result<StatusCode, ApiError> {
-    let reported = classify_report(&state, &auth.user, body.item_id.as_deref()).await?;
-    if !matches!(reported, Reported::Hidden) {
-        state
-            .db
-            .update_session_playback(
-                &auth.session.id,
-                reported.now_playing_id(),
-                body.position_ticks,
-                body.is_paused,
-            )
-            .await?;
-    }
-    if let Reported::Item(item) = reported {
-        state
-            .db
-            .update_playback_position(
-                &auth.user.id,
-                &item.id,
-                body.position_ticks,
-                item.runtime_ticks,
-            )
-            .await?;
-    }
+    record_report(&state, &auth, &body, ReportKind::Progress).await?;
     if let Some(ref psid) = body.play_session_id {
         let _ = state
             .transcode
@@ -261,22 +568,7 @@ async fn report_playing_stopped(
     State(state): State<AppState>,
     Json(body): Json<PlaybackReportBody>,
 ) -> Result<StatusCode, ApiError> {
-    let reported = classify_report(&state, &auth.user, body.item_id.as_deref()).await?;
-    state
-        .db
-        .update_session_playback(&auth.session.id, None, 0, false)
-        .await?;
-    if let Reported::Item(item) = reported {
-        state
-            .db
-            .update_playback_position(
-                &auth.user.id,
-                &item.id,
-                body.position_ticks,
-                item.runtime_ticks,
-            )
-            .await?;
-    }
+    record_report(&state, &auth, &body, ReportKind::Stopped).await?;
     if let Some(ref psid) = body.play_session_id {
         let _ = state
             .transcode

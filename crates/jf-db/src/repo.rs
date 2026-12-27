@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::models::{
-    ItemAccess, ItemImageRow, ItemLocks, ItemQuery, ItemRow, LibraryRow, SessionRow,
+    ItemAccess, ItemImageRow, ItemLocks, ItemQuery, ItemRow, LibraryRow, SessionPlayback, SessionRow,
     UserItemDataRow, UserRow, VirtualItems,
 };
 use crate::{new_id, normalize_id};
@@ -291,6 +291,13 @@ impl Db {
             .await
     }
 
+    pub async fn get_session_by_id(&self, id: &str) -> Result<Option<SessionRow>, sqlx::Error> {
+        sqlx::query_as::<_, SessionRow>("SELECT * FROM sessions WHERE id = ?")
+            .bind(normalize_id(id))
+            .fetch_optional(&self.pool)
+            .await
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<SessionRow>, sqlx::Error> {
         sqlx::query_as::<_, SessionRow>(
             "SELECT * FROM sessions ORDER BY last_activity_date DESC",
@@ -309,26 +316,59 @@ impl Db {
         Ok(())
     }
 
+    /// Records a session's playback report, made at `now`.
     pub async fn update_session_playback(
         &self,
         session_id: &str,
-        item_id: Option<&str>,
-        position_ticks: i64,
-        is_paused: bool,
+        playback: &SessionPlayback,
+        now: DateTime<Utc>,
     ) -> Result<(), sqlx::Error> {
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
         sqlx::query(
             "UPDATE sessions
-             SET now_playing_item_id = ?, position_ticks = ?, is_paused = ?, last_activity_date = ?
+             SET now_playing_item_id = ?, position_ticks = ?, is_paused = ?,
+                 audio_stream_index = ?, subtitle_stream_index = ?, media_source_id = ?,
+                 play_method = ?, playback_item_id = ?, playback_started_at = ?,
+                 stop_requested_at = ?, last_playback_check_in = ?, last_activity_date = ?
              WHERE id = ?",
         )
-        .bind(item_id.map(normalize_id))
-        .bind(position_ticks)
-        .bind(is_paused)
+        .bind(playback.item_id.as_deref().map(normalize_id))
+        .bind(playback.position_ticks)
+        .bind(playback.is_paused)
+        .bind(playback.audio_stream_index)
+        .bind(playback.subtitle_stream_index)
+        .bind(&playback.media_source_id)
+        .bind(&playback.play_method)
+        .bind(playback.playback_item_id.as_deref().map(normalize_id))
+        .bind(&playback.playback_started_at)
+        .bind(&playback.stop_requested_at)
+        .bind(&now)
         .bind(&now)
         .bind(session_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Notes that the session was asked to stop, if it plays something.
+    pub async fn request_session_stop(&self, session_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE sessions SET stop_requested_at = ?
+             WHERE id = ? AND now_playing_item_id IS NOT NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Notes that the session opened a WebSocket.
+    pub async fn mark_session_uses_socket(&self, session_id: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE sessions SET uses_socket = 1 WHERE id = ? AND uses_socket = 0")
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1275,13 +1315,52 @@ impl Db {
             && rt > 0
             && position_ticks * 100 >= rt * 90
         {
+            // Once per watching: the reports after this one find the position at 0.
+            if !data.played || data.playback_position_ticks > 0 {
+                data.play_count = (data.play_count + 1).max(1);
+            }
             data.played = true;
-            data.play_count = (data.play_count + 1).max(1);
             data.playback_position_ticks = 0;
             return self.upsert_user_item_data(&data).await;
         }
         data.playback_position_ticks = position_ticks;
         self.upsert_user_item_data(&data).await
+    }
+
+    /// When the playback started that last set the user's position of the item; none if no
+    /// playback report ever did.
+    pub async fn position_playback_started_at(
+        &self,
+        user_id: &str,
+        item_id: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let started_at: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT position_playback_started_at FROM user_item_data
+             WHERE user_id = ? AND item_id = ?",
+        )
+        .bind(normalize_id(user_id))
+        .bind(normalize_id(item_id))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(started_at.flatten())
+    }
+
+    pub async fn set_position_playback_started_at(
+        &self,
+        user_id: &str,
+        item_id: &str,
+        started_at: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE user_item_data SET position_playback_started_at = ?
+             WHERE user_id = ? AND item_id = ?",
+        )
+        .bind(started_at)
+        .bind(normalize_id(user_id))
+        .bind(normalize_id(item_id))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn list_resume_items(

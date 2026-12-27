@@ -51,6 +51,7 @@ A Jellyfin-compatible server: the REST and WebSocket API follows upstream Jellyf
   - Routes live in `src/routes/*`, and `AppState` in `src/state.rs`.
   - Library scans, metadata refreshes and scheduled tasks start from `AppState`. After a scan, `state.rs` starts the media-segment step and pre-generates thumbnails, broadcasts `LibraryChanged`, then calls `trickplay::after_scan`.
   - Every route handler has a `#[utoipa::path]` attribute, and `src/openapi.rs` lists them in `ApiDoc`. Debug builds serve the spec at `/api-docs/openapi.json` and Swagger UI at `/swagger`; release builds serve neither. A new route needs both, or the `openapi_covers_router` test fails. Request and response types derive `utoipa::ToSchema`, query structs `utoipa::IntoParams`.
+  - Playback reports go through `record_report` in `src/routes/sessions.rs`, which decides whether a report sets the user's position: the latest playback's does, so a device that was left paused or gave its playback away doesn't put it back. `POST /Sessions/{id}/Playing/{command}` reaches one session's WebSockets through `WsHub::send_playstate` (`src/ws.rs`).
   - Feature modules sit next to the routes: `refresh.rs` (metadata providers), `media_delete.rs`, `segments/`, `trickplay/`, `screen_grab.rs`, `missing.rs`.
 - **`jf-library`** walks the library folders and upserts rows into `items`.
   - Item identity is the file `path`. Series and seasons are container rows; a series has a folder path, or none when its episodes are loose files.
