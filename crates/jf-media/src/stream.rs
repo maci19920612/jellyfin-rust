@@ -161,17 +161,48 @@ pub async fn stream_worker_output(
     stream_open_file(file, path, request_headers).await
 }
 
+/// A strong ETag of a file as it is now: another size or time of change is another file. A client
+/// that goes on with an interrupted download needs one (a `URLSession` of Apple's keeps nothing
+/// of a download without it).
+fn file_etag(metadata: &std::fs::Metadata) -> Option<String> {
+    let changed = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("\"{:x}-{:x}\"", metadata.len(), changed.as_nanos()))
+}
+
+fn with_etag(etag: Option<String>) -> http::response::Builder {
+    match etag {
+        Some(etag) => Response::builder().header(header::ETAG, etag),
+        None => Response::builder(),
+    }
+}
+
+/// Whether the range a request asks for may be served: not if its `If-Range` names another version
+/// of the file than `etag`, or a date (which is never sent), and then it gets the whole file.
+fn if_range_matches(request_headers: &HeaderMap, etag: Option<&str>) -> bool {
+    match request_headers.get(header::IF_RANGE) {
+        None => true,
+        Some(wanted) => etag.is_some_and(|etag| wanted.as_bytes() == etag.as_bytes()),
+    }
+}
+
 async fn stream_open_file(
     mut file: File,
     path: &Path,
     request_headers: &HeaderMap,
 ) -> Result<Response, StreamError> {
-    let file_size = file.metadata().await?.len();
+    let metadata = file.metadata().await?;
+    let file_size = metadata.len();
+    let etag = file_etag(&metadata);
     let content_type = content_type_for_path(path);
 
     if let Some(range_val) = request_headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
+        .filter(|_| if_range_matches(request_headers, etag.as_deref()))
     {
         match parse_range_header(range_val, file_size) {
             Some(range) => {
@@ -179,7 +210,7 @@ async fn stream_open_file(
                 file.seek(SeekFrom::Start(range.start)).await?;
                 let limited = file.take(length);
                 let body = Body::from_stream(ReaderStream::new(limited));
-                return Ok(Response::builder()
+                return Ok(with_etag(etag)
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, content_type)
                     .header(header::ACCEPT_RANGES, "bytes")
@@ -202,7 +233,7 @@ async fn stream_open_file(
     }
 
     let body = Body::from_stream(ReaderStream::new(file));
-    Ok(Response::builder()
+    Ok(with_etag(etag)
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
@@ -222,6 +253,37 @@ mod tests {
         assert_eq!(parse_range_header("bytes=-100", 1000), Some(ByteRange { start: 900, end: 999 }));
         assert_eq!(parse_range_header("bytes=0-5000", 1000), Some(ByteRange { start: 0, end: 999 }));
         assert!(parse_range_header("bytes=1000-1005", 1000).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_download_goes_on_only_with_the_same_file() {
+        let path = std::env::temp_dir().join(format!("jf-etag-{}.mkv", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        async fn get(path: &Path, headers: &[(header::HeaderName, &str)]) -> (StatusCode, String, Vec<u8>) {
+            let headers: HeaderMap = headers.iter().map(|(k, v)| (k.clone(), v.parse().unwrap())).collect();
+            let response = stream_file(path, &headers).await.unwrap();
+            let etag = response.headers()[header::ETAG].to_str().unwrap().to_string();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, etag, body.to_vec())
+        }
+
+        let (status, etag, _) = get(&path, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+        let rest = [(header::RANGE, "bytes=4-"), (header::IF_RANGE, etag.as_str())];
+        assert_eq!(get(&path, &rest).await, (StatusCode::PARTIAL_CONTENT, etag.clone(), b"456789".to_vec()));
+        // Without a condition a range is a range, as before.
+        assert_eq!(get(&path, &rest[..1]).await.0, StatusCode::PARTIAL_CONTENT);
+
+        // Another file in its place: from the start.
+        std::fs::write(&path, b"abcdefghijkl").unwrap();
+        let (status, changed, body) = get(&path, &rest).await;
+        assert_eq!((status, body), (StatusCode::OK, b"abcdefghijkl".to_vec()));
+        assert_ne!(changed, etag);
+        let dated = [(header::RANGE, "bytes=4-"), (header::IF_RANGE, "Wed, 21 Oct 2015 07:28:00 GMT")];
+        assert_eq!(get(&path, &dated).await.0, StatusCode::OK);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(unix)]
