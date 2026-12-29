@@ -48,6 +48,8 @@ pub struct AppState {
     pub trickplay: crate::trickplay::Trickplay,
     /// How far the fMP4 streams being sent have got (see `crate::stream_progress`).
     pub stream_progress: crate::stream_progress::StreamProgress,
+    /// Held while a playback report is recorded, so that each sees what the one before it stored.
+    pub playback_reports: Arc<tokio::sync::Mutex<()>>,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -100,6 +102,7 @@ impl AppState {
             stream_token_secret: Arc::from(jf_auth::stream_token::generate_secret()),
             trickplay: Default::default(),
             stream_progress: Default::default(),
+            playback_reports: Arc::default(),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
