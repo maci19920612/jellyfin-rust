@@ -274,6 +274,12 @@ pub fn elsewhere_offers(props: &ElsewhereProps) -> Html {
     // render that disables the button.
     let taking = use_state(|| Option::<String>::None);
     let taking_now = use_mut_ref(|| false);
+    // Set when the home page is left for another.
+    let left = (*use_memo((), |_| Rc::new(Cell::new(false)))).clone();
+    {
+        let left = left.clone();
+        use_effect_with((), move |_| move || left.set(true));
+    }
 
     {
         let auth = props.auth.clone();
@@ -328,12 +334,13 @@ pub fn elsewhere_offers(props: &ElsewhereProps) -> Html {
                         let on_play = props.on_play.clone();
                         let playback = playback.clone();
                         let (taking, taking_now) = (taking.clone(), taking_now.clone());
+                        let left = left.clone();
                         Callback::from(move |_: MouseEvent| {
                             if taking_now.replace(true) {
                                 return;
                             }
                             taking.set(Some(playback.session_id.clone()));
-                            continue_here(auth.clone(), playback.clone(), on_play.clone());
+                            continue_here(auth.clone(), playback.clone(), left.clone(), on_play.clone());
                         })
                     };
                     let item = &playback.item;
@@ -376,11 +383,25 @@ pub fn elsewhere_offers(props: &ElsewhereProps) -> Html {
     }
 }
 
-/// Takes `offered` over and opens the player. The item and its stream token load meanwhile, so
-/// that the player only waits for the stream.
+/// What the player is opened with after a takeover: nothing if the user `left` the home page for
+/// another meanwhile, or another video. The playback stopped on its device then, and the server has
+/// its position.
+fn opened_with(left: bool, offered: &RemotePlayback, taken: Option<&RemotePlayback>) -> Option<(String, Option<i32>, Option<i32>, bool)> {
+    if left {
+        return None;
+    }
+    Some(match taken {
+        Some(p) => (p.item.id.clone(), p.audio_index, p.subtitle_index, false),
+        None => (offered.item.id.clone(), None, None, false),
+    })
+}
+
+/// Takes `offered` over and opens the player, unless the user `left` the home page by then. The
+/// item and its stream token load meanwhile, so that the player only waits for the stream.
 fn continue_here(
     auth: SessionAuth,
     offered: RemotePlayback,
+    left: Rc<Cell<bool>>,
     on_play: Callback<(String, Option<i32>, Option<i32>, bool)>,
 ) {
     let loaded = Rc::new(RefCell::new(None::<BaseItemDto>));
@@ -402,20 +423,20 @@ fn continue_here(
     }
     spawn_local(async move {
         let server = HttpServer(auth);
-        let Some(playback) = take_over(&server, &offered).await else {
-            on_play.emit((offered.item.id, None, None, false));
+        let taken = take_over(&server, &offered).await;
+        let Some(open) = opened_with(left.get(), &offered, taken.as_ref()) else {
             return;
         };
-        let item_id = playback.item.id.clone();
-        let (audio, subtitle) = (playback.audio_index, playback.subtitle_index);
-        let handoff = Handoff {
-            start_secs: playback.position_ticks as f64 / TICKS_PER_SEC,
-            item: loaded.borrow_mut().take().filter(|i| i.id == item_id),
-            item_id: item_id.clone(),
-        };
-        HANDOFF.with(|h| *h.borrow_mut() = Some(handoff));
-        TAKEN.with(|t| t.borrow_mut().insert(playback.session_id.clone(), playback));
-        on_play.emit((item_id, audio, subtitle, false));
+        if let Some(playback) = taken {
+            let handoff = Handoff {
+                start_secs: playback.position_ticks as f64 / TICKS_PER_SEC,
+                item: loaded.borrow_mut().take().filter(|i| i.id == open.0),
+                item_id: open.0.clone(),
+            };
+            HANDOFF.with(|h| *h.borrow_mut() = Some(handoff));
+            TAKEN.with(|t| t.borrow_mut().insert(playback.session_id.clone(), playback));
+        }
+        on_play.emit(open);
     });
 }
 
@@ -667,6 +688,16 @@ mod tests {
         let server = Fake { fails: true, ..Fake::new(None, None) };
         assert_eq!(run(take_over(&server, &playback())).unwrap(), playback());
         assert!(server.clock.get() < 1_800.0);
+    }
+
+    #[test]
+    fn the_player_opens_unless_the_user_went_elsewhere() {
+        let taken = playback();
+        let film = |audio, subtitle| Some(("film".to_string(), audio, subtitle, false));
+        assert_eq!(opened_with(false, &playback(), Some(&taken)), film(Some(2), Some(-1)));
+        assert_eq!(opened_with(false, &playback(), None), film(None, None));
+        assert_eq!(opened_with(true, &playback(), Some(&taken)), None);
+        assert_eq!(opened_with(true, &playback(), None), None);
     }
 
     #[test]
