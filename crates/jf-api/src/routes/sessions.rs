@@ -1,8 +1,9 @@
 use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
-use http::StatusCode;
+use http::{HeaderName, HeaderValue, StatusCode};
 use jf_db::{ItemAccess, ItemRow, SessionPlayback, SessionRow, UserRow};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -130,6 +131,10 @@ fn now_playing_id(
     (now - reported <= limit).then_some(id)
 }
 
+/// Names the caller's own session among those listed. The device id doesn't tell it: all browsers
+/// with the bundled web client have the same.
+const OWN_SESSION_HEADER: HeaderName = HeaderName::from_static("x-own-session-id");
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[derive(utoipa::IntoParams)]
@@ -154,7 +159,12 @@ struct SessionsQuery {
     description = "The user's own sessions, or everyone's for an admin, with the library item each plays.",
     params(SessionsQuery),
     responses(
-        (status = 200, description = "Success", body = Vec<SessionInfoDto>),
+        (
+            status = 200,
+            description = "Success",
+            body = Vec<SessionInfoDto>,
+            headers(("X-Own-Session-Id" = String, description = "The id of the caller's own session")),
+        ),
         (status = 401, description = "Not signed in"),
         (status = 403, description = "Not allowed"),
     ),
@@ -164,7 +174,7 @@ async fn list_sessions(
     auth: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<SessionsQuery>,
-) -> Result<Json<Vec<SessionInfoDto>>, ApiError> {
+) -> Result<Response, ApiError> {
     let now = Utc::now();
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let sessions = state.db.list_sessions().await?;
@@ -197,7 +207,12 @@ async fn list_sessions(
         }
         dtos.push(dto);
     }
-    Ok(Json(dtos))
+    let mut response = Json(dtos).into_response();
+    // An API key's session is named after its app, which may not fit in a header.
+    if let Ok(id) = HeaderValue::from_str(&auth.session.id) {
+        response.headers_mut().insert(OWN_SESSION_HEADER, id);
+    }
+    Ok(response)
 }
 
 /// What `session` plays now, if it is a library item that `viewer` may see.

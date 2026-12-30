@@ -286,6 +286,21 @@ async fn sessions_are_the_users_own_and_can_be_filtered() {
 }
 
 #[tokio::test]
+async fn the_list_names_the_callers_own_session() {
+    let f = fixture("transfer_own").await;
+    for device in [&f.phone, &f.tablet] {
+        let req = Request::builder()
+            .uri("/Sessions?deviceId=phone")
+            .header("X-Emby-Token", &device.token)
+            .body(Body::empty())
+            .unwrap();
+        let (st, headers, _) = f.h.send(req).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(headers["x-own-session-id"], device.session.as_str());
+    }
+}
+
+#[tokio::test]
 async fn commands_reach_only_the_session_they_are_for() {
     let f = fixture("transfer_commands").await;
     let mut phone = f.connect(&f.phone).await;
