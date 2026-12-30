@@ -6,8 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
-
 use jf_db::{ItemRow, MediaSegmentDto};
 use jf_plugin_sdk::{Capability, ChapterMarker, ItemKind, SegmentsParams};
 use jf_plugins::ActivePlugin;
@@ -301,16 +299,20 @@ pub fn spawn_after_scan(state: &AppState) {
             tokio::time::sleep(WAIT_STEP).await;
             waited += WAIT_STEP;
         }
-        let started = Utc::now().to_rfc3339();
+        let started = state.tasks.clock().now_utc().to_rfc3339();
         let (tasks, id) = (state.tasks.clone(), TASK_ID);
         let progress = move |percent: f64| {
             let tasks = tasks.clone();
             tokio::spawn(async move { tasks.set_progress(id, percent).await });
         };
         let err = run_all(&state, AskPlugins::IfNew, progress).await.err().map(|e| e.to_string());
+        if let Some(ref msg) = err {
+            warn!(task = TASK_ID, error = %msg, "media segment step after scan failed");
+        }
         state.tasks.mark_finished(TASK_ID, started, err).await;
         let list = state.tasks.list().await;
         state.ws_hub.broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
+        state.notify_scheduler();
     });
 }
 

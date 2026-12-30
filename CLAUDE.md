@@ -74,4 +74,4 @@ A Jellyfin-compatible server: the REST and WebSocket API follows upstream Jellyf
 
 ## Known gaps
 
-- Scheduled-task interval triggers are listed but not run by a scheduler. Only trickplay has its own daily loop (`trickplay::spawn_daily_task`, 03:00 local time).
+- Scheduled task triggers run through the unified scheduler (`jf-api/src/scheduler.rs`), but editing triggers in the dashboard is not implemented yet.

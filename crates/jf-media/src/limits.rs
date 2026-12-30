@@ -278,6 +278,12 @@ impl TranscodeSlots {
         }
     }
 
+    /// Global slots currently in use and the server-wide limit.
+    pub(crate) fn global_usage(&self) -> (usize, usize) {
+        let available = self.global.available_permits();
+        (self.max_global.saturating_sub(available), self.max_global)
+    }
+
     #[cfg(test)]
     pub(crate) fn in_use(&self, user_id: &str) -> usize {
         self.per_user - self.user_semaphore(user_id).available_permits()

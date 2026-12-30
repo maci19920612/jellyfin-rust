@@ -257,6 +257,18 @@ pub fn is_valid_hls_filename(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+/// Whether `in_use` out of `max_global` transcode slots leaves room for both a heavy background
+/// task and a playback that needs transcoding.
+pub fn has_transcode_headroom(in_use: usize, max_global: usize) -> bool {
+    if max_global == 0 {
+        return true;
+    }
+    if max_global == 1 {
+        return in_use == 0;
+    }
+    max_global.saturating_sub(in_use) >= 2
+}
+
 /// File name pattern of HLS segments, as passed to the muxer.
 const HLS_SEGMENT_PATTERN: &str = "seg_%05d.ts";
 
@@ -335,6 +347,18 @@ impl TranscodeManager {
             remuxes: self.remux_slots.usage(user_id),
             last_refusal: self.refusals.last(user_id),
         }
+    }
+
+    /// Global video transcode slots currently in use and the server-wide limit.
+    pub fn transcode_slot_usage(&self) -> (usize, usize) {
+        self.slots.global_usage()
+    }
+
+    /// Whether enough transcode capacity is free to start a heavy background task while leaving
+    /// room for a playback that needs transcoding.
+    pub fn has_headroom_for_heavy_task(&self) -> bool {
+        let (in_use, max_global) = self.transcode_slot_usage();
+        has_transcode_headroom(in_use, max_global)
     }
 
     /// Takes a transcode slot for `owner_user_id`. When the owner is at the per-user limit,

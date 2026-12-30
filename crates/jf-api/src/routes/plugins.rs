@@ -167,6 +167,7 @@ async fn enable_plugin(
     if let Err(e) = state.plugins.start(&row.id).await {
         tracing::warn!(plugin = %row.name, error = %e, "enabled plugin did not start");
     }
+    state.sync_plugin_tasks().await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -195,6 +196,7 @@ async fn disable_plugin(
     let row = plugin_row(&state, &plugin_id).await?;
     state.db.set_plugin_status(&row.id, "Disabled").await?;
     state.plugins.stop(&row.id).await;
+    state.sync_plugin_tasks().await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -252,6 +254,7 @@ async fn uninstall(auth: AuthUser, state: AppState, plugin_id: String) -> Result
         return Err(ApiError::BadRequest("bundled plugins cannot be uninstalled".into()));
     }
     state.plugins.stop(&row.id).await;
+    state.sync_plugin_tasks().await;
     state.db.delete_plugin(&row.id).await?;
     let data = state.data_dir.join("plugin-data").join(normalize_id(&row.id));
     let _ = std::fs::remove_dir_all(&data);

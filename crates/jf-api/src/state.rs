@@ -52,6 +52,7 @@ pub struct AppState {
     pub stream_progress: crate::stream_progress::StreamProgress,
     /// Held while a playback report is recorded, so that each sees what the one before it stored.
     pub playback_reports: Arc<tokio::sync::Mutex<()>>,
+    scheduler_notify: Arc<tokio::sync::Notify>,
     scan_in_progress: Arc<AtomicBool>,
     metadata_refresh_in_progress: Arc<AtomicBool>,
 }
@@ -88,7 +89,7 @@ impl AppState {
             plugins,
             image_fetcher: Arc::new(crate::net::PublicImageFetcher),
             offered_images: Arc::default(),
-            db,
+            db: db.clone(),
             data_dir,
             media_dir: PathBuf::from("/"),
             server_version: "12.4.0".to_string(),
@@ -96,7 +97,7 @@ impl AppState {
             build_dirty: false,
             transcode: TranscodeManager::new(transcode_dir, hwaccel),
             ws_hub: WsHub::new(),
-            tasks: TaskManager::new(),
+            tasks: TaskManager::new().with_db(db),
             syncplay: SyncPlayManager::new(),
             tmdb_api_key,
             dlna_enabled: false,
@@ -107,6 +108,7 @@ impl AppState {
             trickplay: Default::default(),
             stream_progress: Default::default(),
             playback_reports: Arc::default(),
+            scheduler_notify: Arc::default(),
             scan_in_progress: Arc::new(AtomicBool::new(false)),
             metadata_refresh_in_progress: Arc::new(AtomicBool::new(false)),
         }
@@ -169,6 +171,41 @@ impl AppState {
     pub fn with_media_dir(mut self, media_dir: PathBuf) -> Self {
         self.media_dir = media_dir;
         self
+    }
+
+    /// Replaces the clock used for scheduled task timing and timestamps (for tests).
+    pub fn with_task_clock(mut self, clock: Arc<dyn crate::scheduler::Clock>) -> Self {
+        self.tasks = self.tasks.with_clock(clock);
+        self
+    }
+
+    /// Overrides the startup grace delay before overdue scheduled tasks run (for tests).
+    pub fn with_startup_grace(mut self, grace: Duration) -> Self {
+        self.tasks = self.tasks.with_startup_grace(grace);
+        self
+    }
+
+    /// Wakes the unified scheduled-task scheduler so it re-evaluates due tasks promptly.
+    pub fn notify_scheduler(&self) {
+        self.scheduler_notify.notify_one();
+    }
+
+    /// Builds a [`crate::scheduler::TaskScheduler`] bound to this server state.
+    pub fn task_scheduler(&self) -> crate::scheduler::TaskScheduler {
+        let runner = Arc::new(AppStateRunner { state: self.clone() });
+        crate::scheduler::TaskScheduler::new(
+            self.tasks.clone(),
+            self.tasks.clock(),
+            runner,
+            self.scheduler_notify.clone(),
+        )
+        .with_startup_at(self.tasks.startup_at())
+        .with_startup_grace(self.tasks.startup_grace())
+    }
+
+    /// Starts the unified background scheduler for built-in and plugin tasks.
+    pub fn spawn_task_scheduler(&self) -> tokio::task::JoinHandle<()> {
+        self.task_scheduler().spawn()
     }
 
     /// A stream token for `user_id` and `scope` that lasts `ttl`.
@@ -428,7 +465,9 @@ impl AppState {
 
     /// Keeps the task list in step with the running plugins' declared tasks.
     pub async fn sync_plugin_tasks(&self) {
-        self.tasks.sync_plugin_tasks(&self.plugins.active().await).await;
+        if self.tasks.sync_plugin_tasks(&self.plugins.active().await).await {
+            self.notify_scheduler();
+        }
     }
 
     /// Runs a plugin's task (`<pluginId>.<taskKey>`): the plugin's part reports 0–90 % of the
@@ -480,14 +519,17 @@ impl AppState {
         Ok(())
     }
 
-    pub fn run_scheduled_task(&self, task_id: &str) {
+    /// Attempts to start a scheduled task immediately, returning `false` if it is already running
+    /// or does not exist. Acquires the task's running lock before spawning so concurrent manual
+    /// and scheduled triggers can never overlap.
+    pub async fn start_scheduled_task(&self, task_id: &str) -> bool {
+        if !self.tasks.mark_running(task_id).await {
+            return false;
+        }
         let id = task_id.to_string();
         let state = self.clone();
+        let started = self.tasks.clock().now_utc().to_rfc3339();
         tokio::spawn(async move {
-            if !state.tasks.mark_running(&id).await {
-                return;
-            }
-            let started = Utc::now().to_rfc3339();
             let err = match id.as_str() {
                 "RefreshLibrary" => {
                     let scan_started = Utc::now();
@@ -509,21 +551,67 @@ impl AppState {
                         tokio::spawn(async move { tasks.set_progress(&task_id, percent).await });
                     };
                     let ask = crate::segments::extract::AskPlugins::Always;
-                    crate::segments::extract::run_all(&state, ask, progress).await.err().map(|e| e.to_string())
+                    crate::segments::extract::run_all(&state, ask, progress)
+                        .await
+                        .err()
+                        .map(|e| e.to_string())
                 }
                 "CleanTranscodeDirectory" => {
-                    state.transcode.cleanup_all().await;
+                    state.transcode.cleanup_orphans().await;
                     None
                 }
                 crate::trickplay::TASK_ID => crate::trickplay::run_task(&state).await.err(),
-                plugin_task if crate::tasks::is_plugin_task(plugin_task) => state.run_plugin_task(plugin_task).await.err(),
+                plugin_task if crate::tasks::is_plugin_task(plugin_task) => {
+                    state.run_plugin_task(plugin_task).await.err()
+                }
                 _ => Some(format!("Unknown task {id}")),
             };
+            if let Some(ref msg) = err {
+                if msg.eq_ignore_ascii_case("cancelled") {
+                    info!(task = %id, "scheduled task cancelled");
+                } else {
+                    error!(task = %id, error = %msg, "scheduled task failed");
+                }
+            }
             state.tasks.mark_finished(&id, started, err).await;
             let list = state.tasks.list().await;
             state
                 .ws_hub
                 .broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
+            state.notify_scheduler();
         });
+        true
+    }
+
+    pub fn run_scheduled_task(&self, task_id: &str) {
+        let id = task_id.to_string();
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.start_scheduled_task(&id).await;
+        });
+    }
+}
+
+struct AppStateRunner {
+    state: AppState,
+}
+
+impl crate::scheduler::TaskRunner for AppStateRunner {
+    fn sync_plugin_tasks(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.state.sync_plugin_tasks())
+    }
+
+    fn has_transcode_headroom(&self) -> bool {
+        self.state.transcode.has_headroom_for_heavy_task()
+    }
+
+    fn spawn_task(
+        &self,
+        task_id: String,
+        _started_at: chrono::DateTime<Utc>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move { self.state.start_scheduled_task(&task_id).await })
     }
 }
