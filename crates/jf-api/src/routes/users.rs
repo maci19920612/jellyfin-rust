@@ -199,6 +199,7 @@ async fn authenticate_by_name(
             client.is_local,
         )
         .await?;
+    state.ws_hub.sessions_changed(&user.id);
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
 
     Ok(Json(AuthenticationResultDto {
@@ -222,6 +223,7 @@ async fn authenticate_by_name(
 )]
 async fn logout(auth: AuthUser, State(state): State<AppState>) -> Result<StatusCode, ApiError> {
     state.db.delete_session_by_token(&auth.session.token).await?;
+    state.ws_hub.sessions_changed(&auth.user.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -410,6 +412,7 @@ async fn update_user_policy(
     if !written {
         return Err(last_admin_conflict());
     }
+    state.ws_hub.sessions_changed(&target.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -481,6 +484,7 @@ async fn update_user_password(
         None
     };
     let _ = state.db.delete_sessions_for_user(&target.id, keep).await;
+    state.ws_hub.sessions_changed(&target.id);
     Ok(match one_time {
         Some(otp) => Json(json!({ "OneTimePassword": otp })).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
@@ -519,6 +523,7 @@ async fn delete_user(
     if !state.db.delete_user(&target.id).await? {
         return Err(last_admin_conflict());
     }
+    state.ws_hub.sessions_changed(&target.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -681,6 +686,7 @@ async fn delete_device(
         return Err(ApiError::Forbidden);
     }
     state.db.delete_device_sessions(&q.id).await?;
+    state.ws_hub.all_sessions_changed();
     Ok(StatusCode::NO_CONTENT)
 }
 

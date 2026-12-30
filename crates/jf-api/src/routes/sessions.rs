@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,6 +15,7 @@ use crate::dto::{BaseItemDto, SessionInfoDto, UserItemDataDto};
 use crate::error::ApiError;
 use crate::extractors::AuthUser;
 use crate::state::AppState;
+use crate::ws::WatchedSessions;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -110,25 +114,23 @@ fn parse_date(date: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(date).ok().map(|d| d.with_timezone(&Utc))
 }
 
-/// The id of the item the session plays, unless its last report is too old, or it was asked to stop
-/// since and doesn't answer, or its last socket closed since (`left_at`) and it didn't come back.
-/// A session that never opened a socket, or closed it before its last report, has the longer time.
+/// The id of the item the session plays, and until when that holds if nothing more is heard from
+/// it: its last report gets too old, sooner if it was asked to stop since and doesn't answer, or if
+/// its last player's socket closed since (`left_at`) and it doesn't come back. A session that never
+/// opened a socket, or closed it before its last report, has the longer time.
 fn now_playing_id(
     session: &SessionRow,
     left_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
-) -> Option<&str> {
+) -> Option<(&str, DateTime<Utc>)> {
     let id = session.now_playing_item_id.as_deref()?;
     let reported = parse_date(session.last_playback_check_in.as_deref()?)?;
     let asked_to_stop = session.stop_requested_at.as_deref().and_then(parse_date);
-    if asked_to_stop.is_some_and(|asked| reported < asked && now - asked > STOPPING_FOR) {
-        return None;
-    }
-    if left_at.is_some_and(|left| reported <= left && now - left > BACK_WITHIN) {
-        return None;
-    }
-    let limit = if session.is_paused { PAUSED_FOR } else { PLAYING_FOR };
-    (now - reported <= limit).then_some(id)
+    let stops = asked_to_stop.filter(|asked| reported < *asked).map(|asked| asked + STOPPING_FOR);
+    let leaves = left_at.filter(|left| reported <= *left).map(|left| left + BACK_WITHIN);
+    let silent = reported + if session.is_paused { PAUSED_FOR } else { PLAYING_FOR };
+    let until = [stops, leaves].into_iter().flatten().fold(silent, DateTime::min);
+    (now <= until).then_some((id, until))
 }
 
 /// Names the caller's own session among those listed. The device id doesn't tell it: all browsers
@@ -175,14 +177,37 @@ async fn list_sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionsQuery>,
 ) -> Result<Response, ApiError> {
+    let (dtos, _) = sessions_seen_by(&state, &auth.user, &q).await?;
+    let mut response = Json(dtos).into_response();
+    // An API key's session is named after its app, which may not fit in a header.
+    if let Ok(id) = HeaderValue::from_str(&auth.session.id) {
+        response.headers_mut().insert(OWN_SESSION_HEADER, id);
+    }
+    Ok(response)
+}
+
+/// The sessions that `viewer` may see, and when that changes by itself, because one of them is no
+/// longer taken to play.
+async fn sessions_seen_by(
+    state: &AppState,
+    viewer: &UserRow,
+    q: &SessionsQuery,
+) -> Result<(Vec<SessionInfoDto>, Option<DateTime<Utc>>), ApiError> {
     let now = Utc::now();
     let server_id = state.db.get_config("server_id").await?.unwrap_or_default();
     let sessions = state.db.list_sessions().await?;
+    let users: HashMap<String, UserRow> = if viewer.is_admin {
+        state.db.list_users().await?.into_iter().map(|u| (u.id.clone(), u)).collect()
+    } else {
+        HashMap::from([(viewer.id.clone(), viewer.clone())])
+    };
     let mut dtos = Vec::with_capacity(sessions.len());
+    let mut changes_at: Option<DateTime<Utc>> = None;
     for s in sessions {
-        if !auth.user.is_admin && s.user_id != auth.user.id {
+        // For who isn't an admin, only their own.
+        let Some(user) = users.get(&s.user_id) else {
             continue;
-        }
+        };
         if q.device_id.as_ref().is_some_and(|id| !id.eq_ignore_ascii_case(&s.device_id)) {
             continue;
         }
@@ -196,35 +221,71 @@ async fn list_sessions(
         {
             continue;
         }
-        let Some(user) = state.db.get_user_by_id(&s.user_id).await? else {
-            continue;
-        };
-        let mut dto = SessionInfoDto::from_rows(&s, &user, &server_id);
+        let mut dto = SessionInfoDto::from_rows(&s, user, &server_id);
         dto.supports_media_control = connected;
         dto.supports_remote_control = connected;
-        if let Some(item) = now_playing_item(&state, &auth.user, &s, &server_id, now).await? {
+        if let Some((item, until)) = now_playing_item(state, viewer, &s, &server_id, now).await? {
             dto = dto.with_now_playing(&s, item);
+            changes_at = Some(changes_at.map_or(until, |at| at.min(until)));
         }
         dtos.push(dto);
     }
-    let mut response = Json(dtos).into_response();
-    // An API key's session is named after its app, which may not fit in a header.
-    if let Ok(id) = HeaderValue::from_str(&auth.session.id) {
-        response.headers_mut().insert(OWN_SESSION_HEADER, id);
-    }
-    Ok(response)
+    Ok((dtos, changes_at))
 }
 
-/// What `session` plays now, if it is a library item that `viewer` may see.
+/// How long a list is given to more than one socket. A change to the sessions ends it at once; this
+/// is for changes of what they play, such as an item's name.
+const WATCHED_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The sessions for a socket of `session_id` that watches them, as [`list_sessions`] gives them;
+/// none once the session is signed out. The sockets of one user share a list.
+pub(crate) async fn watched_sessions(
+    state: &AppState,
+    session_id: &str,
+    user: &UserRow,
+) -> Result<Option<WatchedSessions>, ApiError> {
+    // As it is now: the socket may have been open for days.
+    let signed_in = match state.db.get_session_by_id(session_id).await? {
+        Some(session) => session.user_id == user.id,
+        // The session of an API key isn't stored.
+        None => {
+            let keys = state.db.list_api_keys().await?;
+            keys.iter().any(|key| session_id == jf_auth::api_key_session_id(&key.app_name))
+        }
+    };
+    let viewer = state.db.get_user_by_id(&user.id).await?.filter(|u| signed_in && !u.is_disabled);
+    let Some(viewer) = viewer else {
+        return Ok(None);
+    };
+    let mut watched = state.ws_hub.watched.lock().await;
+    let version = state.ws_hub.sessions_version(&viewer);
+    if let Some(made) = watched.get(&viewer.id)
+        && made.version == version
+        && made.viewer.is_admin == viewer.is_admin
+        && made.made.elapsed() < WATCHED_KEPT_FOR
+        && made.until.is_none_or(|until| Utc::now() <= until)
+    {
+        return Ok(Some(made.clone()));
+    }
+    let (dtos, until) = sessions_seen_by(state, &viewer, &SessionsQuery::default()).await?;
+    let list = serde_json::to_value(dtos).map_err(anyhow::Error::from)?;
+    let made = WatchedSessions { viewer, version, made: Instant::now(), until, list };
+    watched.retain(|_, w| w.made.elapsed() < WATCHED_KEPT_FOR);
+    watched.insert(user.id.clone(), made.clone());
+    Ok(Some(made))
+}
+
+/// What `session` plays now, if it is a library item that `viewer` may see, and until when, see
+/// [`now_playing_id`].
 async fn now_playing_item(
     state: &AppState,
     viewer: &UserRow,
     session: &SessionRow,
     server_id: &str,
     now: DateTime<Utc>,
-) -> Result<Option<BaseItemDto>, ApiError> {
+) -> Result<Option<(BaseItemDto, DateTime<Utc>)>, ApiError> {
     let left_at = state.ws_hub.left_at(&session.id, session.uses_socket);
-    let Some(id) = now_playing_id(session, left_at, now) else {
+    let Some((id, until)) = now_playing_id(session, left_at, now) else {
         return Ok(None);
     };
     let access = ItemAccess::for_user(viewer);
@@ -232,7 +293,8 @@ async fn now_playing_item(
         return Ok(None);
     };
     let images = state.db.get_item_images(&item.id).await?;
-    Ok(Some(BaseItemDto::from_item(&item, server_id, Some(&images), None, viewer.is_admin)))
+    let item = BaseItemDto::from_item(&item, server_id, Some(&images), None, viewer.is_admin);
+    Ok(Some((item, until)))
 }
 
 /// Upstream's `PlaystateCommand`s.
@@ -263,7 +325,7 @@ struct PlaystateQuery {
     path = "/Sessions/{session_id}/Playing/{command}",
     tag = "Sessions",
     summary = "Send a playback command to a session",
-    description = "Sends a `Playstate` message to the WebSockets of the session. One without a WebSocket doesn't get it, but for a `Stop`: that is sent when it connects, unless it has reported a stop or a new playback by then. A user may command their own sessions, an admin every session; any other is not found. Success doesn't mean that the session obeyed: its next playback report shows that.",
+    description = "Sends a `Playstate` message to the WebSockets of the session's players, which are those that didn't begin with `SessionsStart`. A session without one doesn't get it, but for a `Stop`: that is sent when it connects, unless it has reported a stop or a new playback by then. A user may command their own sessions, an admin every session; any other is not found. Success doesn't mean that the session obeyed: its next playback report shows that.",
     params(
         ("session_id" = String, Path, description = "Session id"),
         ("command" = String, Path, description = "Stop, Pause, Unpause, NextTrack, PreviousTrack, Seek, Rewind, FastForward or PlayPause"),
@@ -301,6 +363,7 @@ async fn send_playstate_command(
     if command == "Stop" {
         let _not_during_a_report = state.playback_reports.lock().await;
         state.db.request_session_stop(&session.id).await?;
+        state.ws_hub.sessions_changed(&session.user_id);
     }
     state.ws_hub.send_playstate(&session.id, data);
     Ok(StatusCode::NO_CONTENT)
@@ -446,7 +509,9 @@ async fn record_report(
     let disobeys = asked_ago
         .is_some_and(|ago| state.ws_hub.received_for(&session.id, ago) > OBEYS_WITHIN);
     let stop_requested_at = session.stop_requested_at.clone().filter(|_| continues && !disobeys);
-    let stopping = stop_requested_at.is_some() && session.uses_socket;
+    // Its first socket may be too new to be noted.
+    let uses_socket = session.uses_socket || state.ws_hub.is_connected(&session.id);
+    let stopping = stop_requested_at.is_some() && uses_socket;
 
     if let Reported::Item(item) = &reported
         && kind != ReportKind::Start
@@ -508,6 +573,7 @@ async fn record_report(
         }
     };
     state.db.update_session_playback(&auth.session.id, &playback, now).await?;
+    state.ws_hub.sessions_changed(&auth.user.id);
     Ok(())
 }
 

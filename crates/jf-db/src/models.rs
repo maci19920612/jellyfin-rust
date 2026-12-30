@@ -3,7 +3,7 @@ use jf_model::{ChapterInfo, MediaStreamInfo};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, FromRow, Serialize, Deserialize)]
 pub struct UserRow {
     pub id: String,
     pub name: String,

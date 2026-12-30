@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use axum::body::Body;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use http::{header, Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -144,7 +144,7 @@ impl Fixture {
 
 async fn next(ws: &mut Socket) -> Option<Value> {
     loop {
-        match tokio::time::timeout(Duration::from_millis(1000), ws.next()).await {
+        match tokio::time::timeout(Duration::from_millis(1500), ws.next()).await {
             Ok(Some(Ok(Message::Text(t)))) => return serde_json::from_str(t.as_str()).ok(),
             Ok(Some(Ok(_))) => continue,
             _ => return None,
@@ -585,4 +585,200 @@ async fn a_connected_session_can_be_controlled() {
     let listed = f.sessions(&f.tablet, &format!("?controllableByUserId={}", f.bob)).await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["Id"], f.phone.session.as_str());
+}
+
+/// Subscribes to the sessions and gives the first list.
+async fn watch(ws: &mut Socket, data: &str) -> Value {
+    let start = json!({ "MessageType": "SessionsStart", "Data": data });
+    ws.send(Message::Text(start.to_string().into())).await.unwrap();
+    pushed(ws).await.expect("the first list")
+}
+
+/// The next list of sessions, if one comes soon.
+async fn pushed(ws: &mut Socket) -> Option<Value> {
+    let message = next(ws).await?;
+    assert_eq!(message["MessageType"], "Sessions", "{message}");
+    Some(message)
+}
+
+fn listed<'a>(message: &'a Value, device: &Device) -> &'a Value {
+    let sessions = message["Data"].as_array().unwrap();
+    sessions.iter().find(|s| s["Id"] == device.session.as_str()).expect("session is listed")
+}
+
+fn seconds(session: &Value) -> i64 {
+    session["PlayState"]["PositionTicks"].as_i64().unwrap() / SECOND
+}
+
+#[tokio::test]
+async fn a_subscribed_socket_gets_the_sessions_after_every_change() {
+    let f = fixture("transfer_push").await;
+    let mut home = f.connect(&f.tablet).await;
+    let first = watch(&mut home, "0,500").await;
+    assert_eq!(first["OwnSessionId"], f.tablet.session.as_str());
+    assert!(listed(&first, &f.phone)["NowPlayingItem"].is_null());
+    // The same as from the route, but for when the caller was last active.
+    let mut from_route = f.sessions(&f.tablet, "").await;
+    let mut from_socket = first["Data"].as_array().unwrap().clone();
+    for session in from_route.iter_mut().chain(&mut from_socket) {
+        session["LastActivityDate"].take();
+    }
+    assert_eq!(from_socket, from_route);
+    assert!(pushed(&mut home).await.is_none(), "nothing changed");
+
+    // Nothing was sent for a while, so a change comes at once.
+    let asked = std::time::Instant::now();
+    f.report(&f.phone, "", 5, false).await;
+    let playing = pushed(&mut home).await.unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(400), "{:?}", asked.elapsed());
+    assert_eq!(listed(&playing, &f.phone)["NowPlayingItem"]["Id"], FILM);
+
+    // Several within the interval come as one, with the state after the last.
+    for at in 10..20 {
+        f.report(&f.phone, "/Progress", at, false).await;
+    }
+    f.report(&f.phone, "/Progress", 20, true).await;
+    let paused = pushed(&mut home).await.unwrap();
+    assert_eq!(seconds(listed(&paused, &f.phone)), 20);
+    assert_eq!(listed(&paused, &f.phone)["PlayState"]["IsPaused"], true);
+    assert!(pushed(&mut home).await.is_none());
+
+    f.report(&f.phone, "/Stopped", 21, false).await;
+    let stopped = pushed(&mut home).await.unwrap();
+    assert!(listed(&stopped, &f.phone)["NowPlayingItem"].is_null());
+
+    // A session that signs in or out changes the list too.
+    let (laptop, _) = sign_in(&f.h, "bob", "bob-pw", "laptop").await;
+    let more = pushed(&mut home).await.unwrap();
+    assert_eq!(listed(&more, &laptop)["DeviceId"], "laptop");
+    f.h.json_req(Method::POST, "/Sessions/Logout", Some(&laptop.token), None).await;
+    let fewer = pushed(&mut home).await.unwrap();
+    assert_eq!(fewer["Data"].as_array().unwrap().len(), first["Data"].as_array().unwrap().len());
+
+    home.send(Message::Text(json!({ "MessageType": "SessionsStop" }).to_string().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    f.report(&f.phone, "", 0, false).await;
+    assert!(next(&mut home).await.is_none(), "it ended the subscription");
+}
+
+#[tokio::test]
+async fn a_socket_is_sent_only_the_sessions_its_user_sees() {
+    let f = fixture("transfer_push_users").await;
+    let mut unsubscribed = f.connect(&f.tablet).await;
+    let mut bobs = f.connect(&f.tablet).await;
+    let mut admins = f.connect(&f.admin).await;
+    // Odd data stands for the default.
+    let first = watch(&mut bobs, "soon").await;
+    assert!(first["Data"].as_array().unwrap().iter().all(|s| s["UserId"] == f.bob.as_str()));
+    let all = watch(&mut admins, "0,500").await;
+    listed(&all, &f.admin);
+    listed(&all, &f.phone);
+
+    f.report(&f.admin, "", 10, false).await;
+    assert_eq!(seconds(listed(&pushed(&mut admins).await.unwrap(), &f.admin)), 10);
+    assert!(pushed(&mut bobs).await.is_none(), "not one of bob's sessions");
+    f.report(&f.phone, "", 30, false).await;
+    assert_eq!(seconds(listed(&pushed(&mut admins).await.unwrap(), &f.phone)), 30);
+    assert_eq!(seconds(listed(&pushed(&mut bobs).await.unwrap(), &f.phone)), 30);
+    assert!(next(&mut unsubscribed).await.is_none());
+}
+
+#[tokio::test]
+async fn a_signed_out_session_is_sent_nothing_more() {
+    let f = fixture("transfer_push_signed_out").await;
+    let mut home = f.connect(&f.tablet).await;
+    watch(&mut home, "0,500").await;
+    let mut admins = f.connect(&f.admin).await;
+    watch(&mut admins, "0,500").await;
+    f.h.json_req(Method::POST, "/Sessions/Logout", Some(&f.tablet.token), None).await;
+    pushed(&mut admins).await.expect("the list without it");
+    let ended = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match home.next().await {
+                Some(Ok(Message::Text(text))) => panic!("sent {text}"),
+                Some(Ok(_)) => {}
+                _ => break,
+            }
+        }
+    });
+    ended.await.expect("the socket is closed");
+}
+
+#[tokio::test]
+async fn a_player_that_is_gone_is_pushed_once_its_time_is_over() {
+    let f = fixture("transfer_push_lapses").await;
+    f.report(&f.phone, "", 30, false).await;
+    // Its last player's socket closed 13 seconds ago; it has 15 to come back.
+    let at = |ago| chrono::Utc::now() - chrono::Duration::seconds(ago);
+    f.h.state.ws_hub.note_left(&f.phone.session, at(13));
+    f.age_report(&f.phone, 1).await;
+    let mut home = f.connect(&f.tablet).await;
+    let first = watch(&mut home, "0,500").await;
+    assert_eq!(listed(&first, &f.phone)["NowPlayingItem"]["Id"], FILM);
+    let later = async {
+        loop {
+            if let Some(list) = pushed(&mut home).await {
+                break list;
+            }
+        }
+    };
+    let later = tokio::time::timeout(Duration::from_secs(5), later).await.expect("a list");
+    assert!(listed(&later, &f.phone)["NowPlayingItem"].is_null());
+}
+
+#[tokio::test]
+async fn a_home_page_neither_takes_commands_nor_keeps_a_playback_alive() {
+    let f = fixture("transfer_push_role").await;
+    let remote = async || f.session(&f.tablet, &f.phone).await["SupportsRemoteControl"] == true;
+    let uses_socket = async || {
+        f.h.state.db.get_session_by_id(&f.phone.session).await.unwrap().unwrap().uses_socket
+    };
+    let mut home = f.connect(&f.phone).await;
+    watch(&mut home, "0,500").await;
+    assert!(!remote().await);
+    assert!(f.sessions(&f.tablet, "?controllableByUserId=x").await.is_empty());
+    assert!(!uses_socket().await);
+
+    // A second tab plays, and dies: the home page of the first doesn't hold its playback.
+    let player = f.connect(&f.phone).await;
+    assert!(remote().await);
+    f.report(&f.phone, "", 30, false).await;
+    drop(player);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!remote().await);
+    assert!(uses_socket().await);
+    let left = f.h.state.ws_hub.left_at(&f.phone.session, true).expect("its player left");
+
+    // Its player hasn't had this stop. No home page gets it, open or new.
+    f.command(&f.tablet, &f.phone, "Stop").await;
+    assert_eq!(next(&mut home).await.unwrap()["MessageType"], "Sessions");
+    drop(home);
+    let mut home = f.connect(&f.phone).await;
+    watch(&mut home, "0,500").await;
+    assert!(next(&mut home).await.is_none());
+    assert_eq!(f.h.state.ws_hub.left_at(&f.phone.session, true), Some(left));
+    let mut player = f.connect(&f.phone).await;
+    assert_eq!(next(&mut player).await.unwrap()["Data"]["Command"], "Stop");
+    drop(home);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(remote().await, "the player's socket is still open");
+}
+
+#[tokio::test]
+async fn a_socket_that_no_longer_watches_becomes_a_players() {
+    let f = fixture("transfer_push_one_socket").await;
+    let mut only = f.connect(&f.phone).await;
+    watch(&mut only, "0,500").await;
+    only.send(Message::Text(json!({ "MessageType": "SessionsStop" }).to_string().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!f.h.state.ws_hub.is_connected(&f.phone.session), "it may be about to close");
+    f.report(&f.phone, "", 30, false).await;
+    f.command(&f.tablet, &f.phone, "Stop").await;
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert_eq!(next(&mut only).await.unwrap()["Data"]["Command"], "Stop", "it was held");
+    assert!(f.h.state.ws_hub.is_connected(&f.phone.session));
 }
