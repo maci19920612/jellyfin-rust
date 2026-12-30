@@ -219,10 +219,10 @@ async fn a_session_whose_socket_closed_for_good_plays_nothing() {
     drop(socket);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(f.h.state.ws_hub.is_connected(&f.phone.session));
-    assert!(f.h.state.ws_hub.left_at(&f.phone.session).is_none(), "the other tab is there");
+    assert!(f.h.state.ws_hub.left_at(&f.phone.session, true).is_none(), "the other tab is there");
     drop(second_tab);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(f.h.state.ws_hub.left_at(&f.phone.session).is_some());
+    assert!(f.h.state.ws_hub.left_at(&f.phone.session, true).is_some());
     assert!(playing().await, "it has a moment to come back");
     f.age_report(&f.phone, 1).await;
     left(16);

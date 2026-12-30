@@ -208,7 +208,8 @@ async fn now_playing_item(
     server_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<BaseItemDto>, ApiError> {
-    let Some(id) = now_playing_id(session, state.ws_hub.left_at(&session.id), now) else {
+    let left_at = state.ws_hub.left_at(&session.id, session.uses_socket);
+    let Some(id) = now_playing_id(session, left_at, now) else {
         return Ok(None);
     };
     let access = ItemAccess::for_user(viewer);

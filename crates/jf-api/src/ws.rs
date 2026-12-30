@@ -131,6 +131,7 @@ impl Drop for SocketRegistration {
 #[derive(Clone)]
 pub struct WsHub {
     tx: broadcast::Sender<HubEvent>,
+    started_at: DateTime<Utc>,
     sessions: Arc<Mutex<SessionSockets>>,
 }
 
@@ -143,7 +144,7 @@ impl Default for WsHub {
 impl WsHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
-        Self { tx, sessions: Arc::default() }
+        Self { tx, started_at: Utc::now(), sessions: Arc::default() }
     }
 
     fn sessions(&self) -> MutexGuard<'_, SessionSockets> {
@@ -171,8 +172,13 @@ impl WsHub {
     }
 
     /// When the session's last socket closed; none while it has one, and if it had none lately.
-    pub fn left_at(&self, session_id: &str) -> Option<DateTime<Utc>> {
-        self.sessions().left_at.get(session_id).copied()
+    /// One that `uses_socket`s and has had none since the server started lost its last one by then.
+    pub fn left_at(&self, session_id: &str, uses_socket: bool) -> Option<DateTime<Utc>> {
+        let sessions = self.sessions();
+        if sessions.by_session.contains_key(session_id) {
+            return None;
+        }
+        sessions.left_at.get(session_id).copied().or(uses_socket.then_some(self.started_at))
     }
 
     /// Notes that the last socket of the session closed at `at`. The hub does so itself; this is
@@ -423,14 +429,24 @@ mod tests {
         hub.send_playstate("s1", json!({ "Command": "Pause" }));
         assert!(first_rx.try_recv().is_err());
         assert_eq!(second_rx.try_recv().unwrap().message_type, "Playstate");
-        assert!(hub.left_at("s1").is_none(), "one is left");
+        assert!(hub.left_at("s1", true).is_none(), "one is left");
         drop(second);
         assert!(!hub.is_connected("s1"));
         assert!(hub.sessions().by_session.is_empty());
-        assert!(Utc::now() - hub.left_at("s1").unwrap() < chrono::Duration::seconds(5));
+        assert!(Utc::now() - hub.left_at("s1", true).unwrap() < chrono::Duration::seconds(5));
         let (tx, _rx) = mpsc::channel(4);
         let _third = hub.register("s1", tx);
-        assert!(hub.left_at("s1").is_none(), "it is back");
+        assert!(hub.left_at("s1", true).is_none(), "it is back");
+    }
+
+    #[test]
+    fn a_restarted_server_waits_for_the_sockets_there_were() {
+        let hub = WsHub::new();
+        assert_eq!(hub.left_at("s1", true), Some(hub.started_at));
+        assert_eq!(hub.left_at("s1", false), None, "it never had one");
+        let (tx, _rx) = mpsc::channel(4);
+        let _socket = hub.register("s1", tx);
+        assert_eq!(hub.left_at("s1", true), None);
     }
 
     #[test]
@@ -441,7 +457,7 @@ mod tests {
         let heard = Instant::now().checked_sub(SILENCE_LIMIT + Duration::from_secs(5)).unwrap();
         hub.sessions().by_session.get_mut("s1").unwrap()[0].heard = heard;
         drop(socket);
-        let ago = Utc::now() - hub.left_at("s1").unwrap();
+        let ago = Utc::now() - hub.left_at("s1", true).unwrap();
         assert!((94..=96).contains(&ago.num_seconds()), "{ago:?}");
     }
 }
