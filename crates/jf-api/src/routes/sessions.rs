@@ -91,6 +91,12 @@ const PAUSED_FOR: Duration = Duration::minutes(15);
 /// no longer listed as playing: its playback went on elsewhere.
 const STOPPING_FOR: Duration = Duration::seconds(5);
 
+/// How long a session whose last WebSocket closed has to come back, on a socket or with a playback
+/// report. After that it is taken to be gone: its browser or app ended without a stop report, or
+/// it lost its network. Long enough for a client that is still there to be heard from: a player
+/// reports every ten seconds while it plays, and both our clients connect again after 2, 4 and 8 s.
+const BACK_WITHIN: Duration = Duration::seconds(15);
+
 /// A session that still plays on after it has had a stop command for this long doesn't obey such
 /// commands, and is taken to play on for its user.
 const OBEYS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
@@ -104,12 +110,20 @@ fn parse_date(date: &str) -> Option<DateTime<Utc>> {
 }
 
 /// The id of the item the session plays, unless its last report is too old, or it was asked to stop
-/// since and doesn't answer.
-fn now_playing_id(session: &SessionRow, now: DateTime<Utc>) -> Option<&str> {
+/// since and doesn't answer, or its last socket closed since (`left_at`) and it didn't come back.
+/// A session that never opened a socket, or closed it before its last report, has the longer time.
+fn now_playing_id(
+    session: &SessionRow,
+    left_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<&str> {
     let id = session.now_playing_item_id.as_deref()?;
     let reported = parse_date(session.last_playback_check_in.as_deref()?)?;
     let asked_to_stop = session.stop_requested_at.as_deref().and_then(parse_date);
     if asked_to_stop.is_some_and(|asked| reported < asked && now - asked > STOPPING_FOR) {
+        return None;
+    }
+    if left_at.is_some_and(|left| reported <= left && now - left > BACK_WITHIN) {
         return None;
     }
     let limit = if session.is_paused { PAUSED_FOR } else { PLAYING_FOR };
@@ -194,7 +208,7 @@ async fn now_playing_item(
     server_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<BaseItemDto>, ApiError> {
-    let Some(id) = now_playing_id(session, now) else {
+    let Some(id) = now_playing_id(session, state.ws_hub.left_at(&session.id), now) else {
         return Ok(None);
     };
     let access = ItemAccess::for_user(viewer);

@@ -174,7 +174,8 @@ pub struct SessionInfoDto {
     pub has_custom_device_name: bool,
     pub play_state: PlayerStateInfoDto,
     /// What the session plays, if it is a library item that the caller may see. Absent also when
-    /// the session is taken to be gone: its last report is too old, or it doesn't answer a stop.
+    /// the session is taken to be gone: its last report is too old, it doesn't answer a stop, or its
+    /// WebSocket closed and it didn't come back.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub now_playing_item: Option<Box<BaseItemDto>>,

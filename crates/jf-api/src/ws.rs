@@ -7,6 +7,7 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use jf_db::new_id;
 use serde::{Deserialize, Serialize};
@@ -64,11 +65,17 @@ const KEEP_ALIVE_SECS: u64 = 60;
 /// network without a word.
 const SILENCE_LIMIT: Duration = Duration::from_secs(KEEP_ALIVE_SECS * 3 / 2);
 
+/// How long it is remembered when a session's last socket closed: longer than any session is taken
+/// to play without a report.
+const LEFT_KEPT_FOR: chrono::Duration = chrono::Duration::hours(1);
+
 /// The connected sockets by session, for messages that are for one session only.
 #[derive(Default)]
 struct SessionSockets {
     next_socket: u64,
     by_session: HashMap<String, Vec<SessionSocket>>,
+    /// When the last socket of a session without one closed.
+    left_at: HashMap<String, DateTime<Utc>>,
 }
 
 struct SessionSocket {
@@ -77,6 +84,14 @@ struct SessionSocket {
     since: Instant,
     /// When the client last sent anything.
     heard: Instant,
+}
+
+impl SessionSockets {
+    fn note_left(&mut self, session_id: &str, at: DateTime<Utc>) {
+        let oldest = Utc::now() - LEFT_KEPT_FOR;
+        self.left_at.retain(|_, left| *left > oldest);
+        self.left_at.insert(session_id.to_string(), at);
+    }
 }
 
 /// Takes the socket off the hub when it is dropped.
@@ -99,11 +114,16 @@ impl SocketRegistration {
 impl Drop for SocketRegistration {
     fn drop(&mut self) {
         let mut sessions = self.hub.sessions();
-        if let Some(sockets) = sessions.by_session.get_mut(&self.session_id) {
-            sockets.retain(|s| s.id != self.socket);
-            if sockets.is_empty() {
-                sessions.by_session.remove(&self.session_id);
-            }
+        let Some(sockets) = sessions.by_session.get_mut(&self.session_id) else {
+            return;
+        };
+        let silent = sockets.iter().find(|s| s.id == self.socket).map(|s| s.heard.elapsed());
+        sockets.retain(|s| s.id != self.socket);
+        if sockets.is_empty() {
+            sessions.by_session.remove(&self.session_id);
+            // One that was closed for its silence was gone when it was last heard from.
+            let silent = silent.filter(|s| *s >= SILENCE_LIMIT).unwrap_or_default();
+            sessions.note_left(&self.session_id, Utc::now() - silent);
         }
     }
 }
@@ -135,6 +155,7 @@ impl WsHub {
         let mut sessions = self.sessions();
         sessions.next_socket += 1;
         let socket = sessions.next_socket;
+        sessions.left_at.remove(session_id);
         sessions.by_session.entry(session_id.to_string()).or_default().push(SessionSocket {
             id: socket,
             tx,
@@ -147,6 +168,17 @@ impl WsHub {
     /// Whether the session has a socket open, so that it gets playback commands.
     pub fn is_connected(&self, session_id: &str) -> bool {
         self.sessions().by_session.contains_key(session_id)
+    }
+
+    /// When the session's last socket closed; none while it has one, and if it had none lately.
+    pub fn left_at(&self, session_id: &str) -> Option<DateTime<Utc>> {
+        self.sessions().left_at.get(session_id).copied()
+    }
+
+    /// Notes that the last socket of the session closed at `at`. The hub does so itself; this is
+    /// for tests that can't wait.
+    pub fn note_left(&self, session_id: &str, at: DateTime<Utc>) {
+        self.sessions().note_left(session_id, at);
     }
 
     /// How long a client has surely had something it was sent `ago`: from then, or from its
@@ -391,8 +423,25 @@ mod tests {
         hub.send_playstate("s1", json!({ "Command": "Pause" }));
         assert!(first_rx.try_recv().is_err());
         assert_eq!(second_rx.try_recv().unwrap().message_type, "Playstate");
+        assert!(hub.left_at("s1").is_none(), "one is left");
         drop(second);
         assert!(!hub.is_connected("s1"));
         assert!(hub.sessions().by_session.is_empty());
+        assert!(Utc::now() - hub.left_at("s1").unwrap() < chrono::Duration::seconds(5));
+        let (tx, _rx) = mpsc::channel(4);
+        let _third = hub.register("s1", tx);
+        assert!(hub.left_at("s1").is_none(), "it is back");
+    }
+
+    #[test]
+    fn a_socket_closed_for_its_silence_left_when_it_was_last_heard_from() {
+        let hub = WsHub::new();
+        let (tx, _rx) = mpsc::channel(4);
+        let socket = hub.register("s1", tx);
+        let heard = Instant::now().checked_sub(SILENCE_LIMIT + Duration::from_secs(5)).unwrap();
+        hub.sessions().by_session.get_mut("s1").unwrap()[0].heard = heard;
+        drop(socket);
+        let ago = Utc::now() - hub.left_at("s1").unwrap();
+        assert!((94..=96).contains(&ago.num_seconds()), "{ago:?}");
     }
 }

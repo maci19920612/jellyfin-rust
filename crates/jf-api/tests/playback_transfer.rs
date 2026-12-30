@@ -201,6 +201,47 @@ async fn a_session_that_no_longer_reports_plays_nothing() {
 }
 
 #[tokio::test]
+async fn a_session_whose_socket_closed_for_good_plays_nothing() {
+    let f = fixture("transfer_left").await;
+    let playing = async || !f.session(&f.tablet, &f.phone).await["NowPlayingItem"].is_null();
+    let left = |seconds| {
+        let at = chrono::Utc::now() - chrono::Duration::seconds(seconds);
+        f.h.state.ws_hub.note_left(&f.phone.session, at);
+    };
+    // It reported after the socket closed: only the usual time counts, as for one without a socket.
+    left(60);
+    f.report(&f.phone, "", 0, false).await;
+    assert!(playing().await);
+
+    let socket = f.connect(&f.phone).await;
+    let second_tab = f.connect(&f.phone).await;
+    f.report(&f.phone, "/Progress", 100, true).await;
+    drop(socket);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(f.h.state.ws_hub.is_connected(&f.phone.session));
+    assert!(f.h.state.ws_hub.left_at(&f.phone.session).is_none(), "the other tab is there");
+    drop(second_tab);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(f.h.state.ws_hub.left_at(&f.phone.session).is_some());
+    assert!(playing().await, "it has a moment to come back");
+    f.age_report(&f.phone, 1).await;
+    left(16);
+    assert!(!playing().await);
+    assert_eq!(f.position().await, 100);
+
+    // It was only away: it is shown again, with a socket or with a report.
+    let socket = f.connect(&f.phone).await;
+    assert!(playing().await);
+    drop(socket);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    left(16);
+    assert!(!playing().await);
+    f.report(&f.phone, "/Progress", 130, false).await;
+    assert!(playing().await);
+    assert_eq!(f.position().await, 130);
+}
+
+#[tokio::test]
 async fn a_session_that_does_not_answer_a_stop_plays_nothing() {
     let f = fixture("transfer_no_answer").await;
     f.report(&f.phone, "", 100, false).await;
