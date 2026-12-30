@@ -1,0 +1,213 @@
+//! The player's reports to the server: what plays, where, and with which tracks. They are what
+//! `GET /Sessions` shows other devices, and what the user's position is saved from.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+
+use serde_json::{json, Value};
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use yew::Callback;
+
+use crate::api;
+
+pub const TICKS_PER_SEC: f64 = 10_000_000.0;
+
+/// A report that got no answer for this long doesn't hold up the next one.
+const ANSWER_WAIT_MS: i32 = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportKind {
+    Start,
+    Progress,
+    Stopped,
+}
+
+impl ReportKind {
+    fn path(self) -> &'static str {
+        match self {
+            ReportKind::Start => "/Sessions/Playing",
+            ReportKind::Progress => "/Sessions/Playing/Progress",
+            ReportKind::Stopped => "/Sessions/Playing/Stopped",
+        }
+    }
+}
+
+/// What a player plays.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Playing {
+    pub item_id: String,
+    pub seconds: f64,
+    pub paused: bool,
+    pub audio_index: Option<i32>,
+    /// None is off.
+    pub subtitle_index: Option<i32>,
+    pub transcoding: bool,
+    /// The HLS session that the server can end when playback stops.
+    pub hls_session: Option<String>,
+}
+
+fn report_body(kind: ReportKind, playing: &Playing) -> Value {
+    let mut body = json!({
+        "ItemId": playing.item_id,
+        "MediaSourceId": playing.item_id,
+        "PositionTicks": (playing.seconds.max(0.0) * TICKS_PER_SEC) as i64,
+        "IsPaused": playing.paused,
+        "SubtitleStreamIndex": playing.subtitle_index.unwrap_or(-1),
+        "PlayMethod": if playing.transcoding { "Transcode" } else { "DirectPlay" },
+    });
+    if let Some(audio) = playing.audio_index {
+        body["AudioStreamIndex"] = json!(audio);
+    }
+    // The server ends the play session that any report names.
+    if kind == ReportKind::Stopped
+        && let Some(id) = &playing.hls_session
+    {
+        body["PlaySessionId"] = json!(id);
+    }
+    body
+}
+
+struct Report {
+    kind: ReportKind,
+    item_id: String,
+    token: String,
+    body: Value,
+    sent: Option<Callback<()>>,
+}
+
+/// Adds a report to those that wait for the one on its way. Of several progress reports in a row
+/// only the last says anything.
+fn enqueue(queue: &mut VecDeque<Report>, report: Report) {
+    if report.kind == ReportKind::Progress
+        && queue.back().is_some_and(|b| b.kind == ReportKind::Progress && b.item_id == report.item_id)
+    {
+        queue.pop_back();
+    }
+    queue.push_back(report);
+}
+
+thread_local! {
+    static QUEUE: RefCell<VecDeque<Report>> = const { RefCell::new(VecDeque::new()) };
+    static SENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sends a report after those before it, so that they arrive in order. `sent` hears when it was
+/// answered, or failed.
+pub fn report(token: &str, kind: ReportKind, playing: &Playing, sent: Option<Callback<()>>) {
+    let report = Report {
+        kind,
+        item_id: playing.item_id.clone(),
+        token: token.to_string(),
+        body: report_body(kind, playing),
+        sent,
+    };
+    QUEUE.with(|q| enqueue(&mut q.borrow_mut(), report));
+    if SENDING.replace(true) {
+        return;
+    }
+    spawn_local(async {
+        while let Some(report) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
+            if let Some(answer) = send(&report.token, report.kind, &report.body) {
+                let answer = JsFuture::from(first_of(answer)).await;
+                if let Some(resp) = answer.ok().and_then(|r| r.dyn_into::<web_sys::Response>().ok()) {
+                    api::handle_http_status(resp.status(), true);
+                }
+            }
+            if let Some(sent) = report.sent {
+                sent.emit(());
+            }
+        }
+        SENDING.set(false);
+    });
+}
+
+/// Reports the end of a playback while the page is being left, when nothing can wait: it goes out
+/// at once, and what waited is dropped.
+pub fn report_stopped_leaving(token: &str, playing: &Playing) {
+    QUEUE.with(|q| q.borrow_mut().clear());
+    let kind = ReportKind::Stopped;
+    if let Some(answer) = send(token, kind, &report_body(kind, playing)) {
+        // Nobody waits for the answer; a failure is no unhandled rejection though.
+        spawn_local(async move {
+            let _ = JsFuture::from(answer).await;
+        });
+    }
+}
+
+/// Posts a report with `keepalive`, which lets the browser finish it after the page is gone.
+/// (`sendBeacon` does too, but can't carry the token in a header.)
+fn send(token: &str, kind: ReportKind, body: &Value) -> Option<js_sys::Promise> {
+    let headers = web_sys::Headers::new().ok()?;
+    headers.set("Content-Type", "application/json").ok()?;
+    headers.set("X-Emby-Authorization", &api::auth_header(Some(token))).ok()?;
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_headers(&headers);
+    init.set_body(&JsValue::from_str(&body.to_string()));
+    let _ = js_sys::Reflect::set(&init, &"keepalive".into(), &JsValue::TRUE);
+    Some(gloo_utils::window().fetch_with_str_and_init(kind.path(), &init))
+}
+
+/// `answer`, or undefined after [`ANSWER_WAIT_MS`].
+fn first_of(answer: js_sys::Promise) -> js_sys::Promise {
+    let timeout = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = gloo_utils::window()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ANSWER_WAIT_MS);
+    });
+    js_sys::Promise::race(&js_sys::Array::of2(&answer, &timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playing() -> Playing {
+        Playing {
+            item_id: "film".into(),
+            seconds: 61.5,
+            paused: true,
+            audio_index: Some(2),
+            subtitle_index: None,
+            transcoding: true,
+            hls_session: Some("hls-1".into()),
+        }
+    }
+
+    #[test]
+    fn a_report_names_the_position_and_the_tracks() {
+        let body = report_body(ReportKind::Progress, &playing());
+        assert_eq!(body["ItemId"], "film");
+        assert_eq!(body["PositionTicks"], 615_000_000);
+        assert_eq!(body["IsPaused"], true);
+        assert_eq!(body["AudioStreamIndex"], 2);
+        assert_eq!(body["SubtitleStreamIndex"], -1, "off is said");
+        assert_eq!(body["PlayMethod"], "Transcode");
+    }
+
+    #[test]
+    fn only_a_stop_ends_the_hls_session() {
+        assert!(report_body(ReportKind::Start, &playing())["PlaySessionId"].is_null());
+        assert!(report_body(ReportKind::Progress, &playing())["PlaySessionId"].is_null());
+        assert_eq!(report_body(ReportKind::Stopped, &playing())["PlaySessionId"], "hls-1");
+    }
+
+    #[test]
+    fn waiting_progress_reports_give_way_to_a_later_one() {
+        let mut queue = VecDeque::new();
+        let mut add = |kind, item: &str, n: i32| {
+            enqueue(
+                &mut queue,
+                Report { kind, item_id: item.into(), token: String::new(), body: json!(n), sent: None },
+            );
+        };
+        add(ReportKind::Start, "a", 1);
+        add(ReportKind::Progress, "a", 2);
+        add(ReportKind::Progress, "a", 3);
+        add(ReportKind::Stopped, "a", 4);
+        add(ReportKind::Start, "b", 5);
+        add(ReportKind::Progress, "b", 6);
+        let left: Vec<i64> = queue.iter().map(|r| r.body.as_i64().unwrap()).collect();
+        assert_eq!(left, [1, 3, 4, 5, 6]);
+    }
+}

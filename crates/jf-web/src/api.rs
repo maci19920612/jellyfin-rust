@@ -144,7 +144,7 @@ pub fn clear_session() {
     ITEM_STREAM_TOKENS.with(|cache| cache.borrow_mut().clear());
 }
 
-fn handle_http_status(status: u16, had_token: bool) {
+pub(crate) fn handle_http_status(status: u16, had_token: bool) {
     if status == 401 && had_token {
         clear_session();
         #[cfg(target_arch = "wasm32")]
@@ -154,7 +154,7 @@ fn handle_http_status(status: u16, had_token: bool) {
     }
 }
 
-fn auth_header(token: Option<&str>) -> String {
+pub(crate) fn auth_header(token: Option<&str>) -> String {
     match token {
         Some(t) => format!(
             r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="12.4.0", Token="{t}""#

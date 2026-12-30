@@ -1,5 +1,8 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gloo_events::EventListener;
 use gloo_timers::callback::{Interval, Timeout};
-use serde_json::json;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlVideoElement, KeyboardEvent};
@@ -8,6 +11,8 @@ use yew::prelude::*;
 use crate::api;
 use crate::icons;
 use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
+use crate::playback_reports::Playing;
+use crate::remote_commands::{CommandListener, RemoteCommand, PAUSED_LISTEN_MS};
 use crate::skip_segment::{osd_auto_hides, SkipSegmentButton};
 
 mod loaded;
@@ -15,6 +20,8 @@ use loaded::{
     LoadedBar, buffered_ranges, element_time_offset, loaded_ahead_secs, loaded_for,
     loaded_fractions, loaded_gradient_css, loaded_with_sent, playing_on_receiver,
 };
+mod reporter;
+use reporter::{Now, Reporter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AspectRatio {
@@ -135,11 +142,33 @@ pub struct PlayerProps {
     pub auth: SessionAuth,
     pub item: BaseItemDto,
     pub initial_audio_index: Option<i32>,
+    /// Negative is off; none is the user's preference.
     pub initial_subtitle_index: Option<i32>,
     #[prop_or(false)]
     pub restart: bool,
+    /// Where to start, if not at the user's saved position.
+    #[prop_or_default]
+    pub start_secs: Option<f64>,
     pub on_close: Callback<()>,
     pub on_switch_item: Callback<String>,
+}
+
+/// Where the player starts, in seconds.
+fn start_position(restart: bool, handed_over: Option<f64>, saved_secs: f64) -> f64 {
+    match handed_over {
+        _ if restart => 0.0,
+        Some(secs) => secs.max(0.0),
+        None if saved_secs > 5.0 => saved_secs,
+        None => 0.0,
+    }
+}
+
+/// The subtitle to start with: the one asked for (negative is off), or the `preferred` one.
+fn start_subtitle(asked: Option<i32>, preferred: impl FnOnce() -> Option<i32>) -> Option<i32> {
+    match asked {
+        Some(index) => (index >= 0).then_some(index),
+        None => preferred(),
+    }
 }
 
 fn format_hms(secs: f64) -> String {
@@ -954,22 +983,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
     let audio_idx = use_state(|| props.initial_audio_index);
     let subtitle_idx = use_state(|| {
-        props.initial_subtitle_index.or_else(|| {
+        start_subtitle(props.initial_subtitle_index, || {
             let prefs = api::load_subtitle_prefs();
             api::select_default_subtitle(&props.item.media_streams, &prefs)
         })
     });
-    let resume_secs = if props.restart {
-        0.0
-    } else {
-        props
-            .item
-            .user_data
-            .as_ref()
-            .map(|u| u.playback_position_ticks as f64 / 10_000_000.0)
-            .unwrap_or(0.0)
-    };
-    let base_offset = use_state(|| if resume_secs > 5.0 { resume_secs } else { 0.0 });
+    let base_offset = use_state(|| {
+        let saved = props.item.user_data.as_ref().map_or(0, |u| u.playback_position_ticks);
+        start_position(props.restart, props.start_secs, saved as f64 / 10_000_000.0)
+    });
     let seek_generation = use_state(|| 0u64);
     let loaded = use_state_eq(LoadedBar::default);
     let decoded_size = use_state_eq(|| Option::<DecodedSize>::None);
@@ -1039,6 +1061,20 @@ pub fn video_player(props: &PlayerProps) -> Html {
         && !audio_switched
         && !*direct_play_failed;
 
+    // What the reports to the server say; `now` is filled in below, once the stream is known.
+    let reporter = Reporter {
+        token: props.auth.token.clone(),
+        video: video_ref.clone(),
+        now: use_mut_ref(Now::default),
+        active: (*use_memo((), |_| Rc::new(Cell::new(false)))).clone(),
+    };
+    // However the player is left (its own Back, the browser's, another item), its playback ends.
+    // This comes before the element is emptied below, as cleanups run in order.
+    {
+        let reporter = reporter.clone();
+        use_effect_with((), move |_| move || reporter.stopped());
+    }
+
     // Focus root on mount for keyboard shortcuts & abort active video HTTP stream on unmount
     {
         let root_ref = root_ref.clone();
@@ -1076,13 +1112,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
         });
     }
 
-    // Fetch PlaybackInfo + report playback start
+    // Fetch PlaybackInfo
     {
         let auth = props.auth.clone();
         let item_id = props.item.id.clone();
         let streams = streams.clone();
         let duration_secs = duration_secs.clone();
-        let start_ticks = (*base_offset * 10_000_000.0) as i64;
         use_effect_with(item_id.clone(), move |_| {
             spawn_local(async move {
                 if let Ok(info) = api::fetch_playback_info(&auth, &item_id).await
@@ -1097,12 +1132,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         duration_secs.set(rt as f64 / 10_000_000.0);
                     }
                 }
-                let _ = api::post_empty(
-                    "/Sessions/Playing",
-                    Some(&auth.token),
-                    Some(&json!({ "ItemId": item_id, "PositionTicks": start_ticks })),
-                )
-                .await;
             });
             || ()
         });
@@ -1126,37 +1155,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 }
             });
             || ()
-        });
-    }
-
-    // Periodic progress reporting every 10s
-    {
-        let auth = props.auth.clone();
-        let item_id = props.item.id.clone();
-        // A state handle keeps the value of the render it was cloned in, and the interval outlives
-        // that render: it reads what the latest one left here.
-        let now = use_mut_ref(|| (0.0, false));
-        *now.borrow_mut() = (*current_time, *is_paused);
-        use_effect_with(item_id.clone(), move |_| {
-            let interval = Interval::new(10_000, move || {
-                let auth = auth.clone();
-                let item_id = item_id.clone();
-                let (seconds, paused) = *now.borrow();
-                let ticks = (seconds * 10_000_000.0) as i64;
-                spawn_local(async move {
-                    let _ = api::post_empty(
-                        "/Sessions/Playing/Progress",
-                        Some(&auth.token),
-                        Some(&json!({
-                            "ItemId": item_id,
-                            "PositionTicks": ticks,
-                            "IsPaused": paused
-                        })),
-                    )
-                    .await;
-                });
-            });
-            move || drop(interval)
         });
     }
 
@@ -1225,6 +1223,105 @@ pub fn video_player(props: &PlayerProps) -> Html {
             &hls_session_id,
         )
     });
+    *reporter.now.borrow_mut() = Now {
+        playing: Playing {
+            item_id: props.item.id.clone(),
+            seconds: *current_time,
+            paused: *is_paused,
+            audio_index: audio_idx.or(default_audio_idx),
+            subtitle_index: *subtitle_idx,
+            transcoding: !is_direct,
+            hls_session: (use_native_hls && !is_direct).then(|| hls_session_id.clone()),
+        },
+        offset: element_time_offset(is_direct, *base_offset),
+    };
+
+    // Reports the start, and then each pause and change of tracks; and every 10 s while it plays.
+    // A pause is reported once: the server lists a paused session for 15 minutes.
+    let start_reported = use_state(|| false);
+    {
+        let reporter = reporter.clone();
+        let start_reported = start_reported.clone();
+        use_effect_with((*is_paused, *audio_idx, *subtitle_idx), move |_| {
+            reporter.report(Some(Callback::from(move |()| start_reported.set(true))));
+        });
+    }
+    {
+        let reporter = reporter.clone();
+        use_effect_with(*is_paused, move |paused| {
+            let interval = (!*paused).then(|| Interval::new(10_000, move || reporter.report(None)));
+            move || drop(interval)
+        });
+    }
+
+    // Listens for commands of other devices while it plays, and for as long into a pause as the
+    // server lists it. Not before the server knows of this playback: it sends a session that
+    // connects the stop it missed in the one before.
+    let page_left = use_state(|| false);
+    let paused_long = use_state(|| false);
+    let on_command = use_mut_ref(|| Option::<Callback<RemoteCommand>>::None);
+    {
+        let paused_long = paused_long.clone();
+        use_effect_with(*is_paused, move |paused| {
+            let timer = if *paused {
+                Some(Timeout::new(PAUSED_LISTEN_MS, move || paused_long.set(true)))
+            } else {
+                paused_long.set(false);
+                None
+            };
+            move || drop(timer)
+        });
+    }
+    {
+        let token = props.auth.token.clone();
+        let on_command = on_command.clone();
+        let listens = *start_reported && !*page_left && !*paused_long;
+        use_effect_with(listens, move |listens| {
+            let listener = listens.then(|| {
+                let run = Callback::from(move |command| {
+                    // The latest render's, which knows the state the command finds.
+                    let latest = on_command.borrow().clone();
+                    if let Some(latest) = latest {
+                        latest.emit(command);
+                    }
+                });
+                CommandListener::new(&token, run)
+            });
+            move || drop(listener)
+        });
+    }
+    // A page that is closed or left for another site can only say so now. The browser may keep it
+    // and show it again (its back/forward cache), playing on.
+    {
+        let reporter = reporter.clone();
+        let page_left = page_left.clone();
+        use_effect_with((), move |_| {
+            let window = gloo_utils::window();
+            let on_leave = {
+                let (reporter, page_left) = (reporter.clone(), page_left.clone());
+                let was_active = Rc::new(Cell::new(false));
+                let on_hide = {
+                    let was_active = was_active.clone();
+                    let (reporter, page_left) = (reporter.clone(), page_left.clone());
+                    EventListener::new(&window, "pagehide", move |_| {
+                        was_active.set(reporter.stopped_leaving());
+                        page_left.set(true);
+                    })
+                };
+                let on_show = EventListener::new(&window, "pageshow", move |_| {
+                    if was_active.replace(false) {
+                        let page_left = page_left.clone();
+                        reporter.back(Callback::from(move |()| page_left.set(false)));
+                    } else {
+                        page_left.set(false);
+                    }
+                });
+                (on_hide, on_show)
+            };
+            move || drop(on_leave)
+        });
+    }
+
     let video_key = format!("{}:{}", stream_url.as_deref().unwrap_or(""), *seek_generation);
 
     // For a remux or transcode the element reports only the seconds it has parsed as loaded,
@@ -1474,10 +1571,12 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let current_time = current_time.clone();
         let scrubbing_time = scrubbing_time.clone();
         let restart_at = restart_at.clone();
+        let reporter = reporter.clone();
         let max_dur = *duration_secs;
         Callback::from(move |target: f64| {
-            let clamped = target.clamp(0.0, if max_dur > 0.0 { max_dur } else { target });
+            let clamped = target.clamp(0.0, if max_dur > 0.0 { max_dur } else { target.max(0.0) });
             scrubbing_time.set(None);
+            reporter.report_seek(clamped);
             if is_direct {
                 current_time.set(clamped);
                 if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
@@ -1560,26 +1659,15 @@ pub fn video_player(props: &PlayerProps) -> Html {
 
     let jump_to_episode = {
         let video_ref = video_ref.clone();
-        let auth = props.auth.clone();
-        let item_id = props.item.id.clone();
-        let ticks = (*current_time * 10_000_000.0) as i64;
+        let reporter = reporter.clone();
         let on_switch_item = props.on_switch_item.clone();
         Callback::from(move |target_id: String| {
+            reporter.stopped();
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 let _ = v.pause();
                 let _ = v.remove_attribute("src");
                 v.load();
             }
-            let auth = auth.clone();
-            let item_id = item_id.clone();
-            spawn_local(async move {
-                let _ = api::post_empty(
-                    "/Sessions/Playing/Stopped",
-                    Some(&auth.token),
-                    Some(&json!({ "ItemId": item_id, "PositionTicks": ticks })),
-                )
-                .await;
-            });
             on_switch_item.emit(target_id);
         })
     };
@@ -1602,6 +1690,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let first_ep_id = first_episode.clone();
         let current_id = props.item.id.clone();
         let jump_to_episode = jump_to_episode.clone();
+        let reporter = reporter.clone();
         Callback::from(move |_| match rep {
             RepeatMode::RepeatOne => {
                 seek_to.emit(0.0);
@@ -1612,6 +1701,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
             RepeatMode::None => {
                 if auto_next && let Some(nid) = next_ep_id.clone() {
                     jump_to_episode.emit(nid);
+                } else {
+                    // Nothing follows: the player stays open, but plays nothing.
+                    reporter.stopped();
                 }
             }
             RepeatMode::RepeatAll => {
@@ -1924,30 +2016,61 @@ pub fn video_player(props: &PlayerProps) -> Html {
     };
 
     let on_back = {
-        let auth = props.auth.clone();
-        let item_id = props.item.id.clone();
-        let ticks = (*current_time * 10_000_000.0) as i64;
+        let reporter = reporter.clone();
         let on_close = props.on_close.clone();
         let video_ref = video_ref.clone();
         Callback::from(move |_| {
+            reporter.stopped();
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 let _ = v.pause();
                 let _ = v.remove_attribute("src");
                 v.load();
             }
-            let auth = auth.clone();
-            let item_id = item_id.clone();
-            spawn_local(async move {
-                let _ = api::post_empty(
-                    "/Sessions/Playing/Stopped",
-                    Some(&auth.token),
-                    Some(&json!({ "ItemId": item_id, "PositionTicks": ticks })),
-                )
-                .await;
-            });
             on_close.emit(());
         })
     };
+
+    // What other devices ask for, done as by the player's own buttons.
+    *on_command.borrow_mut() = Some({
+        let video_ref = video_ref.clone();
+        let is_paused = is_paused.clone();
+        let reporter = reporter.clone();
+        let toggle_play = toggle_play.clone();
+        let seek_to = seek_to.clone();
+        let on_back = on_back.clone();
+        let jump_to_episode = jump_to_episode.clone();
+        let next_ep_id = next_episode.as_ref().map(|(id, _)| id.clone());
+        let prev_ep_id = prev_episode.as_ref().map(|(id, _)| id.clone());
+        let cast_from_here = *cast_from_here;
+        Callback::from(move |command: RemoteCommand| {
+            let plays = video_ref.cast::<HtmlVideoElement>().is_some_and(|v| !v.paused());
+            match command {
+                RemoteCommand::Pause => {
+                    // Also one that is still loading, and would start once it can.
+                    if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
+                        let _ = v.pause();
+                    }
+                    is_paused.set(true);
+                    // At once, also when it was paused: a device that takes the playback over
+                    // waits to hear where it is.
+                    reporter.report_pause();
+                }
+                RemoteCommand::Unpause if plays => {}
+                RemoteCommand::Unpause | RemoteCommand::PlayPause => toggle_play.emit(()),
+                RemoteCommand::Seek(secs) => seek_to.emit(secs),
+                RemoteCommand::Rewind => seek_to.emit(reporter.position() - skip_back_secs),
+                RemoteCommand::FastForward => seek_to.emit(reporter.position() + skip_fwd_secs),
+                RemoteCommand::Next => next_ep_id.iter().for_each(|id| jump_to_episode.emit(id.clone())),
+                RemoteCommand::Previous => prev_ep_id.iter().for_each(|id| jump_to_episode.emit(id.clone())),
+                RemoteCommand::Stop => {
+                    if cast_from_here {
+                        crate::cast::stop_cast_session();
+                    }
+                    on_back.emit(());
+                }
+            }
+        })
+    });
 
     let on_keydown = {
         let toggle_play = toggle_play.clone();
@@ -3623,6 +3746,21 @@ mod tests {
         assert!(!url_zero.contains("startTimeTicks"));
         let url_one = build_stream_url("abc", "tok", false, QualityPreset::Auto, 1.0, None);
         assert!(url_one.contains("&startTimeTicks=10000000"));
+    }
+
+    #[test]
+    fn playback_starts_where_it_was_taken_over() {
+        assert_eq!(start_position(false, Some(3.0), 700.0), 3.0);
+        assert_eq!(start_position(false, None, 700.0), 700.0);
+        assert_eq!(start_position(false, None, 4.0), 0.0);
+        assert_eq!(start_position(true, None, 700.0), 0.0);
+    }
+
+    #[test]
+    fn a_subtitle_that_was_off_stays_off() {
+        assert_eq!(start_subtitle(Some(-1), || Some(3)), None);
+        assert_eq!(start_subtitle(Some(4), || Some(3)), Some(4));
+        assert_eq!(start_subtitle(None, || Some(3)), Some(3));
     }
 
     /// What desktop Chrome answers to `canPlayType`, for the codecs it plays without hardware help.
