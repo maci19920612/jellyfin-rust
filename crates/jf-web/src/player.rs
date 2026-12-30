@@ -13,6 +13,7 @@ use crate::icons;
 use crate::models::{BaseItemDto, MediaSegmentDto, MediaStreamDto, SessionAuth};
 use crate::playback_reports::Playing;
 use crate::remote_commands::{CommandListener, RemoteCommand, PAUSED_LISTEN_MS};
+use crate::taken_over::TakenOver;
 use crate::skip_segment::{osd_auto_hides, SkipSegmentButton};
 
 mod loaded;
@@ -150,6 +151,8 @@ pub struct PlayerProps {
     #[prop_or_default]
     pub start_secs: Option<f64>,
     pub on_close: Callback<()>,
+    /// Another device goes on with the playback; `on_close` follows.
+    pub on_taken_over: Callback<TakenOver>,
     pub on_switch_item: Callback<String>,
 }
 
@@ -2040,6 +2043,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
         })
     };
 
+    let header_title = match (&props.item.series_name, props.item.episode_code()) {
+        (Some(series), Some(code)) => format!("{series} - {code} - {}", props.item.name),
+        _ => props.item.name.clone(),
+    };
+
     // What other devices ask for, done as by the player's own buttons.
     *on_command.borrow_mut() = Some({
         let video_ref = video_ref.clone();
@@ -2048,6 +2056,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let toggle_play = toggle_play.clone();
         let seek_to = seek_to.clone();
         let on_back = on_back.clone();
+        let closing = closing.clone();
+        let on_taken_over = props.on_taken_over.clone();
+        let title = header_title.clone();
         let jump_to_episode = jump_to_episode.clone();
         let next_ep_id = next_episode.as_ref().map(|(id, _)| id.clone());
         let prev_ep_id = prev_episode.as_ref().map(|(id, _)| id.clone());
@@ -2070,7 +2081,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 RemoteCommand::FastForward => seek_to.emit(reporter.position() + skip_fwd_secs),
                 RemoteCommand::Next => next_ep_id.iter().for_each(|id| jump_to_episode.emit(id.clone())),
                 RemoteCommand::Previous => prev_ep_id.iter().for_each(|id| jump_to_episode.emit(id.clone())),
-                RemoteCommand::Stop => {
+                RemoteCommand::Stop(taken_over_by) => {
+                    // Not if the user is closing the player already.
+                    if let Some(by) = taken_over_by.filter(|_| !closing.get()) {
+                        on_taken_over.emit(TakenOver { title: title.clone(), by });
+                    }
                     if cast_from_here {
                         crate::cast::stop_cast_session();
                     }
@@ -2139,11 +2154,6 @@ pub fn video_player(props: &PlayerProps) -> Html {
                 _ => {}
             }
         })
-    };
-
-    let header_title = match (&props.item.series_name, props.item.episode_code()) {
-        (Some(series), Some(code)) => format!("{series} - {code} - {}", props.item.name),
-        _ => props.item.name.clone(),
     };
 
     let active_segment: Option<(MediaSegmentDto, &str)> = crate::skip_segment::active_segment(

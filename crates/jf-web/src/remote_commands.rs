@@ -1,15 +1,18 @@
 //! What other devices ask this one's player for, on the server's WebSocket.
 
+use serde::Deserialize;
 use yew::Callback;
 
 use crate::server_socket::{ServerMessage, ServerSocket, SocketEvent};
+use crate::taken_over::TakenOverBy;
 
 /// A paused player listens for this long: as long as the server lists it as playing.
 pub const PAUSED_LISTEN_MS: u32 = 15 * 60_000;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RemoteCommand {
-    Stop,
+    /// With the device that goes on with the playback, if that is why.
+    Stop(Option<TakenOverBy>),
     Pause,
     Unpause,
     PlayPause,
@@ -28,7 +31,10 @@ fn playstate_command(message: &ServerMessage) -> Option<RemoteCommand> {
         return None;
     }
     Some(match message.data["Command"].as_str()? {
-        "Stop" => RemoteCommand::Stop,
+        "Stop" => {
+            let by = message.data.get("TakenOverBy").filter(|by| by.is_object());
+            RemoteCommand::Stop(by.map(|by| TakenOverBy::deserialize(by).unwrap_or_default()))
+        }
         "Pause" => RemoteCommand::Pause,
         "Unpause" => RemoteCommand::Unpause,
         "PlayPause" => RemoteCommand::PlayPause,
@@ -76,7 +82,17 @@ mod tests {
 
     #[test]
     fn commands_are_read_from_playstate_messages() {
-        assert_eq!(playstate(r#"{"Command":"Stop"}"#), Some(RemoteCommand::Stop));
+        assert_eq!(playstate(r#"{"Command":"Stop"}"#), Some(RemoteCommand::Stop(None)));
+        let taken_over = playstate(r#"{"Command":"Stop","TakenOverBy":{"DeviceName":"Tablet","Client":"Jellyfin","DeviceId":"d"}}"#);
+        let by = serde_json::json!({ "DeviceName": "Tablet", "Client": "Jellyfin" });
+        let by: TakenOverBy = serde_json::from_value(by).unwrap();
+        assert_eq!(taken_over, Some(RemoteCommand::Stop(Some(by))));
+        assert_eq!(
+            playstate(r#"{"Command":"Stop","TakenOverBy":{}}"#),
+            Some(RemoteCommand::Stop(Some(TakenOverBy::default()))),
+            "taken over, by it doesn't know whom"
+        );
+        assert_eq!(playstate(r#"{"Command":"Stop","TakenOverBy":null}"#), Some(RemoteCommand::Stop(None)));
         assert_eq!(playstate(r#"{"Command":"Pause","ControllingUserId":"u"}"#), Some(RemoteCommand::Pause));
         assert_eq!(playstate(r#"{"Command":"NextTrack"}"#), Some(RemoteCommand::Next));
         assert_eq!(

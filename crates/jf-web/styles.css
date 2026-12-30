@@ -879,6 +879,12 @@ button,
   margin-top: 18px;
 }
 
+.jf-taken-over-text {
+  color: #e6e6e6;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .jf-checkbox-row {
   display: flex;
   align-items: center;

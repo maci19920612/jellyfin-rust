@@ -17,6 +17,7 @@ mod router;
 mod server_socket;
 mod settings;
 mod skip_segment;
+mod taken_over;
 mod trickplay;
 mod trickplay_settings;
 

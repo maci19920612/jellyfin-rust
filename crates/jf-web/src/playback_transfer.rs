@@ -204,7 +204,9 @@ impl Server for HttpServer {
     }
 
     async fn command(&self, session_id: &str, command: &str) -> Result<(), String> {
-        let url = format!("/Sessions/{session_id}/Playing/{command}");
+        // Every stop from here is for a takeover, and the device tells its user so.
+        let query = if command == "Stop" { "?takenOver=true" } else { "" };
+        let url = format!("/Sessions/{session_id}/Playing/{command}{query}");
         api::post_empty(&url, Some(&self.0.token), None).await
     }
 
