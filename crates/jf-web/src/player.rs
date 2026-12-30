@@ -1309,10 +1309,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     })
                 };
                 let on_show = EventListener::new(&window, "pageshow", move |_| {
-                    if was_active.replace(false) {
+                    let sent = {
                         let page_left = page_left.clone();
-                        reporter.back(Callback::from(move |()| page_left.set(false)));
-                    } else {
+                        Callback::from(move |()| page_left.set(false))
+                    };
+                    if !(was_active.replace(false) && reporter.back(sent)) {
                         page_left.set(false);
                     }
                 });

@@ -35,6 +35,13 @@ fn next_report(active: bool, paused: bool) -> Option<ReportKind> {
     }
 }
 
+/// The report of a playback whose page was left, which said that it stopped, and is shown again.
+/// One that comes back paused says nothing until it plays on: a start would make it the latest
+/// playback, and its old position would count over that of a device that played on meanwhile.
+fn report_when_back(paused: bool) -> Option<ReportKind> {
+    next_report(false, paused)
+}
+
 #[derive(Clone)]
 pub(super) struct Reporter {
     pub(super) token: String,
@@ -95,10 +102,17 @@ impl Reporter {
         was_active
     }
 
-    /// Reports the playback of a page that was left and is shown again, also if it is paused.
-    pub(super) fn back(&self, sent: Callback<()>) {
+    /// Reports the playback of a page that was left and is shown again, if it plays. Answers
+    /// whether it did; `sent` hears when that report arrived.
+    pub(super) fn back(&self, sent: Callback<()>) -> bool {
+        // The browser may have paused the element without the player having heard of it yet.
+        let paused = self.video.cast::<HtmlVideoElement>().is_none_or(|v| v.paused());
+        let Some(kind) = report_when_back(paused) else {
+            return false;
+        };
         self.active.set(true);
-        report(&self.token, ReportKind::Start, &self.playing(), Some(sent));
+        report(&self.token, kind, &Playing { paused, ..self.playing() }, Some(sent));
+        true
     }
 }
 
@@ -119,5 +133,11 @@ mod tests {
         assert_eq!(next_report(true, true), Some(ReportKind::Progress));
         assert_eq!(next_report(false, true), None);
         assert_eq!(next_report(false, false), Some(ReportKind::Start));
+    }
+
+    #[test]
+    fn a_page_that_comes_back_paused_starts_no_playback() {
+        assert_eq!(report_when_back(true), None);
+        assert_eq!(report_when_back(false), Some(ReportKind::Start));
     }
 }
