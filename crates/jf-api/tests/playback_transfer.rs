@@ -782,3 +782,75 @@ async fn a_socket_that_no_longer_watches_becomes_a_players() {
     assert_eq!(next(&mut only).await.unwrap()["Data"]["Command"], "Stop", "it was held");
     assert!(f.h.state.ws_hub.is_connected(&f.phone.session));
 }
+
+#[tokio::test]
+async fn a_takeover_tells_the_player_who_took_it_over() {
+    let f = fixture("transfer_taken_over").await;
+    let mut player = f.connect(&f.phone).await;
+    let by_tablet = json!({ "DeviceName": "tablet", "Client": "Test", "DeviceId": "tablet" });
+
+    // Whatever the request says of its device: its session counts.
+    f.report(&f.phone, "", 30, false).await;
+    let uri = format!(
+        "/Sessions/{}/Playing/Stop?takenOver=true&deviceName=Fake&TakenOverBy=Fake",
+        f.phone.session
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(
+            "Authorization",
+            format!(
+                r#"MediaBrowser Client="Fake", Device="Fake", DeviceId="Fake", Version="1", Token="{}""#,
+                f.tablet.token
+            ),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "TakenOverBy": { "DeviceName": "Fake" } }).to_string()))
+        .unwrap();
+    assert_eq!(f.h.send(req).await.0, StatusCode::NO_CONTENT);
+    let stop = next(&mut player).await.unwrap();
+    assert_eq!(stop["Data"]["Command"], "Stop");
+    assert_eq!(stop["Data"]["TakenOverBy"], by_tablet);
+    assert!(!stop.to_string().contains(&f.tablet.session), "{stop}");
+    assert_eq!(f.session(&f.phone, &f.tablet).await["DeviceName"], "tablet");
+
+    // It is held for a player that was away.
+    drop(player);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut player = f.connect(&f.phone).await;
+    assert_eq!(next(&mut player).await.unwrap()["Data"]["TakenOverBy"], by_tablet);
+
+    // The next playback, and a stop that takes nothing over, know nothing of it.
+    f.report(&f.phone, "/Stopped", 30, false).await;
+    f.report(&f.phone, "", 0, false).await;
+    f.command(&f.tablet, &f.phone, "Pause?takenOver=true").await;
+    assert!(next(&mut player).await.unwrap()["Data"].get("TakenOverBy").is_none());
+    f.command(&f.tablet, &f.phone, "Stop").await;
+    assert!(next(&mut player).await.unwrap()["Data"].get("TakenOverBy").is_none());
+    let mut player = f.connect(&f.phone).await;
+    let held = next(&mut player).await.unwrap();
+    assert_eq!(held["Data"], json!({ "Command": "Stop" }));
+}
+
+#[tokio::test]
+async fn a_client_can_give_its_session_a_new_device_name() {
+    let f = fixture("transfer_rename").await;
+    let capabilities = async |device: &str| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/Sessions/Capabilities/Full")
+            .header(
+                "Authorization",
+                format!(r#"MediaBrowser Client="Test"{device}, Token="{}""#, f.phone.token),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(f.h.send(req).await.0, StatusCode::NO_CONTENT);
+    };
+    capabilities(r#", Device="Chrome on macOS""#).await;
+    assert_eq!(f.session(&f.tablet, &f.phone).await["DeviceName"], "Chrome on macOS");
+    assert_eq!(f.session(&f.tablet, &f.tablet).await["DeviceName"], "tablet");
+    capabilities("").await;
+    assert_eq!(f.session(&f.tablet, &f.phone).await["DeviceName"], "Chrome on macOS");
+}

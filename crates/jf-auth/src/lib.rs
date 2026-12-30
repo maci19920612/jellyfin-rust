@@ -296,6 +296,7 @@ pub async fn authenticate_token(
                 playback_item_id: None,
                 playback_started_at: None,
                 stop_requested_at: None,
+                stop_taken_over_by: None,
                 uses_socket: false,
             };
             return Ok((admin, synthetic));

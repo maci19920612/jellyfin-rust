@@ -54,6 +54,9 @@ pub struct SessionRow {
     pub playback_started_at: Option<String>,
     /// When the session was asked to stop; null once it stopped or started another playback.
     pub stop_requested_at: Option<String>,
+    /// Who took the playback over, if it was asked to stop for that: `Playstate`'s `TakenOverBy`
+    /// as JSON.
+    pub stop_taken_over_by: Option<String>,
     /// Whether the session ever opened a WebSocket, on which it gets playback commands.
     pub uses_socket: bool,
 }

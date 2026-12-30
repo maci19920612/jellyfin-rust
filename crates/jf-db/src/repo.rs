@@ -329,7 +329,9 @@ impl Db {
              SET now_playing_item_id = ?, position_ticks = ?, is_paused = ?,
                  audio_stream_index = ?, subtitle_stream_index = ?, media_source_id = ?,
                  play_method = ?, playback_item_id = ?, playback_started_at = ?,
-                 stop_requested_at = ?, last_playback_check_in = ?, last_activity_date = ?
+                 stop_requested_at = ?,
+                 stop_taken_over_by = CASE WHEN ? THEN stop_taken_over_by END,
+                 last_playback_check_in = ?, last_activity_date = ?
              WHERE id = ?",
         )
         .bind(playback.item_id.as_deref().map(normalize_id))
@@ -342,6 +344,7 @@ impl Db {
         .bind(playback.playback_item_id.as_deref().map(normalize_id))
         .bind(&playback.playback_started_at)
         .bind(&playback.stop_requested_at)
+        .bind(playback.stop_requested_at.is_some())
         .bind(&now)
         .bind(&now)
         .bind(session_id)
@@ -350,16 +353,36 @@ impl Db {
         Ok(())
     }
 
-    /// Notes that the session was asked to stop, if it plays something.
-    pub async fn request_session_stop(&self, session_id: &str) -> Result<(), sqlx::Error> {
+    /// Notes that the session was asked to stop, if it plays something, and who took its playback
+    /// over, if that is why.
+    pub async fn request_session_stop(
+        &self,
+        session_id: &str,
+        taken_over_by: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE sessions SET stop_requested_at = ?
+            "UPDATE sessions SET stop_requested_at = ?, stop_taken_over_by = ?
              WHERE id = ? AND now_playing_item_id IS NOT NULL",
         )
         .bind(Utc::now().to_rfc3339())
+        .bind(taken_over_by)
         .bind(session_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Stores a new name of the session's device.
+    pub async fn rename_session_device(
+        &self,
+        session_id: &str,
+        device_name: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE sessions SET device_name = ? WHERE id = ?")
+            .bind(device_name)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

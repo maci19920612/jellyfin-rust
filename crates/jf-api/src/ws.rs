@@ -594,7 +594,12 @@ async fn send_held_stop(state: &AppState, session_id: &str, tx: &mpsc::Sender<Ws
     if let Ok(Some(session)) = state.db.get_session_by_id(session_id).await
         && session.stop_requested_at.is_some()
     {
-        let _ = tx.try_send(playstate_message(json!({ "Command": "Stop" })));
+        let mut data = json!({ "Command": "Stop" });
+        let taken_over_by = session.stop_taken_over_by.as_deref();
+        if let Some(by) = taken_over_by.and_then(|by| serde_json::from_str::<Value>(by).ok()) {
+            data["TakenOverBy"] = by;
+        }
+        let _ = tx.try_send(playstate_message(data));
     }
 }
 

@@ -6,14 +6,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
-use http::{HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use jf_db::{ItemAccess, ItemRow, SessionPlayback, SessionRow, UserRow};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 use crate::dto::{BaseItemDto, SessionInfoDto, UserItemDataDto};
 use crate::error::ApiError;
-use crate::extractors::AuthUser;
+use crate::extractors::{extract_client_info, AuthUser};
 use crate::state::AppState;
 use crate::ws::WatchedSessions;
 
@@ -24,8 +24,8 @@ pub fn routes() -> Router<AppState> {
         .route("/Sessions/Playing/Progress", post(report_playing_progress))
         .route("/Sessions/Playing/Stopped", post(report_playing_stopped))
         .route("/Sessions/{session_id}/Playing/{command}", post(send_playstate_command))
-        .route("/Sessions/Capabilities", post(capabilities_noop))
-        .route("/Sessions/Capabilities/Full", post(capabilities_noop))
+        .route("/Sessions/Capabilities", post(report_capabilities))
+        .route("/Sessions/Capabilities/Full", post(report_capabilities))
         .route(
             "/UserPlayedItems/{item_id}",
             post(mark_played).delete(mark_unplayed),
@@ -318,6 +318,9 @@ struct PlaystateQuery {
     /// Where to seek to, for `Seek`.
     #[serde(alias = "SeekPositionTicks")]
     seek_position_ticks: Option<i64>,
+    /// For a `Stop`: the caller continues the playback on its own device. The session is told so.
+    #[serde(default, alias = "TakenOver")]
+    taken_over: bool,
 }
 
 #[utoipa::path(
@@ -325,7 +328,7 @@ struct PlaystateQuery {
     path = "/Sessions/{session_id}/Playing/{command}",
     tag = "Sessions",
     summary = "Send a playback command to a session",
-    description = "Sends a `Playstate` message to the WebSockets of the session's players, which are those that didn't begin with `SessionsStart`. A session without one doesn't get it, but for a `Stop`: that is sent when it connects, unless it has reported a stop or a new playback by then. A user may command their own sessions, an admin every session; any other is not found. Success doesn't mean that the session obeyed: its next playback report shows that.",
+    description = "Sends a `Playstate` message to the WebSockets of the session's players, which are those that didn't begin with `SessionsStart`. A session without one doesn't get it, but for a `Stop`: that is sent when it connects, unless it has reported a stop or a new playback by then. With `takenOver=true` a `Stop` tells the session who took its playback over, as `TakenOverBy` with the caller's `DeviceName`, `Client` and `DeviceId`. A user may command their own sessions, an admin every session; any other is not found. Success doesn't mean that the session obeyed: its next playback report shows that.",
     params(
         ("session_id" = String, Path, description = "Session id"),
         ("command" = String, Path, description = "Stop, Pause, Unpause, NextTrack, PreviousTrack, Seek, Rewind, FastForward or PlayPause"),
@@ -361,8 +364,20 @@ async fn send_playstate_command(
         data["SeekPositionTicks"] = json!(ticks);
     }
     if command == "Stop" {
+        // Who it is comes from their session alone, so that nobody can pass for another device.
+        let taken_over_by = q.taken_over.then(|| {
+            json!({
+                "DeviceName": auth.session.device_name,
+                "Client": auth.session.client,
+                "DeviceId": auth.session.device_id,
+            })
+        });
+        let stored = taken_over_by.as_ref().map(Value::to_string);
         let _not_during_a_report = state.playback_reports.lock().await;
-        state.db.request_session_stop(&session.id).await?;
+        state.db.request_session_stop(&session.id, stored.as_deref()).await?;
+        if let Some(by) = taken_over_by {
+            data["TakenOverBy"] = by;
+        }
         state.ws_hub.sessions_changed(&session.user_id);
     }
     state.ws_hub.send_playstate(&session.id, data);
@@ -373,22 +388,32 @@ async fn send_playstate_command(
     post,
     path = "/Sessions/Capabilities",
     tag = "Sessions",
-    summary = "Report client capabilities (ignored)",
+    summary = "Report client capabilities",
+    description = "The capabilities themselves are ignored. If the `Authorization: MediaBrowser ...` header names another `Device` than the caller signed in with, the session gets that name.",
     responses(
         (status = 204, description = "Success"),
         (status = 401, description = "Not signed in"),
     ),
     security(("token" = [])),
 )]
-async fn capabilities_noop(_auth: AuthUser) -> StatusCode {
-    StatusCode::NO_CONTENT
+async fn report_capabilities(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let name = extract_client_info(&headers, None).device;
+    if !name.is_empty() && name != auth.session.device_name {
+        state.db.rename_session_device(&auth.session.id, &name).await?;
+        state.ws_hub.sessions_changed(&auth.user.id);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(
     post,
     path = "/Sessions/Capabilities/Full",
     tag = "Sessions",
-    summary = "Report client capabilities (ignored)",
+    summary = "Report client capabilities (in full)",
     description = "Same as `POST /Sessions/Capabilities`.",
     responses(
         (status = 204, description = "Success"),
@@ -397,7 +422,7 @@ async fn capabilities_noop(_auth: AuthUser) -> StatusCode {
     security(("token" = [])),
 )]
 #[allow(dead_code)]
-fn capabilities_noop_doc_alias_1() {}
+fn report_capabilities_doc_alias_1() {}
 
 
 /// What a playback report's `ItemId` allows us to record. Every case answers 204,
