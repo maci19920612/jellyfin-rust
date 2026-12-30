@@ -1258,6 +1258,9 @@ pub fn video_player(props: &PlayerProps) -> Html {
     // server lists it. Not before the server knows of this playback: it sends a session that
     // connects the stop it missed in the one before.
     let page_left = use_state(|| false);
+    // Closing goes back in the browser's history, which takes a moment: a second Stop or click
+    // would go back once more. Shared by all renders, and over when the page is shown again.
+    let closing = (*use_memo((), |_| Rc::new(Cell::new(false)))).clone();
     let paused_long = use_state(|| false);
     let on_command = use_mut_ref(|| Option::<Callback<RemoteCommand>>::None);
     {
@@ -1295,6 +1298,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     {
         let reporter = reporter.clone();
         let page_left = page_left.clone();
+        let closing = closing.clone();
         use_effect_with((), move |_| {
             let window = gloo_utils::window();
             let on_leave = {
@@ -1309,6 +1313,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     })
                 };
                 let on_show = EventListener::new(&window, "pageshow", move |_| {
+                    closing.set(false);
                     let sent = {
                         let page_left = page_left.clone();
                         Callback::from(move |()| page_left.set(false))
@@ -2020,7 +2025,11 @@ pub fn video_player(props: &PlayerProps) -> Html {
         let reporter = reporter.clone();
         let on_close = props.on_close.clone();
         let video_ref = video_ref.clone();
+        let closing = closing.clone();
         Callback::from(move |_| {
+            if closing.replace(true) {
+                return;
+            }
             reporter.stopped();
             if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                 let _ = v.pause();
