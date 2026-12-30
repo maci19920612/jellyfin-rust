@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
+use gloo_events::EventListener;
 use gloo_storage::{LocalStorage, Storage};
 use serde_json::{json, Value};
 use wasm_bindgen::{JsCast, JsValue};
@@ -102,7 +103,28 @@ fn enqueue(queue: &mut VecDeque<Report>, report: Report) {
     queue.push_back(report);
 }
 
+/// What still has to be sent of the reports that wait while the page is being left: the ends of
+/// playbacks, in order. The rest says nothing once the page is gone. Empties the queue, and answers
+/// those that are dropped too, whose senders wait to hear of them.
+fn take_stops(queue: &mut VecDeque<Report>) -> (Vec<Report>, Vec<Report>) {
+    queue.drain(..).partition(|r| r.kind == ReportKind::Stopped)
+}
+
+/// Sends the reports of ended playbacks that still wait, at once: nothing runs after `pagehide`.
+fn flush_stops() {
+    let (stops, dropped) = QUEUE.with(|q| take_stops(&mut q.borrow_mut()));
+    for stop in &stops {
+        send_leaving(&stop.token, &stop.body);
+    }
+    for sent in stops.into_iter().chain(dropped).filter_map(|r| r.sent) {
+        sent.emit(());
+    }
+}
+
 thread_local! {
+    /// For the whole page: the player whose end waits may be closed already.
+    static ON_LEAVE: EventListener =
+        EventListener::new(&gloo_utils::window(), "pagehide", |_| flush_stops());
     static THIS_TAB: String = format!("{}-{}", js_sys::Date::now(), js_sys::Math::random());
     static QUEUE: RefCell<VecDeque<Report>> = const { RefCell::new(VecDeque::new()) };
     static SENDING: Cell<bool> = const { Cell::new(false) };
@@ -121,6 +143,7 @@ pub fn report(token: &str, kind: ReportKind, playing: &Playing, sent: Option<Cal
         body: report_body(kind, playing),
         sent,
     };
+    ON_LEAVE.with(|_| ());
     QUEUE.with(|q| enqueue(&mut q.borrow_mut(), report));
     if SENDING.replace(true) {
         return;
@@ -142,11 +165,14 @@ pub fn report(token: &str, kind: ReportKind, playing: &Playing, sent: Option<Cal
 }
 
 /// Reports the end of a playback while the page is being left, when nothing can wait: it goes out
-/// at once, and what waited is dropped.
+/// at once, after the ends that waited.
 pub fn report_stopped_leaving(token: &str, playing: &Playing) {
-    QUEUE.with(|q| q.borrow_mut().clear());
-    let kind = ReportKind::Stopped;
-    if let Some(answer) = send(token, kind, &report_body(kind, playing)) {
+    flush_stops();
+    send_leaving(token, &report_body(ReportKind::Stopped, playing));
+}
+
+fn send_leaving(token: &str, body: &Value) {
+    if let Some(answer) = send(token, ReportKind::Stopped, body) {
         // Nobody waits for the answer; a failure is no unhandled rejection though.
         spawn_local(async move {
             let _ = JsFuture::from(answer).await;
@@ -209,6 +235,30 @@ mod tests {
         assert!(report_body(ReportKind::Start, &playing())["PlaySessionId"].is_null());
         assert!(report_body(ReportKind::Progress, &playing())["PlaySessionId"].is_null());
         assert_eq!(report_body(ReportKind::Stopped, &playing())["PlaySessionId"], "hls-1");
+    }
+
+    #[test]
+    fn the_ends_that_wait_are_sent_when_the_page_is_left() {
+        let add = |kind, n: i32| Report {
+            kind,
+            item_id: String::new(),
+            token: String::new(),
+            body: json!(n),
+            sent: None,
+        };
+        let mut queue = VecDeque::from([
+            add(ReportKind::Progress, 1),
+            add(ReportKind::Stopped, 2),
+            add(ReportKind::Start, 3),
+            add(ReportKind::Stopped, 4),
+        ]);
+        let (stops, dropped) = take_stops(&mut queue);
+        let bodies = |reports: &[Report]| -> Vec<i64> {
+            reports.iter().map(|r| r.body.as_i64().unwrap()).collect()
+        };
+        assert_eq!(bodies(&stops), [2, 4]);
+        assert_eq!(bodies(&dropped), [1, 3]);
+        assert!(queue.is_empty());
     }
 
     #[test]
