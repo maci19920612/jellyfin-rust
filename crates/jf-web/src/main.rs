@@ -9,6 +9,7 @@ mod library_providers;
 mod models;
 mod person;
 mod playback_reports;
+mod playback_transfer;
 mod player;
 mod plugins_page;
 mod remote_commands;

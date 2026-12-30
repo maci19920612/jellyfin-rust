@@ -571,6 +571,31 @@ pub async fn fetch_episodes(
     Ok(q.items)
 }
 
+/// The server's name for the header of `GET /Sessions` that names the caller's own session.
+const OWN_SESSION_HEADER: &str = "X-Own-Session-Id";
+
+/// The sessions of one device, or all the user may see, and the id of this browser's own.
+pub async fn fetch_sessions(
+    auth: &SessionAuth,
+    device_id: Option<&str>,
+) -> Result<(Vec<crate::playback_transfer::SessionInfo>, String), String> {
+    let url = match device_id {
+        Some(id) => format!("/Sessions?deviceId={}", crate::router::encode_param(id)),
+        None => "/Sessions".to_string(),
+    };
+    let resp = Request::get(&url)
+        .header("X-Emby-Authorization", &auth_header(Some(&auth.token)))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.ok() {
+        handle_http_status(resp.status(), true);
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let own = resp.headers().get(OWN_SESSION_HEADER).ok_or("no session id")?;
+    Ok((resp.json().await.map_err(|e| e.to_string())?, own))
+}
+
 pub async fn fetch_playback_info(
     auth: &SessionAuth,
     item_id: &str,

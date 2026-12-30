@@ -65,6 +65,7 @@ A Jellyfin-compatible server: the REST and WebSocket API follows upstream Jellyf
 - **Plugins** (`jf-plugins`, `jf-plugin-sdk`, `plugins/*`) are separate programs that talk a JSON protocol. Nothing is bundled by default, and a newly found plugin starts `Disabled` until an admin enables it.
 - **`jf-web`:**
   - Pages and components in `src/*.rs`; the player is `src/player.rs` with submodules.
+  - A playback moves between devices with `src/playback_transfer.rs` (the home page's offer, and the takeover: `Pause`, wait for the report it brings, `Stop`), `src/remote_commands.rs` (the player's WebSocket, open while it plays and for 15 minutes of a pause) and `src/playback_reports.rs` with `src/player/reporter.rs` (the player's reports, also as the page is left). All browsers have the same device id, and the tabs of one browser share a session: tell sessions apart by their id, the own one by the `X-Own-Session-Id` header of `GET /Sessions`.
   - Logic is kept in pure helper functions with `#[test]`s next to them, since the WASM UI itself has no test harness. Styles are in `styles.css`.
 - **Tests:**
   - `crates/jf-api/tests/common` provides `TestHarness`: a full `AppState` and router on a temporary data folder, with `complete_setup_and_login()` and `json_req()`. Integration tests drive the HTTP API through it.
