@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gloo_events::EventListener;
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
@@ -14,8 +14,14 @@ use yew::prelude::*;
 use crate::api;
 use crate::models::{BaseItemDto, SessionAuth};
 use crate::playback_reports::TICKS_PER_SEC;
+use crate::server_socket::{ServerMessage, ServerSocket, SocketEvent};
 
-/// How often the home page asks what plays elsewhere, while it can be seen.
+/// Subscribes to the sessions: at once, and then after every change, once a second at most. It must
+/// be the first message on the socket, so that the server doesn't take it for a player's.
+const WATCH_SESSIONS: &str = r#"{"MessageType":"SessionsStart","Data":"0,1000"}"#;
+/// How long the server has to send the sessions before the home page asks for them itself.
+const PUSH_WAIT_MS: u32 = 3_000;
+/// How often it asks then.
 const ASK_MS: u32 = 10_000;
 /// How often a device that was asked for something is looked at.
 const POLL_MS: u32 = 80;
@@ -221,6 +227,162 @@ async fn fetch_elsewhere(auth: &SessionAuth, device_id: Option<&str>) -> Result<
     Ok(playing_elsewhere(sessions, &auth.user.id, &own))
 }
 
+/// What the user's other sessions play, from a `Sessions` message; none if it is no such.
+fn pushed_elsewhere(message: ServerMessage, user_id: &str) -> Option<Vec<RemotePlayback>> {
+    if message.message_type != "Sessions" {
+        return None;
+    }
+    let sessions = serde_json::from_value(message.data).ok()?;
+    Some(playing_elsewhere(sessions, user_id, &message.own_session_id?))
+}
+
+/// Where the home page has the sessions from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Source {
+    /// The server should send them any moment.
+    Waiting { asked: bool },
+    /// It sends them after every change.
+    Pushed,
+    /// It doesn't, so the page asks every now and then, until it does.
+    Polled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Next {
+    Nothing,
+    /// Ask once, and poll if nothing is sent in time.
+    AskAndWait,
+    /// Ask now and then.
+    Poll,
+    /// Stop waiting and asking.
+    Rest,
+}
+
+impl Source {
+    fn listed(&mut self) -> Next {
+        match std::mem::replace(self, Source::Pushed) {
+            Source::Pushed => Next::Nothing,
+            _ => Next::Rest,
+        }
+    }
+
+    fn closed(&mut self) -> Next {
+        match self {
+            Source::Pushed | Source::Waiting { asked: false } => {
+                *self = Source::Waiting { asked: true };
+                Next::AskAndWait
+            }
+            _ => Next::Nothing,
+        }
+    }
+
+    fn waited(&mut self) -> Next {
+        match self {
+            Source::Waiting { .. } => {
+                *self = Source::Polled;
+                Next::Poll
+            }
+            _ => Next::Nothing,
+        }
+    }
+}
+
+/// Tells what plays elsewhere, now and whenever that changes, until it is dropped.
+struct ElsewhereWatch {
+    _socket: ServerSocket,
+    watch: Rc<Watch>,
+}
+
+struct Watch {
+    auth: SessionAuth,
+    show: Callback<Vec<RemotePlayback>>,
+    source: Cell<Source>,
+    /// The wait for the server's message, or the polling.
+    timer: RefCell<Option<Timer>>,
+    /// Counts what was shown, and the end: an answer that is late for one of these isn't used.
+    shown: Cell<u32>,
+}
+
+enum Timer {
+    Wait { _timer: Timeout },
+    Poll { _timer: Interval },
+}
+
+impl ElsewhereWatch {
+    fn new(auth: SessionAuth, show: Callback<Vec<RemotePlayback>>) -> Self {
+        let token = auth.token.clone();
+        let watch = Rc::new(Watch {
+            auth,
+            show,
+            source: Cell::new(Source::Waiting { asked: false }),
+            timer: RefCell::default(),
+            shown: Cell::new(0),
+        });
+        watch.wait();
+        let on_event = {
+            let watch = watch.clone();
+            Callback::from(move |event| match event {
+                SocketEvent::Message(message) => {
+                    if let Some(playing) = pushed_elsewhere(message, &watch.auth.user.id) {
+                        watch.step(Source::listed);
+                        watch.shown.set(watch.shown.get() + 1);
+                        watch.show.emit(playing);
+                    }
+                }
+                SocketEvent::Closed => watch.step(Source::closed),
+            })
+        };
+        Self { _socket: ServerSocket::new(&token, Some(WATCH_SESSIONS), on_event), watch }
+    }
+}
+
+impl Drop for ElsewhereWatch {
+    fn drop(&mut self) {
+        self.watch.timer.take();
+        self.watch.shown.set(self.watch.shown.get() + 1);
+    }
+}
+
+impl Watch {
+    fn step(self: &Rc<Self>, change: fn(&mut Source) -> Next) {
+        let mut source = self.source.get();
+        let next = change(&mut source);
+        self.source.set(source);
+        match next {
+            Next::Nothing => {}
+            Next::Rest => drop(self.timer.take()),
+            Next::AskAndWait => {
+                self.ask();
+                self.wait();
+            }
+            Next::Poll => {
+                self.ask();
+                let watch = self.clone();
+                let timer = Interval::new(ASK_MS, move || watch.ask());
+                self.timer.replace(Some(Timer::Poll { _timer: timer }));
+            }
+        }
+    }
+
+    fn wait(self: &Rc<Self>) {
+        let watch = self.clone();
+        let timer = Timeout::new(PUSH_WAIT_MS, move || watch.step(Source::waited));
+        self.timer.replace(Some(Timer::Wait { _timer: timer }));
+    }
+
+    fn ask(self: &Rc<Self>) {
+        let watch = self.clone();
+        let shown = watch.shown.get();
+        spawn_local(async move {
+            // Without an answer nothing can be taken over either.
+            let playing = fetch_elsewhere(&watch.auth, None).await.unwrap_or_default();
+            if watch.shown.get() == shown {
+                watch.show.emit(playing);
+            }
+        });
+    }
+}
+
 /// A playback on its way from the home page to the player.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Handoff {
@@ -281,43 +443,37 @@ pub fn elsewhere_offers(props: &ElsewhereProps) -> Html {
         use_effect_with((), move |_| move || left.set(true));
     }
 
+    let visible = use_state_eq(|| !gloo_utils::document().hidden());
+    {
+        let visible = visible.clone();
+        use_effect_with((), move |_| {
+            let document = gloo_utils::document();
+            let listener = EventListener::new(&document, "visibilitychange", move |_| {
+                visible.set(!gloo_utils::document().hidden());
+            });
+            move || drop(listener)
+        });
+    }
     {
         let auth = props.auth.clone();
         let offers = offers.clone();
-        use_effect_with(auth.token.clone(), move |_| {
-            // Set when the page is left, so that a late answer isn't used.
-            let over = Rc::new(Cell::new(false));
-            let ask = {
-                let over = over.clone();
-                move || {
-                    if gloo_utils::document().hidden() {
-                        return;
-                    }
-                    let (auth, offers, over) = (auth.clone(), offers.clone(), over.clone());
-                    spawn_local(async move {
-                        // Without an answer nothing can be taken over either.
-                        let mut playing = fetch_elsewhere(&auth, None).await.unwrap_or_default();
-                        if over.get() {
-                            return;
-                        }
-                        TAKEN.with(|taken| {
-                            let taken = taken.borrow();
-                            playing.retain(|p| {
-                                taken.get(&p.session_id).is_none_or(|then| offered_again(p, then))
-                            });
-                        });
-                        offers.set(playing);
-                    });
+        let taking_now = taking_now.clone();
+        use_effect_with((auth.token.clone(), *visible), move |(_, visible)| {
+            let show = Callback::from(move |mut playing: Vec<RemotePlayback>| {
+                // The one that is being taken over stays until the player opens.
+                if *taking_now.borrow() {
+                    return;
                 }
-            };
-            ask();
-            let interval = Interval::new(ASK_MS, ask.clone());
-            let on_visible =
-                EventListener::new(&gloo_utils::document(), "visibilitychange", move |_| ask());
-            move || {
-                over.set(true);
-                drop((interval, on_visible));
-            }
+                TAKEN.with(|taken| {
+                    let taken = taken.borrow();
+                    playing.retain(|p| {
+                        taken.get(&p.session_id).is_none_or(|then| offered_again(p, then))
+                    });
+                });
+                offers.set(playing);
+            });
+            let watch = visible.then(|| ElsewhereWatch::new(auth, show));
+            move || drop(watch)
         });
     }
 
@@ -511,6 +667,43 @@ mod tests {
         other["DeviceId"] = serde_json::json!("jf-web-wasm");
         let own = serde_json::json!({ "Id": "s-own", "UserId": "abcd", "DeviceId": "jf-web-wasm" });
         assert_eq!(playing_elsewhere(sessions(serde_json::json!([own, other])), "abcd", "s-own").len(), 1);
+    }
+
+    #[test]
+    fn a_message_with_the_sessions_tells_what_plays_elsewhere() {
+        let mut own = phone();
+        own["Id"] = serde_json::json!("s-own");
+        let message = |message_type: &str, own_id: serde_json::Value| {
+            serde_json::from_value(serde_json::json!({
+                "MessageType": message_type, "OwnSessionId": own_id, "Data": [own, phone()],
+            }))
+            .unwrap()
+        };
+        let playing = pushed_elsewhere(message("Sessions", "s-own".into()), "abcd").unwrap();
+        assert_eq!(playing, [playback()]);
+        assert!(pushed_elsewhere(message("Playstate", "s-own".into()), "abcd").is_none());
+        // It can't tell its own playback then.
+        assert!(pushed_elsewhere(message("Sessions", serde_json::Value::Null), "abcd").is_none());
+    }
+
+    #[test]
+    fn the_page_asks_only_while_the_server_sends_nothing() {
+        let mut source = Source::Waiting { asked: false };
+        assert_eq!(source.listed(), Next::Rest);
+        assert_eq!(source.listed(), Next::Nothing);
+        // The connection breaks: once at once, and regularly if it doesn't come back in time.
+        assert_eq!(source.closed(), Next::AskAndWait);
+        assert_eq!(source.closed(), Next::Nothing, "the next try failed too");
+        assert_eq!(source.waited(), Next::Poll);
+        assert_eq!(source.closed(), Next::Nothing);
+        assert_eq!(source.listed(), Next::Rest, "it is back");
+        assert_eq!(source.waited(), Next::Nothing);
+        // One that can't be made at all.
+        let mut source = Source::Waiting { asked: false };
+        assert_eq!(source.closed(), Next::AskAndWait);
+        // One on which nothing comes.
+        let mut source = Source::Waiting { asked: false };
+        assert_eq!(source.waited(), Next::Poll);
     }
 
     #[test]

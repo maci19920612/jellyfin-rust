@@ -14,6 +14,7 @@ mod player;
 mod plugins_page;
 mod remote_commands;
 mod router;
+mod server_socket;
 mod settings;
 mod skip_segment;
 mod trickplay;
