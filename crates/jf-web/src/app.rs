@@ -141,6 +141,11 @@ pub fn app() -> Html {
                         if api::validate_session(&a).await.is_err() {
                             return;
                         }
+                        let auth = a.clone();
+                        spawn_local(async move {
+                            // It is known by its old name until the next time if this fails.
+                            let _ = api::name_session(&auth).await;
+                        });
                         let prefs = settings::fetch_user_prefs(&a).await;
                         if let Ok(mut fetched) = api::fetch_views(&a).await {
                             if !prefs.library_order.is_empty() {

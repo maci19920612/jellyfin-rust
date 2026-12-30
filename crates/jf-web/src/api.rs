@@ -154,16 +154,67 @@ pub(crate) fn handle_http_status(status: u16, had_token: bool) {
     }
 }
 
-pub(crate) fn auth_header(token: Option<&str>) -> String {
-    match token {
-        Some(t) => format!(
-            r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="12.4.0", Token="{t}""#
-        ),
-        None => {
-            r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="12.4.0""#
-                .to_string()
-        }
+/// The browser and system for a user to know this device by, as "Chrome on macOS": other devices
+/// name it to them. Without a version, which would change with every update.
+fn device_name(user_agent: &str) -> String {
+    let first = |names: &[(&str, &'static str)]| {
+        names.iter().find(|(part, _)| user_agent.contains(part)).map(|(_, name)| *name)
+    };
+    // Browsers also name those they descend from, so the order counts.
+    let browser = first(&[
+        ("Edg", "Edge"),
+        ("OPR/", "Opera"),
+        ("SamsungBrowser/", "Samsung Internet"),
+        ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("Chromium/", "Chromium"),
+        ("CriOS/", "Chrome"),
+        ("Safari/", "Safari"),
+    ])
+    .unwrap_or("Browser");
+    let system = first(&[
+        ("iPhone", "iPhone"),
+        ("iPad", "iPad"),
+        ("Android", "Android"),
+        ("CrOS", "ChromeOS"),
+        ("Windows", "Windows"),
+        ("Mac OS X", "macOS"),
+        ("Linux", "Linux"),
+    ]);
+    match system {
+        Some(system) => format!("{browser} on {system}"),
+        None => browser.to_string(),
     }
+}
+
+thread_local! {
+    static DEVICE_NAME: String = device_name(&user_agent());
+}
+
+#[cfg(target_arch = "wasm32")]
+fn user_agent() -> String {
+    gloo_utils::window().navigator().user_agent().unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn user_agent() -> String {
+    String::new()
+}
+
+pub(crate) fn auth_header(token: Option<&str>) -> String {
+    let token = token.map(|t| format!(r#", Token="{t}""#)).unwrap_or_default();
+    DEVICE_NAME.with(|device| {
+        format!(
+            r#"MediaBrowser Client="Jellyfin Rust Web", Device="{device}", DeviceId="jf-web-wasm", Version="12.4.0"{token}"#
+        )
+    })
+}
+
+/// Gives the session this browser's name, which it doesn't have if it is from before the client
+/// named itself so.
+pub async fn name_session(auth: &SessionAuth) -> Result<(), String> {
+    post_empty("/Sessions/Capabilities/Full", Some(&auth.token), None).await
 }
 
 /// True when an error string from the helpers below is an HTTP 404.
@@ -716,6 +767,26 @@ pub fn item_image_url(item: &BaseItemDto, kind: &str, token: Option<&str>) -> St
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_device_is_named_after_the_browser_and_system() {
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)";
+        for (user_agent, name) in [
+            (format!("{mac} Chrome/140.0.0.0 Safari/537.36"), "Chrome on macOS"),
+            (format!("{mac} Version/18.5 Safari/605.1.15"), "Safari on macOS"),
+            (format!("{mac} Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0"), "Edge on macOS"),
+            ("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0".into(), "Firefox on Windows"),
+            ("Mozilla/5.0 (Linux; Android 16; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36".into(), "Chrome on Android"),
+            ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 Version/18.5 Mobile/15E148 Safari/604.1".into(), "Safari on iPhone"),
+            ("curl/8".into(), "Browser"),
+        ] {
+            assert_eq!(device_name(&user_agent), name);
+        }
+        assert_eq!(
+            auth_header(Some("t")),
+            r#"MediaBrowser Client="Jellyfin Rust Web", Device="Browser", DeviceId="jf-web-wasm", Version="12.4.0", Token="t""#
+        );
+    }
 
     #[test]
     fn http_error_includes_server_message() {
