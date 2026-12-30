@@ -7,7 +7,7 @@ use std::rc::Rc;
 use web_sys::HtmlVideoElement;
 use yew::prelude::*;
 
-use crate::playback_reports::{report, report_stopped_leaving, Playing, ReportKind};
+use crate::playback_reports::{report, report_stopped_leaving, reported_last, Playing, ReportKind};
 
 /// What the player's latest render knows of its playback. The timers and listeners that report it
 /// outlive the render they were made in.
@@ -42,6 +42,13 @@ fn report_when_back(paused: bool) -> Option<ReportKind> {
     next_report(false, paused)
 }
 
+/// Whether the player answers a request to pause with a report. Every tab of the browser gets the
+/// request. One that was paused already says nothing if another tab `reported_last`: the request
+/// is for what that one plays, and the answer would put this one's item in its place.
+fn answers_pause(was_paused: bool, reported_last: bool) -> bool {
+    !was_paused || reported_last
+}
+
 #[derive(Clone)]
 pub(super) struct Reporter {
     pub(super) token: String,
@@ -71,10 +78,13 @@ impl Reporter {
         }
     }
 
-    /// Reports a pause before a render knows of it.
-    pub(super) fn report_pause(&self) {
-        self.now.borrow_mut().playing.paused = true;
-        self.report(None);
+    /// Reports a pause that another device asked for, before a render knows of it. At once, also
+    /// when it was paused: a device that takes the playback over waits to hear where it is.
+    pub(super) fn answer_pause(&self) {
+        let was_paused = std::mem::replace(&mut self.now.borrow_mut().playing.paused, true);
+        if answers_pause(was_paused, reported_last()) {
+            self.report(None);
+        }
     }
 
     /// Reports a seek to `seconds`, which the element is not at yet.
@@ -133,6 +143,13 @@ mod tests {
         assert_eq!(next_report(true, true), Some(ReportKind::Progress));
         assert_eq!(next_report(false, true), None);
         assert_eq!(next_report(false, false), Some(ReportKind::Start));
+    }
+
+    #[test]
+    fn a_paused_tab_leaves_the_answer_to_the_one_that_plays() {
+        assert!(!answers_pause(true, false));
+        assert!(answers_pause(true, true), "a single paused player says where it is");
+        assert!(answers_pause(false, false) && answers_pause(false, true));
     }
 
     #[test]

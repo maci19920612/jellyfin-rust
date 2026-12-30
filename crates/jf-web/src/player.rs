@@ -2052,9 +2052,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         let _ = v.pause();
                     }
                     is_paused.set(true);
-                    // At once, also when it was paused: a device that takes the playback over
-                    // waits to hear where it is.
-                    reporter.report_pause();
+                    reporter.answer_pause();
                 }
                 RemoteCommand::Unpause if plays => {}
                 RemoteCommand::Unpause | RemoteCommand::PlayPause => toggle_play.emit(()),

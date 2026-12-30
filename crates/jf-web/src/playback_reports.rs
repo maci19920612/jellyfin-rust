@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
+use gloo_storage::{LocalStorage, Storage};
 use serde_json::{json, Value};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -68,6 +69,20 @@ fn report_body(kind: ReportKind, playing: &Playing) -> Value {
     body
 }
 
+const LAST_TAB_STORAGE_KEY: &str = "jf_rust_last_reporting_tab_v1";
+
+/// Whether the server's session shows what this tab plays. The tabs of one browser share the
+/// session, which shows the playback that reported last. Without a note of it, it is this one.
+fn is_last_tab(last: Option<&str>, this: &str) -> bool {
+    last.is_none_or(|last| last == this)
+}
+
+/// [`is_last_tab`], by the note that every report leaves in the browser's storage.
+pub fn reported_last() -> bool {
+    let last: Option<String> = LocalStorage::get(LAST_TAB_STORAGE_KEY).ok();
+    THIS_TAB.with(|this| is_last_tab(last.as_deref(), this))
+}
+
 struct Report {
     kind: ReportKind,
     item_id: String,
@@ -88,6 +103,7 @@ fn enqueue(queue: &mut VecDeque<Report>, report: Report) {
 }
 
 thread_local! {
+    static THIS_TAB: String = format!("{}-{}", js_sys::Date::now(), js_sys::Math::random());
     static QUEUE: RefCell<VecDeque<Report>> = const { RefCell::new(VecDeque::new()) };
     static SENDING: Cell<bool> = const { Cell::new(false) };
 }
@@ -95,6 +111,9 @@ thread_local! {
 /// Sends a report after those before it, so that they arrive in order. `sent` hears when it was
 /// answered, or failed.
 pub fn report(token: &str, kind: ReportKind, playing: &Playing, sent: Option<Callback<()>>) {
+    if kind != ReportKind::Stopped {
+        let _ = THIS_TAB.with(|this| LocalStorage::set(LAST_TAB_STORAGE_KEY, this));
+    }
     let report = Report {
         kind,
         item_id: playing.item_id.clone(),
@@ -190,6 +209,13 @@ mod tests {
         assert!(report_body(ReportKind::Start, &playing())["PlaySessionId"].is_null());
         assert!(report_body(ReportKind::Progress, &playing())["PlaySessionId"].is_null());
         assert_eq!(report_body(ReportKind::Stopped, &playing())["PlaySessionId"], "hls-1");
+    }
+
+    #[test]
+    fn the_session_shows_the_tab_that_reported_last() {
+        assert!(is_last_tab(Some("a"), "a"));
+        assert!(!is_last_tab(Some("b"), "a"));
+        assert!(is_last_tab(None, "a"), "no storage: a single tab still answers");
     }
 
     #[test]
