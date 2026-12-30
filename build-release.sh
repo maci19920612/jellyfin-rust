@@ -102,8 +102,29 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Building ${IMAGE} for ${PLATFORM} ..."
-docker build --platform "$PLATFORM" -t "$IMAGE" "$ROOT_DIR"
+EXPLICIT_COMMIT="${JF_BUILD_COMMIT:-}"
+if [ -z "$EXPLICIT_COMMIT" ]; then
+  if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    JF_BUILD_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  else
+    JF_BUILD_COMMIT="unknown"
+  fi
+fi
+if [ -z "${JF_BUILD_DIRTY:-}" ]; then
+  if [ -z "$EXPLICIT_COMMIT" ] && [ "$JF_BUILD_COMMIT" != "unknown" ] \
+    && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    && [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    JF_BUILD_DIRTY="true"
+  else
+    JF_BUILD_DIRTY="false"
+  fi
+fi
+
+echo "==> Building ${IMAGE} for ${PLATFORM} (commit ${JF_BUILD_COMMIT}, dirty=${JF_BUILD_DIRTY}) ..."
+docker build --platform "$PLATFORM" \
+  --build-arg "JF_BUILD_COMMIT=${JF_BUILD_COMMIT}" \
+  --build-arg "JF_BUILD_DIRTY=${JF_BUILD_DIRTY}" \
+  -t "$IMAGE" "$ROOT_DIR"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"

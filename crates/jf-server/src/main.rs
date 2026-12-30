@@ -247,6 +247,9 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     info!(
         %addr,
         server_id = %server_id,
+        version = %state.server_version,
+        commit = %jf_api::build_info::display(),
+        dirty = state.build_dirty,
         hwaccel = %hwaccel,
         data_dir = %cfg.data_dir.display(),
         media_dir = %cfg.media_dir.display(),

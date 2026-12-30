@@ -22,6 +22,10 @@ RUN rustup target add wasm32-unknown-unknown \
     && trunk --version
 
 COPY crates/jf-web/ ./
+ARG JF_BUILD_COMMIT=unknown
+ARG JF_BUILD_DIRTY=false
+ENV JF_BUILD_COMMIT=${JF_BUILD_COMMIT} \
+    JF_BUILD_DIRTY=${JF_BUILD_DIRTY}
 RUN trunk build --release
 
 # ---------------------------------------------------------------------------
@@ -54,6 +58,10 @@ COPY plugins ./plugins
 # ---------------------------------------------------------------------------
 FROM rust-builder AS server-builder
 
+ARG JF_BUILD_COMMIT=unknown
+ARG JF_BUILD_DIRTY=false
+ENV JF_BUILD_COMMIT=${JF_BUILD_COMMIT} \
+    JF_BUILD_DIRTY=${JF_BUILD_DIRTY}
 RUN cargo build --release --bin jf-server
 
 # ---------------------------------------------------------------------------

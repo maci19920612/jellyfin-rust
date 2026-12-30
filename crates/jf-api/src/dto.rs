@@ -38,6 +38,10 @@ pub struct SystemInfo {
     pub has_pending_restart: bool,
     pub is_shutting_down: bool,
     pub has_update_available: bool,
+    /// Short git commit hash the server was built from, or `"unknown"`.
+    pub build_commit: String,
+    /// Whether the server was built from a working tree with uncommitted changes.
+    pub build_dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
