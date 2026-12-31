@@ -2881,7 +2881,21 @@ mod tests {
     }
 
     /// Writes a clip.mkv-style clip (H.264 + AAC, 320x240, 25 fps) with a keyframe every `gop` frames.
+    /// Tests ask for the same few shapes, so each is encoded once per test process; every test
+    /// gets a file of its own with those bytes.
     fn make_clip(path: &Path, seconds: u32, gop: u32) {
+        type Clips = std::sync::Mutex<HashMap<(u32, u32), Arc<std::sync::OnceLock<Vec<u8>>>>>;
+        static CLIPS: std::sync::LazyLock<Clips> = std::sync::LazyLock::new(Default::default);
+        assert_eq!(path.extension().unwrap(), "mkv", "the cache holds Matroska clips");
+        let clip = CLIPS.lock().unwrap().entry((seconds, gop)).or_default().clone();
+        let bytes = clip.get_or_init(|| {
+            encode_clip(path, seconds, gop);
+            std::fs::read(path).unwrap()
+        });
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn encode_clip(path: &Path, seconds: u32, gop: u32) {
         let status = std::process::Command::new(ffmpeg())
             .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
             .arg(format!("testsrc=duration={seconds}:size=320x240:rate=25"))
@@ -2957,6 +2971,16 @@ mod tests {
         mgr.sessions.lock().await.contains_key(sid)
     }
 
+    /// An `evict_idle_after` that no test lasts: a session is idle only once [`make_idle`] says so,
+    /// however slow the machine is.
+    const IDLE_AFTER: Duration = Duration::from_secs(60);
+
+    /// Dates the session's last use back, as if it had been left alone for [`IDLE_AFTER`].
+    async fn make_idle(mgr: &TranscodeManager, sid: &str) {
+        let idle_since = Instant::now().checked_sub(IDLE_AFTER + Duration::from_secs(1)).unwrap();
+        mgr.sessions.lock().await.get_mut(sid).unwrap().last_accessed = idle_since;
+    }
+
     #[tokio::test]
     async fn a_new_session_stops_only_an_idle_session_of_the_user() {
         let dir = limits_test_dir("evict");
@@ -2966,7 +2990,7 @@ mod tests {
         let limits = TranscodeLimits {
             per_user: 2,
             slot_wait: Duration::from_millis(200),
-            evict_idle_after: Duration::from_secs(1),
+            evict_idle_after: IDLE_AFTER,
             ..Default::default()
         };
         let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
@@ -2995,7 +3019,9 @@ mod tests {
         assert!(!has_session(&mgr, "s3").await);
 
         // s2's player keeps fetching segments, s1's goes quiet: s1 makes room for s3.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for sid in ["s1", "s2"] {
+            make_idle(&mgr, sid).await;
+        }
         mgr.note_segment_request("s2", 1).await.unwrap();
         mgr.ensure_hls_session_for_user("s3", "userA", &sources[2].path, &HlsParams::default())
             .await
@@ -3070,7 +3096,7 @@ mod tests {
         let limits = TranscodeLimits {
             per_user: 1,
             slot_wait: Duration::from_millis(200),
-            evict_idle_after: Duration::from_secs(1),
+            evict_idle_after: IDLE_AFTER,
             ..Default::default()
         };
         let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
@@ -3090,7 +3116,7 @@ mod tests {
         assert!(matches!(res, Err(TranscodeError::Busy(_))), "got {res:?}");
         assert!(has_session(&mgr, "s1").await, "a session in use was stopped");
         // Once the session has had no segment request for a while, it does.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        make_idle(&mgr, "s1").await;
         let rx = start_transcode(&mgr, "userA", &clip)
             .await
             .expect("the idle HLS session should make room");
@@ -3474,7 +3500,12 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Once it has written up to the client's allowance, it has a while to overrun it.
+        wait_for("the job to write its allowance", Duration::from_secs(20), || {
+            segment_count(&session) >= 2
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let written = segment_count(&session);
         assert!(written <= 3, "{written} segments written with no segment request");
         assert!(!hls_finished(&session));
