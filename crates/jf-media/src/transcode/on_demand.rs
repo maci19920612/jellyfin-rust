@@ -222,12 +222,10 @@ impl TranscodeManager {
             asked = true;
             match step {
                 Step::Ready(path) => return Ok(Some(path)),
-                // The player has asked for another part since, and this request is one it has
-                // given up: starting a job for it again would take the player's away.
-                Step::Start(_) if started => return Err(TranscodeError::Superseded),
+                // Its own job ended without it, which another try wouldn't change.
+                Step::Start(_) if started => return Err(TranscodeError::SegmentNotFound),
                 Step::Start(runs) => {
-                    started = true;
-                    self.start_run(play_session_id, input_path, index, runs).await?;
+                    started = self.start_run(play_session_id, input_path, index, runs).await?;
                 }
                 Step::Wait => {}
             }
@@ -246,7 +244,7 @@ impl TranscodeManager {
         input_path: &Path,
         first: u64,
         runs: u64,
-    ) -> Result<(), TranscodeError> {
+    ) -> Result<bool, TranscodeError> {
         let (manager, id, input) = (self.clone(), id.to_string(), input_path.to_path_buf());
         tokio::spawn(async move { manager.start_run_now(&id, input, first, runs).await })
             .await
@@ -254,20 +252,20 @@ impl TranscodeManager {
     }
 
     /// Ends the session's job and starts one at segment `first`, which takes over its slot. Does
-    /// nothing if another job was started after the first `runs`.
+    /// nothing and returns false if another job was started after the first `runs`.
     async fn start_run_now(
         &self,
         id: &str,
         input: PathBuf,
         first: u64,
         runs: u64,
-    ) -> Result<(), TranscodeError> {
+    ) -> Result<bool, TranscodeError> {
         let (job, slot, owner) = {
             let mut sessions = self.sessions.lock().await;
             let active = sessions.get_mut(id).ok_or(TranscodeError::SessionNotFound)?;
             let owner = active.owner_user_id.clone();
             let Some((job, slot)) = active.begin_run(input, first, runs)? else {
-                return Ok(());
+                return Ok(false);
             };
             (job, slot, owner)
         };
@@ -286,11 +284,11 @@ impl TranscodeManager {
         if job.cancel.load(Ordering::SeqCst) {
             // Stopped, or started again elsewhere, while it waited for the slot.
             job.slot.release();
-            return Ok(());
+            return Ok(false);
         }
         info!(session = id, segment = first, hwaccel = ?job.params.hwaccel, "starting native libav HLS transcode of a whole item");
         self.spawn_run(id, job).await;
-        Ok(())
+        Ok(true)
     }
 
     async fn spawn_run(&self, id: &str, job: NewRun) {
@@ -404,6 +402,9 @@ impl ActiveTranscode {
         Ok(Some(match () {
             () if ready => Step::Ready(path),
             () if made_soon => Step::Wait,
+            // The player has asked for another part since, and gave this request up: a job for it
+            // would take the player's away.
+            () if whole.position != index => return Err(TranscodeError::Superseded),
             () => Step::Start(whole.runs),
         }))
     }
@@ -607,6 +608,28 @@ mod tests {
         assert!(f.mgr.usage("userA").transcodes.running <= 1);
         f.mgr.stop_session("s1").await;
         assert_eq!(f.mgr.usage("userA").transcodes.running, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_the_player_gave_up_never_takes_the_job_back() {
+        let f = Fixture::new("whole-given-up", TranscodeLimits::default());
+        f.open("s1", 0.0).await.unwrap();
+        // Two requests found that a job has to start; that of the newer one comes second.
+        let ask = async |index, first_time| {
+            let mut sessions = f.mgr.sessions.lock().await;
+            sessions.get_mut("s1").unwrap().want_segment(index, first_time)
+        };
+        let Ok(Some(Step::Start(runs))) = ask(12, true).await else { panic!("no start") };
+        assert!(matches!(ask(25, true).await, Ok(Some(Step::Start(_)))));
+        assert!(f.mgr.start_run("s1", &f.clip, 12, runs).await.unwrap());
+        assert!(!f.mgr.start_run("s1", &f.clip, 25, runs).await.unwrap(), "one of them starts it");
+        // The newer one may still start its own, and the older one then has to give up.
+        let Ok(Some(Step::Start(runs))) = ask(25, false).await else { panic!("no start") };
+        assert!(f.mgr.start_run("s1", &f.clip, 25, runs).await.unwrap());
+        let given_up = ask(5, false).await.map(|_| ());
+        assert!(matches!(given_up, Err(TranscodeError::Superseded)), "{given_up:?}");
+        f.fetch("s1", 25).await;
+        assert_eq!(f.runs("s1").await, 3);
     }
 
     #[tokio::test(flavor = "multi_thread")]
