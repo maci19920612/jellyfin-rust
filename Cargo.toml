@@ -69,6 +69,19 @@ jf-api = { path = "crates/jf-api" }
 jf-plugin-sdk = { path = "crates/jf-plugin-sdk" }
 jf-plugins = { path = "crates/jf-plugins" }
 
+# Dev and test builds keep file and line numbers in backtraces and leave out the rest of the
+# debug info, which makes up most of target/. Run a debugger with CARGO_PROFILE_DEV_DEBUG=full.
+[profile.dev]
+debug = "line-tables-only"
+
+# Unoptimized Argon2id takes about ten times as long, and nearly every API test creates a user and signs
+# in. The parameters stay the production ones; only Argon2 and the hash it uses are optimized.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
