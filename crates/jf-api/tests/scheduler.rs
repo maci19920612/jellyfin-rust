@@ -15,6 +15,7 @@ use jf_api::scheduler::{
     compute_next_run_utc, is_heavy_task, Clock, FakeClock, TaskRunner, TaskScheduler,
     TICKS_PER_HOUR,
 };
+use jf_api::segments::extract::spawn_after_scan;
 use jf_api::tasks::TaskManager;
 use jf_api::trickplay;
 use jf_plugin_sdk::manifest::Manifest;
@@ -827,4 +828,32 @@ async fn a_panicking_scan_frees_the_scan_flag() {
     });
     assert!(scan.await.is_err());
     assert!(!h.state.library_scan_running());
+}
+
+#[tokio::test]
+async fn segment_step_after_a_scan_does_not_move_the_full_run() {
+    const SEGMENTS: &str = "TaskExtractMediaSegments";
+    let start = utc(2026, 12, 30, 4, 0, 0);
+    let (h, clock) = harness_at("after_scan_schedule", start).await;
+
+    // Before any full run, the step leaves the task due as never run.
+    spawn_after_scan(&h.state).await.unwrap();
+    let task = h.state.tasks.get(SEGMENTS).await.unwrap();
+    assert_eq!(task.state, "Idle");
+    assert!(task.last_execution_result.is_none());
+    assert_eq!(task.next_run_time_utc.as_deref(), Some(start.to_rfc3339().as_str()));
+
+    assert!(h.state.start_scheduled_task(SEGMENTS).await);
+    wait_until_idle(&h, SEGMENTS).await;
+    clock.advance(Duration::from_secs(11 * 3600));
+    spawn_after_scan(&h.state).await.unwrap();
+
+    let task = h.state.tasks.get(SEGMENTS).await.unwrap();
+    assert_eq!(task.last_execution_result.unwrap().start_time_utc, start.to_rfc3339());
+    assert_eq!(
+        task.next_run_time_utc.as_deref(),
+        Some((start + chrono::Duration::hours(12)).to_rfc3339().as_str())
+    );
+    let stored = h.state.db.get_scheduled_task_run(SEGMENTS).await.unwrap().unwrap();
+    assert_eq!(stored.start_time_utc, start.to_rfc3339());
 }

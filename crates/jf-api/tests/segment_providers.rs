@@ -243,11 +243,23 @@ async fn library_scans_run_the_segment_step() {
     let (st, _) = h.json_req(Method::POST, "/ScheduledTasks/Running/RefreshLibrary", Some(&token), None).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     wait_task_done(&h, &token, "RefreshLibrary").await;
-    // The step runs after the scan in the background, as a run of the Media Segment Scan task.
-    let t = wait_task_done(&h, &token, "TaskExtractMediaSegments").await;
-    assert_eq!(t["LastExecutionResult"]["Status"], "Completed", "{t}");
-    // The rescan probes the file again (it has no chapters), so only the run is recorded.
-    let asked = h.state.db.segment_runs_for_provider(&format!("plugin:{}", test_plugin::NID)).await.unwrap();
-    assert!(asked.contains(&episode.id));
+    // The step runs after the scan in the background, shown as the Media Segment Scan task running
+    // but not recorded as a run of it. The rescan probes the file again (it has no chapters), so
+    // only the plugin having been asked shows that it ran.
+    let provider = format!("plugin:{}", test_plugin::NID);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !h.state.db.segment_runs_for_provider(&provider).await.unwrap().contains(&episode.id) {
+        assert!(std::time::Instant::now() < deadline, "the segment step did not run");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    loop {
+        let (_, t) = h.json_req(Method::GET, "/ScheduledTasks/TaskExtractMediaSegments", Some(&token), None).await;
+        if t["State"] == "Idle" {
+            assert!(t["LastExecutionResult"].is_null(), "{t}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "task did not finish: {t}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     h.state.plugins.shutdown_all().await;
 }

@@ -536,18 +536,23 @@ impl AppState {
     where
         F: std::future::Future<Output = Option<String>> + Send + 'static,
     {
-        let err = match tokio::spawn(work).await {
-            Ok(err) => err,
-            Err(join_err) => Some(format!("Task panicked: {join_err}")),
-        };
-        if let Some(ref msg) = err {
-            if msg.eq_ignore_ascii_case("cancelled") {
-                info!(task = %task_id, "scheduled task cancelled");
-            } else {
-                error!(task = %task_id, error = %msg, "scheduled task failed");
-            }
-        }
+        let err = join_task(task_id, work).await;
         self.tasks.mark_finished(task_id, started, err).await;
+        self.task_stopped().await;
+    }
+
+    /// As `run_task_guarded`, for work that only borrows the task's running state: the task's
+    /// last run, and with it its schedule, stays as it was.
+    pub async fn run_task_unrecorded<F>(&self, task_id: &str, work: F)
+    where
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        join_task(task_id, work).await;
+        self.tasks.mark_idle(task_id).await;
+        self.task_stopped().await;
+    }
+
+    async fn task_stopped(&self) {
         let list = self.tasks.list().await;
         self.ws_hub
             .broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
@@ -622,6 +627,26 @@ impl AppState {
             state.start_scheduled_task(&id).await;
         });
     }
+}
+
+/// Runs a task's work in a task of its own and logs how it failed: its error, or that it
+/// panicked.
+async fn join_task<F>(task_id: &str, work: F) -> Option<String>
+where
+    F: std::future::Future<Output = Option<String>> + Send + 'static,
+{
+    let err = match tokio::spawn(work).await {
+        Ok(err) => err,
+        Err(join_err) => Some(format!("Task panicked: {join_err}")),
+    };
+    if let Some(ref msg) = err {
+        if msg.eq_ignore_ascii_case("cancelled") {
+            info!(task = %task_id, "scheduled task cancelled");
+        } else {
+            error!(task = %task_id, error = %msg, "scheduled task failed");
+        }
+    }
+    err
 }
 
 /// Held while a library scan runs; releases the scan flag when dropped, also by a panic.

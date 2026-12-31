@@ -256,6 +256,14 @@ impl TaskManager {
         }
     }
 
+    /// Ends a task's running state without recording a run.
+    pub async fn mark_idle(&self, id: &str) {
+        if let Some(t) = self.tasks.write().await.get_mut(id) {
+            t.state = "Idle".to_string();
+            t.current_progress_percentage = None;
+        }
+    }
+
     pub async fn mark_finished(&self, id: &str, started_at: String, err: Option<String>) {
         let end_time_utc = self.clock.now_utc().to_rfc3339();
         let status = match err.as_deref() {
