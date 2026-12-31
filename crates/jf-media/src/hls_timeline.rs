@@ -77,6 +77,11 @@ impl HlsTimeline {
         self.cuts.len() as u64
     }
 
+    /// The length of the item, in seconds.
+    pub fn duration(&self) -> f64 {
+        self.duration
+    }
+
     /// Where segment `index` starts, in seconds; `None` past the last one.
     pub fn start_of(&self, index: u64) -> Option<f64> {
         self.cuts.get(usize::try_from(index).ok()?).copied()

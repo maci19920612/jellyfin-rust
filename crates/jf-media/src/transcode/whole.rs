@@ -21,6 +21,10 @@ const PRE_ROLL_SECS: f64 = 1.0;
 const PRE_ROLL_WITHOUT_INDEX_SECS: f64 = 12.0;
 /// How much of one stream is held back while nothing of the other comes.
 const MAX_WAIT: i64 = ticks(5.0);
+/// How much a file may go on after the length known of its item; the last segment holds it.
+const MAX_OVERTIME_SECS: f64 = 4.0;
+/// This many pictures in a row after that are the rest of the file, not damaged timestamps.
+const OVERTIME_PACKETS: u32 = 30;
 /// The demuxers that read a list of the keyframes from the file. Others may offer the ones they came
 /// across so far.
 const HAS_INDEX: [&str; 3] = ["matroska", "mov", "avi"];
@@ -540,11 +544,26 @@ pub(crate) fn run_whole_hls_sync(
     // The presentation time of the keyframe a copied video starts with.
     let mut first_key: Option<f64> = None;
     let start_secs = start_secs - CUT_TOLERANCE_SECS;
+    let end_secs = zero_secs + job.timeline.duration() + MAX_OVERTIME_SECS;
+    let mut overtime = 0;
     for (stream, packet) in ictx.packets() {
         if cancel.load(Ordering::SeqCst) {
             return Ok(());
         }
         let index = stream.index();
+        let at = packet_ts_seconds(packet.pts().or(packet.dts()), stream.time_base());
+        if at.is_some_and(|at| at > end_secs) {
+            if index == in_vid_idx {
+                overtime += 1;
+                if overtime >= OVERTIME_PACKETS {
+                    break;
+                }
+            }
+            continue;
+        }
+        if index == in_vid_idx {
+            overtime = 0;
+        }
         if index == in_vid_idx {
             if !pacer.wait_until_wanted(cutter.segment as u64, cancel) {
                 return Ok(());
@@ -845,6 +864,24 @@ pub(super) mod tests {
                 assert!(made.starts_with_keyframe, "segment {i} from {first}");
                 assert!((made.video[0] - 1.4 - i as f64 * 4.0).abs() < 0.05, "segment {i} from {first}");
                 assert!(made.audio.len() > 180, "segment {i} from {first}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_longer_than_its_duration_is_not_put_into_the_last_segment() {
+        let dir = test_dir("long");
+        let clip = make_clip(&dir, "clip.mkv");
+        for (name, params) in [("copy", copying()), ("encode", encoding())] {
+            let out = dir.join(name);
+            // The file holds 40 s.
+            let timeline = HlsTimeline::regular(16.0, 4.0).unwrap();
+            assert_eq!(run(&clip, &out, &params, &timeline, 1), [1, 2, 3]);
+            let last = read(&out, 3);
+            for end in [last.video.last(), last.audio.last()] {
+                let end = end.unwrap() - 1.4;
+                assert!((15.9..22.0).contains(&end), "{name}: ends at {end}");
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
