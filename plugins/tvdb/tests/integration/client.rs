@@ -1,7 +1,5 @@
 //! The TheTVDB client and cache against the fake TheTVDB.
 
-mod support;
-
 use std::time::Duration;
 
 use jellyfin_rust_plugin_tvdb::cache::Cache;
@@ -12,7 +10,7 @@ use jf_plugin_sdk::client::ClientError;
 use jf_plugin_sdk::testing::harness;
 use jf_plugin_sdk::*;
 use serde_json::json;
-use support::{fake_tvdb, FakeTvdb, API_KEY};
+use crate::support::{fake_tvdb, FakeTvdb, API_KEY};
 
 fn client(fake: &FakeTvdb, key: &str) -> TvdbClient {
     TvdbClient::new(fake.base_url(), key.into(), Some("1234".into()), reqwest::Client::new())

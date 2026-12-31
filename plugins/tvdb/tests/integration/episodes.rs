@@ -1,11 +1,9 @@
 //! Episodes in every display order, and movies, from the fake TheTVDB.
 
-mod support;
-
 use jf_plugin_sdk::PersonKind;
 use serde_json::{json, Value};
-use support::fake_tvdb;
-use support::plugin::{get, start};
+use crate::support::fake_tvdb;
+use crate::support::plugin::{get, start};
 
 fn series(order: Option<&str>) -> Value {
     json!({ "name": "Synthetic Show", "providerIds": { "Tvdb": "1001" }, "displayOrder": order })

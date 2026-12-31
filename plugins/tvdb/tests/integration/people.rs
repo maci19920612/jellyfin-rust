@@ -1,10 +1,8 @@
 //! People from the fake TheTVDB.
 
-mod support;
-
 use serde_json::json;
-use support::fake_tvdb;
-use support::plugin::{get, search, start};
+use crate::support::fake_tvdb;
+use crate::support::plugin::{get, search, start};
 
 #[tokio::test]
 async fn person_maps_biography_dates_and_place() {

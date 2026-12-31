@@ -1,11 +1,9 @@
 //! Series and season metadata from the fake TheTVDB.
 
-mod support;
-
 use jf_plugin_sdk::PersonKind;
 use serde_json::json;
-use support::fake_tvdb;
-use support::plugin::{get, search, start};
+use crate::support::fake_tvdb;
+use crate::support::plugin::{get, search, start};
 
 fn ids(m: &jf_plugin_sdk::ItemMetadata) -> Vec<(String, String)> {
     m.provider_ids.clone().into_iter().collect()
@@ -153,7 +151,7 @@ async fn season_in_dvd_order_uses_dvd_season() {
 async fn search_series_returns_five_with_images() {
     let fake = fake_tvdb().await;
     let h = start(&fake, json!({}), "en").await;
-    let results = support::plugin::search(&h, "Series", "Another Example", None, json!({})).await;
+    let results = crate::support::plugin::search(&h, "Series", "Another Example", None, json!({})).await;
     assert_eq!(results.len(), 5);
     let req = fake.requests().into_iter().find(|r| r.path == "/search").unwrap();
     assert_eq!(req.query.get("limit").map(String::as_str), Some("5"));

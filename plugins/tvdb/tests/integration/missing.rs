@@ -1,11 +1,9 @@
 //! Full episode lists for missing episodes, from the fake TheTVDB.
 
-mod support;
-
 use jf_plugin_sdk::*;
 use serde_json::json;
-use support::fake_tvdb;
-use support::plugin::start;
+use crate::support::fake_tvdb;
+use crate::support::plugin::start;
 
 async fn list(h: &jf_plugin_sdk::testing::Harness, order: Option<&str>, language: &str) -> EpisodeListResult {
     h.client

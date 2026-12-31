@@ -1,11 +1,9 @@
 //! The TVDB plugin's scheduled tasks, against the fake TheTVDB.
 
-mod support;
-
 use jf_plugin_sdk::*;
 use serde_json::json;
-use support::fake_tvdb;
-use support::plugin::{search, start};
+use crate::support::fake_tvdb;
+use crate::support::plugin::{search, start};
 
 async fn run(h: &jf_plugin_sdk::testing::Harness, key: &str) -> TaskRunResult {
     h.client.request(methods::TASKS_RUN, json!({ "key": key, "progressToken": "t1" }), None).await.unwrap()

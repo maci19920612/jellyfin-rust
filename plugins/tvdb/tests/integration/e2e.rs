@@ -1,8 +1,6 @@
 //! The TheTVDB plugin end to end: the real `jf-server` binary, with the plugin bundled, against
 //! the fake TheTVDB. Libraries disable TheMovieDb and TVMaze, so nothing reaches the network.
 
-mod support;
-
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -167,7 +165,7 @@ where
     }
 }
 
-async fn setup(server: &Server, fake: &support::FakeTvdb) -> (Api, String) {
+async fn setup(server: &Server, fake: &crate::support::FakeTvdb) -> (Api, String) {
     let http = reqwest::Client::new();
     until("the server", || {
         let (http, base) = (http.clone(), server.base.clone());
@@ -205,7 +203,7 @@ async fn setup(server: &Server, fake: &support::FakeTvdb) -> (Api, String) {
     assert!(tvdb["StatusMessage"].as_str().unwrap_or("").contains("API key"), "not configured yet: {tvdb}");
     api.post(
         &format!("/Plugins/{PLUGIN_ID}/Configuration"),
-        json!({ "apiKey": support::API_KEY, "apiBaseUrl": fake.base_url(), "updateSeriesScheduledTask": true }),
+        json!({ "apiKey": crate::support::API_KEY, "apiBaseUrl": fake.base_url(), "updateSeriesScheduledTask": true }),
     )
     .await;
     (api, user_id)
@@ -243,7 +241,7 @@ fn find(eps: &[Value], season: i64, number: i64) -> Option<&Value> {
 
 #[tokio::test]
 async fn tvdb_plugin_end_to_end() {
-    let fake = support::fake_tvdb().await;
+    let fake = crate::support::fake_tvdb().await;
     let server = start_server();
     let (api, user_id) = setup(&server, &fake).await;
     let media = server.root.join("media");

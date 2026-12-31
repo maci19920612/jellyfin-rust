@@ -1,11 +1,9 @@
 //! Images from the fake TheTVDB.
 
-mod support;
-
 use jf_plugin_sdk::*;
 use serde_json::{json, Value};
-use support::fake_tvdb;
-use support::plugin::start;
+use crate::support::fake_tvdb;
+use crate::support::plugin::start;
 
 async fn images(h: &jf_plugin_sdk::testing::Harness, kind: &str, lookup: Value, types: Value) -> Vec<RemoteImage> {
     h.client
