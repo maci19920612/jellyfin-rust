@@ -23,7 +23,14 @@ use crate::limits::{
 use crate::probe::ensure_ffmpeg_init;
 use crate::worker::{HlsJob, WorkerProcess, WorkerRequest};
 
+mod on_demand;
 mod reaper;
+mod whole;
+
+pub(crate) use on_demand::RunProgress;
+pub(crate) use whole::{keyframe_index_sync, run_whole_hls_sync, WholeJob};
+#[cfg(doc)]
+pub(crate) use whole::KeyframeIndex;
 
 /// Bounds concurrent FFmpeg image decode/scale/thumbnail jobs to avoid >1 GB RAM
 /// spikes when a library grid loads dozens of uncached posters simultaneously.
@@ -47,6 +54,11 @@ pub enum TranscodeError {
     Busy(LimitReached),
     #[error("transcode job failed, start a new play session")]
     JobFailed,
+    /// The player has asked for another part of the item since.
+    #[error("another part of the item was asked for since")]
+    Superseded,
+    #[error("the stream has no such segment")]
+    SegmentNotFound,
     #[error("the play session belongs to another item or user")]
     Denied(SessionDenied),
 }
@@ -122,6 +134,9 @@ struct ActiveTranscode {
     slot: SharedSlot,
     /// The job's worker process, when jobs run in workers.
     worker: Option<WorkerProcess>,
+    /// Set if the session streams a whole item, which it makes on demand. Then `cancel`, `failed`,
+    /// `client_segment`, `slot` and `worker` are those of its latest job.
+    whole: Option<on_demand::WholeItem>,
 }
 
 impl ActiveTranscode {
@@ -137,6 +152,7 @@ impl ActiveTranscode {
             segment_requested: Arc::new(Notify::new()),
             slot: SharedSlot::default(),
             worker: None,
+            whole: None,
         }
     }
 
@@ -176,6 +192,16 @@ fn remove_session(sessions: &mut HashMap<String, ActiveTranscode>, id: &str) -> 
     let dir = active.dir.clone();
     drop(active);
     Some(move_aside(&dir))
+}
+
+/// Stops a session whose player has gone quiet, as [`remove_session`] does. One that streams a
+/// whole item stays in the table without a job, a slot or files, and goes on when its player does.
+fn stop_idle_session(sessions: &mut HashMap<String, ActiveTranscode>, id: &str) -> Option<PathBuf> {
+    let active = sessions.get_mut(id)?;
+    if active.rest() {
+        return Some(move_aside(&active.dir));
+    }
+    remove_session(sessions, id)
 }
 
 /// Renames a directory that is about to be deleted to a name no session id can have (session
@@ -275,7 +301,12 @@ const HLS_SEGMENT_PATTERN: &str = "seg_%05d.ts";
 /// The finished segment `index` of a session. The muxer writes `seg_NNNNN.ts.tmp` and renames
 /// it once the segment is complete.
 fn hls_segment_path(session_dir: &Path, index: u64) -> PathBuf {
-    session_dir.join(format!("seg_{index:05}.ts"))
+    session_dir.join(hls_segment_name(index))
+}
+
+/// The file name of segment `index`.
+pub fn hls_segment_name(index: u64) -> String {
+    format!("seg_{index:05}.ts")
 }
 
 /// The index of an HLS segment file name such as `seg_00012.ts`; `None` for anything else.
@@ -429,7 +460,7 @@ impl TranscodeManager {
                 idle_secs = idle_for.as_secs(),
                 "stopping the user's idle HLS session to free a transcode slot"
             );
-            (slot, remove_session(&mut sessions, &key))
+            (slot, stop_idle_session(&mut sessions, &key))
         };
         delete_dirs(dir.into_iter().collect()).await;
         Ok(slot)
@@ -628,6 +659,7 @@ impl TranscodeManager {
                     params: hls_params,
                     hwaccel_device: self.hwaccel_device.clone(),
                     max_ahead_segments: self.limits.max_ahead_segments,
+                    whole: None,
                 };
                 let job = HlsJob {
                     session: sid.clone(),
@@ -636,6 +668,7 @@ impl TranscodeManager {
                     client_segment,
                     segment_requested,
                     slot: job_slot,
+                    progress: None,
                 };
                 // A task of its own, so a request that goes away meanwhile cannot leave a
                 // started worker without its session entry.
@@ -1114,6 +1147,24 @@ struct AudioTranscoder {
     out_pkt: ffmpeg::Packet,
     next_pts: i64,
     frame_size: usize,
+    /// Set when the output has to keep the source's times; otherwise samples are only counted.
+    clock: Option<AudioClock>,
+}
+
+/// The output's sample rate.
+const AUDIO_RATE: i64 = 48_000;
+/// How far (samples) the source's times may be from the samples counted before silence is put in
+/// or sound left out: containers round times, and a tenth of a second is not noticed.
+const AUDIO_DRIFT: i64 = AUDIO_RATE / 10;
+
+/// Turns the source's audio times into samples on the item's timeline.
+struct AudioClock {
+    time_base: ffmpeg::Rational,
+    /// The source's time that is 0 on the item's timeline, in seconds.
+    zero_secs: f64,
+    /// Where the item ends, in samples. A later time is damage.
+    end: i64,
+    started: bool,
 }
 
 impl Drop for AudioTranscoder {
@@ -1188,6 +1239,7 @@ impl AudioTranscoder {
             out_pkt: ffmpeg::Packet::empty(),
             next_pts: 0,
             frame_size,
+            clock: None,
         };
         unsafe {
             this.fifo = ffi::av_audio_fifo_alloc(
@@ -1220,6 +1272,9 @@ impl AudioTranscoder {
         }
 
         while self.decoder.receive_frame(&mut self.decoded).is_ok() {
+            if !self.follow_clock(&mut on_encoded)? {
+                continue;
+            }
             self.resample_and_queue()?;
             self.drain_fifo(false, &mut on_encoded)?;
         }
@@ -1245,6 +1300,69 @@ impl AudioTranscoder {
             }
         }
         Ok(())
+    }
+
+    /// Makes the output keep the source's times (in `time_base`, `zero_secs` being the item's
+    /// start), up to `end_secs`: a gap in the sound becomes silence. The encoded frames start at
+    /// multiples of the frame size, so that jobs which start at different places make the same
+    /// ones.
+    fn keep_time(&mut self, time_base: ffmpeg::Rational, zero_secs: f64, end_secs: f64) {
+        // SAFETY: the decoder context is valid; it reads this with the next packet.
+        unsafe {
+            (*self.decoder.as_mut_ptr()).pkt_timebase = time_base.into();
+        }
+        self.clock = Some(AudioClock {
+            time_base,
+            zero_secs,
+            end: (end_secs * AUDIO_RATE as f64) as i64,
+            started: false,
+        });
+    }
+
+    /// Brings the sample count to the time of the frame just decoded. False if the frame is to be
+    /// left out.
+    fn follow_clock(
+        &mut self,
+        on_encoded: &mut impl FnMut(&mut ffmpeg::Packet) -> Result<(), TranscodeError>,
+    ) -> Result<bool, TranscodeError> {
+        let Some(clock) = &mut self.clock else {
+            return Ok(true);
+        };
+        let Some(secs) = packet_ts_seconds(self.decoded.timestamp(), clock.time_base) else {
+            return Ok(clock.started);
+        };
+        let at = ((secs - clock.zero_secs) * AUDIO_RATE as f64).round() as i64;
+        if at > clock.end {
+            return Ok(false);
+        }
+        let frame = self.frame_size as i64;
+        let mut missing = if clock.started {
+            let queued = unsafe { ffi::av_audio_fifo_size(self.fifo) } as i64;
+            match at - (self.next_pts + queued) {
+                late if late < -AUDIO_DRIFT => return Ok(false),
+                early if early > AUDIO_DRIFT => early,
+                _ => 0,
+            }
+        } else {
+            clock.started = true;
+            self.next_pts = at.div_euclid(frame) * frame;
+            at - self.next_pts
+        };
+        let mut silence = vec![0f32; if missing > 0 { self.frame_size } else { 0 }];
+        while missing > 0 {
+            let samples = missing.min(frame);
+            let planes = [silence.as_mut_ptr() as *mut c_void; 2];
+            // SAFETY: the FIFO takes two planes of floats, and `silence` holds a frame of them.
+            let written = unsafe {
+                ffi::av_audio_fifo_write(self.fifo, planes.as_ptr(), samples as c_int)
+            };
+            if written < 0 {
+                return Err(TranscodeError::Ffmpeg("av_audio_fifo_write failed".into()));
+            }
+            missing -= samples;
+            self.drain_fifo(false, on_encoded)?;
+        }
+        Ok(true)
     }
 
     fn resample_and_queue(&mut self) -> Result<(), TranscodeError> {
@@ -1434,6 +1552,43 @@ struct VideoTranscoder {
     next_pts: i64,
     /// Whether a frame that could not be prepared for the encoder has been logged.
     frame_error_logged: bool,
+    /// Set when the output has to keep the source's times; otherwise frames are only counted.
+    clock: Option<VideoClock>,
+}
+
+/// Turns the source's frame times into the times of the item, and says where the encoder has to
+/// put keyframes.
+struct VideoClock {
+    time_base: ffmpeg::Rational,
+    /// The source's time that is 0 on the item's timeline, in seconds.
+    zero_secs: f64,
+    /// Frames before this time are only decoded.
+    from: i64,
+    /// The times ([`whole::TICKS`]) at which a segment starts, and the next of them to come.
+    cuts: Vec<i64>,
+    next_cut: usize,
+    last: Option<i64>,
+    frame_ticks: i64,
+}
+
+impl VideoClock {
+    /// The time of the frame with timestamp `ts` in [`whole::TICKS`], and whether it has to be a
+    /// keyframe: the first one of a segment. `None` for one that comes before the job's start.
+    fn time(&mut self, ts: Option<i64>) -> Option<(i64, bool)> {
+        let ticks = match packet_ts_seconds(ts, self.time_base) {
+            Some(secs) => whole::ticks(secs - self.zero_secs),
+            None => self.last.map_or(self.from, |last| last + self.frame_ticks),
+        };
+        if ticks < self.from - whole::CUT_TOLERANCE {
+            return None;
+        }
+        // An encoder takes no two frames of one time.
+        let ticks = self.last.map_or(ticks, |last| ticks.max(last + 1));
+        self.last = Some(ticks);
+        let passed = self.cuts[self.next_cut..].partition_point(|cut| cut - whole::CUT_TOLERANCE <= ticks);
+        self.next_cut += passed;
+        Some((ticks, passed > 0))
+    }
 }
 
 /// The pixel format and size of the frames a scaler takes.
@@ -1480,6 +1635,7 @@ fn open_h264_encoder(
     dst_w: u32,
     dst_h: u32,
     fps: ffmpeg::Rational,
+    time_base: ffmpeg::Rational,
     bitrate: usize,
     global_header: bool,
     hw_frames: Option<&HwFrames>,
@@ -1511,7 +1667,7 @@ fn open_h264_encoder(
         None => enc_v.set_format(ffmpeg::format::Pixel::YUV420P),
     }
     enc_v.set_bit_rate(bitrate);
-    enc_v.set_time_base(fps.invert());
+    enc_v.set_time_base(time_base);
     enc_v.set_frame_rate(Some(fps));
     let gop = (fps.numerator() / fps.denominator().max(1)).clamp(24, 60) as u32 * 2;
     enc_v.set_gop(gop);
@@ -1548,6 +1704,12 @@ fn open_h264_encoder(
         }
         _ => {}
     }
+    // A frame that has to be a keyframe becomes one a decoder can start at.
+    match codec.name() {
+        "libx264" | "h264_nvenc" => opts.set("forced-idr", "1"),
+        "h264_qsv" => opts.set("forced_idr", "1"),
+        _ => {}
+    }
     for (key, value) in extra {
         opts.set(key, value);
     }
@@ -1564,6 +1726,7 @@ fn open_hw_encoder(
     dst_w: u32,
     dst_h: u32,
     fps: ffmpeg::Rational,
+    time_base: ffmpeg::Rational,
     bitrate: usize,
     global_header: bool,
 ) -> Result<(ffmpeg::encoder::Video, HwFrames), TranscodeError> {
@@ -1573,7 +1736,7 @@ fn open_hw_encoder(
     let frames = HwFrames::new(&devices.encode, format, dst_w, dst_h).map_err(TranscodeError::Ffmpeg)?;
     let name = devices.mode.video_encoder();
     let open = |extra: &[(&str, &str)]| {
-        open_h264_encoder(name, dst_w, dst_h, fps, bitrate, global_header, Some(&frames), extra)
+        open_h264_encoder(name, dst_w, dst_h, fps, time_base, bitrate, global_header, Some(&frames), extra)
     };
     let encoder = match open(&[]) {
         // Recent Intel GPUs, and older ones without the non-free media driver, encode H.264 on
@@ -1594,7 +1757,7 @@ pub(crate) fn probe_hw_encoding_sync(mode: HwAccel, device: Option<&str>) -> Res
     let (width, height) = (640, 360);
     let fps = ffmpeg::Rational::new(24, 1);
     let (mut encoder, mut pool) =
-        open_hw_encoder(&devices, width, height, fps, 1_000_000, false).map_err(|e| e.to_string())?;
+        open_hw_encoder(&devices, width, height, fps, fps.invert(), 1_000_000, false).map_err(|e| e.to_string())?;
     let mut black = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::NV12, width, height);
     black.data_mut(0).fill(16);
     black.data_mut(1).fill(128);
@@ -1640,6 +1803,32 @@ impl VideoTranscoder {
         bitrate: usize,
         global_header: bool,
     ) -> Result<Self, TranscodeError> {
+        Self::with_clock(
+            in_params,
+            in_fps,
+            stream_sar,
+            hwaccel,
+            hwaccel_device,
+            max_height,
+            bitrate,
+            global_header,
+            None,
+        )
+    }
+
+    /// [`Self::new`], whose frames keep the source's times if there is a `clock`.
+    #[allow(clippy::too_many_arguments)]
+    fn with_clock(
+        in_params: ffmpeg::codec::Parameters,
+        in_fps: ffmpeg::Rational,
+        stream_sar: ffmpeg::Rational,
+        hwaccel: HwAccel,
+        hwaccel_device: Option<&str>,
+        max_height: Option<u32>,
+        bitrate: usize,
+        global_header: bool,
+        clock: Option<VideoClock>,
+    ) -> Result<Self, TranscodeError> {
         let devices = match hwaccel {
             HwAccel::None => None,
             mode => match HwDevices::open(mode, hwaccel_device) {
@@ -1682,12 +1871,14 @@ impl VideoTranscoder {
             ffmpeg::Rational::new(24, 1)
         };
 
+        let time_base = if clock.is_some() { whole::TICKS } else { fps.invert() };
+
         let software = || {
-            open_h264_encoder("libx264", dst_w, dst_h, fps, bitrate, global_header, None, &[])
+            open_h264_encoder("libx264", dst_w, dst_h, fps, time_base, bitrate, global_header, None, &[])
         };
         let (encoder, upload) = match &devices {
             Some(devices) => {
-                match open_hw_encoder(devices, dst_w, dst_h, fps, bitrate, global_header) {
+                match open_hw_encoder(devices, dst_w, dst_h, fps, time_base, bitrate, global_header) {
                     Ok((encoder, frames)) => (encoder, Some(frames)),
                     Err(err) => {
                         warn!(encoder = hwaccel.video_encoder(), error = %err, "hardware encoder unavailable, falling back to libx264");
@@ -1723,13 +1914,15 @@ impl VideoTranscoder {
             dst_h,
             next_pts: 0,
             frame_error_logged: false,
+            clock,
         })
     }
 
     /// Turns the decoded frame into the encoder's next input: copies it to system memory if it
     /// was decoded on the GPU, scales it and, for a hardware encoder, uploads it into the
-    /// encoder's pool.
-    fn prepare_frame(&mut self) -> Result<(), TranscodeError> {
+    /// encoder's pool. `at` is its time and whether it has to be a keyframe; without it, it is the
+    /// next one in the count.
+    fn prepare_frame(&mut self, at: Option<(i64, bool)>) -> Result<(), TranscodeError> {
         let source = if hwaccel::is_hw_frame(&self.decoded) {
             hwaccel::download(&self.decoded, &mut self.downloaded).map_err(TranscodeError::Ffmpeg)?;
             &self.downloaded
@@ -1763,15 +1956,21 @@ impl VideoTranscoder {
         scaler
             .run(source, &mut self.scaled)
             .map_err(|e| TranscodeError::Ffmpeg(e.to_string()))?;
-        let pts = self.next_pts;
+        let (pts, keyframe) = at.unwrap_or((self.next_pts, false));
         self.next_pts += 1;
-        match &mut self.upload {
+        let frame = match &mut self.upload {
             Some(pool) => {
                 pool.upload(&self.scaled).map_err(TranscodeError::Ffmpeg)?;
-                pool.frame_mut().set_pts(Some(pts));
+                pool.frame_mut()
             }
-            None => self.scaled.set_pts(Some(pts)),
-        }
+            None => &mut self.scaled,
+        };
+        frame.set_pts(Some(pts));
+        frame.set_kind(if keyframe {
+            ffmpeg::picture::Type::I
+        } else {
+            ffmpeg::picture::Type::None
+        });
         Ok(())
     }
 
@@ -1789,7 +1988,14 @@ impl VideoTranscoder {
         }
 
         while self.decoder.receive_frame(&mut self.decoded).is_ok() {
-            if let Err(e) = self.prepare_frame() {
+            let at = match &mut self.clock {
+                Some(clock) => match clock.time(self.decoded.timestamp()) {
+                    Some(at) => Some(at),
+                    None => continue,
+                },
+                None => None,
+            };
+            if let Err(e) = self.prepare_frame(at) {
                 if !self.frame_error_logged {
                     self.frame_error_logged = true;
                     warn!(error = %e, "a decoded video frame could not be prepared for the encoder");
@@ -1867,6 +2073,14 @@ impl RemuxVideoTimestampState {
             frame_dur: frame_dur.max(1),
             base_dts: None,
             last_dts: None,
+        }
+    }
+
+    /// [`Self::new`] with the time that becomes 0, instead of the first packet's.
+    fn starting_at(frame_dur: i64, base: i64) -> Self {
+        Self {
+            base_dts: Some(base),
+            ..Self::new(frame_dur)
         }
     }
 
@@ -2238,6 +2452,11 @@ fn is_8bit_h264_yuv420p(params: &ffmpeg::codec::Parameters) -> bool {
         || fmt == ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P as c_int
 }
 
+/// Whether an HLS transcode copies the video (`source`) rather than encoding it again.
+fn hls_copies_video(source: &ffmpeg::codec::Parameters, params: &HlsParams) -> bool {
+    is_8bit_h264_yuv420p(source) && params.max_height.is_none() && !params.force_video_transcode
+}
+
 /// Pure-Rust converter from ISO/IEC 14496-15 AVCC length-prefixed H.264 packets
 /// (used in MP4/MKV) into Annex-B start-code NALUs with AUD + inline SPS/PPS on
 /// every IDR keyframe, as required by MPEG-TS / Apple HLS (AVPlayer).
@@ -2401,6 +2620,12 @@ impl HlsPacer {
         while hls_segment_path(session_dir, self.written).exists() {
             self.written += 1;
         }
+        self.wait_until_wanted(self.written, cancel)
+    }
+
+    /// [`Self::wait_for_client`] for a job that counts its segments itself: `written` is the one
+    /// it makes now, counted from the start of the playlist.
+    fn wait_until_wanted(&self, written: u64, cancel: &AtomicBool) -> bool {
         loop {
             if cancel.load(Ordering::SeqCst) {
                 return false;
@@ -2411,7 +2636,7 @@ impl HlsPacer {
             let allowed = client_segment
                 .load(Ordering::SeqCst)
                 .saturating_add(self.max_ahead);
-            if self.written <= allowed {
+            if written <= allowed {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -2452,9 +2677,7 @@ pub(crate) fn run_hls_transcode_sync(
     let audio_info = select_audio_stream(&ictx, params.audio_stream_index)
         .map(|s| (s.index(), s.time_base(), s.parameters()));
 
-    let can_copy_h264 = is_8bit_h264_yuv420p(&in_vid_params)
-        && params.max_height.is_none()
-        && !params.force_video_transcode;
+    let can_copy_h264 = hls_copies_video(&in_vid_params, params);
     let mut video_tx = if can_copy_h264 {
         None
     } else {
@@ -2861,7 +3084,7 @@ mod tests {
         }
     }
 
-    fn limits_test_dir(name: &str) -> PathBuf {
+    pub(super) fn limits_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "jf-limits-{name}-{}",
             uuid::Uuid::new_v4().simple()
@@ -2872,7 +3095,7 @@ mod tests {
 
     /// FFmpeg's `ffmpeg` tool, for making fixtures: Homebrew's where it is installed, otherwise
     /// the one on `PATH`.
-    fn ffmpeg() -> &'static str {
+    pub(super) fn ffmpeg() -> &'static str {
         if Path::new("/opt/homebrew/bin/ffmpeg").exists() {
             "/opt/homebrew/bin/ffmpeg"
         } else {
@@ -2883,7 +3106,7 @@ mod tests {
     /// Writes a clip.mkv-style clip (H.264 + AAC, 320x240, 25 fps) with a keyframe every `gop` frames.
     /// Tests ask for the same few shapes, so each is encoded once per test process; every test
     /// gets a file of its own with those bytes.
-    fn make_clip(path: &Path, seconds: u32, gop: u32) {
+    pub(super) fn make_clip(path: &Path, seconds: u32, gop: u32) {
         type Clips = std::sync::Mutex<HashMap<(u32, u32), Arc<std::sync::OnceLock<Vec<u8>>>>>;
         static CLIPS: std::sync::LazyLock<Clips> = std::sync::LazyLock::new(Default::default);
         assert_eq!(path.extension().unwrap(), "mkv", "the cache holds Matroska clips");
@@ -3307,7 +3530,7 @@ mod tests {
     }
 
     /// Finished `.ts` segments in an HLS session directory.
-    fn segment_count(session: &Path) -> usize {
+    pub(super) fn segment_count(session: &Path) -> usize {
         std::fs::read_dir(session)
             .map(|rd| {
                 rd.flatten()
@@ -3322,7 +3545,7 @@ mod tests {
             .is_ok_and(|m3u8| m3u8.contains("#EXT-X-ENDLIST"))
     }
 
-    async fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
+    pub(super) async fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + timeout;
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
