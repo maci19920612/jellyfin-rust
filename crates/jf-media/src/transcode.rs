@@ -1930,6 +1930,12 @@ fn select_audio_stream<'a>(
     ictx.streams().best(ffmpeg::media::Type::Audio)
 }
 
+/// The longest a fragment of an fMP4 stream lasts (one also ends at each keyframe). A fragment
+/// holds all of its video before its audio, so a player needs the whole of it to play its first
+/// second. Copied video can have its keyframes 10 s or more apart: at a high bitrate that is more
+/// than a browser has loaded ahead, and it stops at the fragment's start until all has arrived.
+const FMP4_FRAGMENT_MICROS: i64 = 1_000_000;
+
 /// Whether an fMP4 stream copies the video (a remux) rather than encoding it again: when the
 /// source's codec may be copied and neither a height nor a bitrate cap asks for an encode.
 fn fmp4_copies_video(copy_video: bool, max_height: Option<u32>, video_bitrate: Option<u32>) -> bool {
@@ -2060,6 +2066,8 @@ pub(crate) fn run_fmp4_stream_sync(
         let k = CString::new("movflags").unwrap();
         let v = CString::new("frag_keyframe+empty_moov+default_base_moof").unwrap();
         ffi::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
+        let k = CString::new("frag_duration").unwrap();
+        ffi::av_dict_set_int(&mut opts, k.as_ptr(), FMP4_FRAGMENT_MICROS, 0);
         let hdr_ret = ffi::avformat_write_header(octx, &mut opts);
         ffi::av_dict_free(&mut opts);
 
