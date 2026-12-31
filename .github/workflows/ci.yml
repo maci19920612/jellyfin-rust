@@ -29,6 +29,12 @@ jobs:
     # The image the Dockerfile builds the server in, with the same FFmpeg 7 libraries.
     container: rust:1-trixie
     timeout-minutes: 60
+    env:
+      # Dropping .cargo/config.toml modifies the checkout; keep CI builds marked clean.
+      JF_BUILD_DIRTY: "false"
+      NEXTEST_VERSION: 0.9.155
+      # Of cargo-nextest-<version>-x86_64-unknown-linux-gnu.tar.gz.
+      NEXTEST_SHA256: 57a03a92e0777006803c182d1008645f63970ee1a6ccba205f06ae9971d3ded3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,6 +54,15 @@ jobs:
       - name: Drop the macOS-only cargo config
         run: rm .cargo/config.toml
 
+      - name: Install cargo-nextest
+        run: |
+          archive="cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "/tmp/$archive" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/$archive"
+          echo "${NEXTEST_SHA256}  /tmp/$archive" | sha256sum -c -
+          tar -xzf "/tmp/$archive" -C /usr/local/cargo/bin cargo-nextest
+          cargo nextest --version
+
       - name: Read the Rust version
         id: rust
         run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
@@ -59,20 +74,29 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git/db
             target
-          key: server-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: server-${{ steps.rust.outputs.version }}-
+          key: server-v2-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: server-v2-${{ steps.rust.outputs.version }}-
 
-      - name: Build
-        env:
-          # Dropping .cargo/config.toml modifies the checkout; keep CI builds marked clean.
-          JF_BUILD_DIRTY: "false"
-        run: cargo build --workspace --all-targets --locked
+      # The plugin tests run these binaries. Built here, the tests don't each call cargo, one after
+      # another, to see that they are up to date. A test plugin added to the tests goes here too.
+      - name: Build the test plugins
+        run: >-
+          cargo build --locked
+          -p jf-plugins -p jf-plugin-example -p jf-plugin-example-segments
+          --bin jf-test-plugin --bin jf-plugin-example --bin jf-plugin-example-segments
 
-      # --no-fail-fast runs every test binary, so one run lists all the failures.
+      # nextest builds what it tests, so there is no other build step. It runs the tests of
+      # all binaries side by side, each in a process of its own, and lists every failure again
+      # at the end. Linking needs no setting: since Rust 1.90, x86_64 Linux links with lld.
       - name: Test
         env:
-          JF_BUILD_DIRTY: "false"
-        run: cargo test --workspace --locked --no-fail-fast
+          JF_TEST_PLUGINS_PREBUILT: "1"
+        run: cargo nextest run --workspace --locked --no-fail-fast --failure-output immediate-final
+
+      # nextest doesn't run doc tests.
+      - name: Doc tests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --doc --locked --no-fail-fast
 
   web:
     name: Web build and tests

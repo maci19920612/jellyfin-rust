@@ -26,7 +26,7 @@ fn plugin_dir(root: &Path) -> (PathBuf, PathBuf) {
     let dir = root.join("plugin");
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("jf-test-plugin");
-    std::fs::copy(env!("CARGO_BIN_EXE_jf-test-plugin"), &entry).unwrap();
+    std::fs::copy(jf_plugins::test_support::test_plugin_path(), &entry).unwrap();
     (dir, entry)
 }
 

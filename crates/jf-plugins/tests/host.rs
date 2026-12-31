@@ -50,7 +50,7 @@ async fn setup(name: &str, settings: Value) -> (Db, PathBuf) {
     let dir = root.join("plugins").join("test");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plugin.json"), manifest()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_jf-test-plugin"), dir.join("jf-test-plugin")).unwrap();
+    std::fs::copy(jf_plugins::test_support::test_plugin_path(), dir.join("jf-test-plugin")).unwrap();
     let db = jf_db::connect_in_memory().await.unwrap();
     let found = jf_plugins::discover(None, &root.join("plugins"));
     assert!(found[0].problems.is_empty(), "{:?}", found[0].problems);
