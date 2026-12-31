@@ -77,3 +77,5 @@ awk -v tag="$SCRIPT_TAG" '{
     }
 }' "$TMP_HTML" > "$INDEX"
 rm -f "$TMP_HTML"
+
+sh "$(dirname "$0")/stamp-build-info.sh" "$INDEX"

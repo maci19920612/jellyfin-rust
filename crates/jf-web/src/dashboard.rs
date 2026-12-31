@@ -8,13 +8,12 @@ use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 use crate::api;
+use crate::build_info::web_build_commit;
 use crate::icons;
 use crate::models::*;
 use crate::router::Route;
 
 const WEB_VERSION: &str = env!("CARGO_PKG_VERSION");
-const WEB_BUILD_COMMIT: &str = env!("JF_BUILD_COMMIT");
-const WEB_BUILD_DIRTY: bool = matches!(env!("JF_BUILD_DIRTY").as_bytes(), b"true");
 
 fn format_build_commit(commit: &str, dirty: bool) -> String {
     let c = commit.trim();
@@ -1277,7 +1276,8 @@ fn render_overview(
         &system_info.build_commit,
         system_info.build_dirty,
     );
-    let web_ver = format_version_with_commit(WEB_VERSION, WEB_BUILD_COMMIT, WEB_BUILD_DIRTY);
+    // The page's commit carries its own "-dirty" suffix.
+    let web_ver = format_version_with_commit(WEB_VERSION, &web_build_commit(), false);
     let path_rows: &[(&str, &str)] = &[
         ("Cache", "CacheFolder"),
         ("Image Cache", "ImageCacheFolder"),
@@ -4216,7 +4216,11 @@ mod tests {
             format_version_with_commit("12.4.0", "", false),
             "12.4.0 (unknown)"
         );
-        assert!(!WEB_BUILD_COMMIT.trim().is_empty());
+        // As the page's meta tag gives it.
+        assert_eq!(
+            format_version_with_commit("12.4.0", "0a77f56-dirty", false),
+            "12.4.0 (0a77f56-dirty)"
+        );
     }
 
     #[test]

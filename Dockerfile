@@ -22,11 +22,11 @@ RUN rustup target add wasm32-unknown-unknown \
     && trunk --version
 
 COPY crates/jf-web/ ./
+RUN trunk build --release
+# Stamped after the build, so that a new commit doesn't rebuild the WASM.
 ARG JF_BUILD_COMMIT=unknown
 ARG JF_BUILD_DIRTY=false
-ENV JF_BUILD_COMMIT=${JF_BUILD_COMMIT} \
-    JF_BUILD_DIRTY=${JF_BUILD_DIRTY}
-RUN trunk build --release
+RUN sh stamp-build-info.sh dist/index.html
 
 # ---------------------------------------------------------------------------
 # Stage 2: The Rust workspace and FFmpeg 7 headers, shared by the server and plugin builds
@@ -60,8 +60,6 @@ FROM rust-builder AS server-builder
 
 ARG JF_BUILD_COMMIT=unknown
 ARG JF_BUILD_DIRTY=false
-ENV JF_BUILD_COMMIT=${JF_BUILD_COMMIT} \
-    JF_BUILD_DIRTY=${JF_BUILD_DIRTY}
 RUN cargo build --release --bin jf-server
 
 # ---------------------------------------------------------------------------
