@@ -130,7 +130,10 @@ impl TranscodeManager {
         let index = if params.max_height.is_some() || params.force_video_transcode {
             KeyframeIndex::default()
         } else {
-            read_keyframe_index(input_path, params).await?
+            read_keyframe_index(input_path, params).await.unwrap_or_else(|e| {
+                warn!(session = play_session_id, error = %e, "could not read the keyframes of a video; encoding it");
+                KeyframeIndex::default()
+            })
         };
         let at_keyframes = index
             .copies_video
@@ -802,5 +805,20 @@ mod tests {
         let made = crate::transcode::whole::tests::read(&f.mgr.base_dir.join("s1"), 5);
         assert!(made.starts_with_keyframe);
         assert_eq!(made.video.len(), 100, "a picture for all of its 4 s");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_index_that_cannot_be_read_does_not_refuse_the_stream() {
+        let mut f = Fixture::new("whole-no-index", TranscodeLimits::default());
+        let clip = std::mem::replace(&mut f.clip, f.dir.join("away.mkv"));
+        let timeline = f.open("s1", 0.0).await.expect("the playlist").expect("a timeline");
+        assert_eq!(timeline.segment_count(), LAST + 1);
+        let encodes = f.mgr.sessions.lock().await["s1"].whole.as_ref().unwrap().params.force_video_transcode;
+        assert!(encodes, "nobody knows where copied video could be cut");
+        // The storage is back. The first job may have failed on it: the player starts over then.
+        std::fs::rename(clip, &f.clip).unwrap();
+        f.mgr.stop_session("s1").await;
+        f.open("s1", 0.0).await.unwrap();
+        f.fetch("s1", 0).await;
     }
 }
