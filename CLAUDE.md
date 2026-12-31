@@ -28,7 +28,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ./start.sh                                    # trunk build + release jf-server, serves on :8096 (see --help)
 ./start.sh --debug                            # debug jf-server, which also serves Swagger UI at /swagger
 cargo test -p jf-library --lib rescans_        # unit tests of one crate, filtered by name
-cargo test -p jf-api --test delete_media      # one integration test file (crates/jf-api/tests/*.rs)
+cargo test -p jf-api --test integration delete_media::   # one area of the integration tests (crates/jf-api/tests/integration/)
 cargo clippy --workspace --all-targets -- -D warnings
 cd crates/jf-web && cargo test --locked && trunk build --release   # web client: tests, then dist/
 ./build-release.sh [--plugin tvdb]            # Docker image bundle in release-v<version>/
@@ -70,7 +70,7 @@ A Jellyfin-compatible server: the REST and WebSocket API follows upstream Jellyf
   - A playback moves between devices with `src/playback_transfer.rs` (the home page's offer, and the takeover: `Pause`, wait for the report it brings, `Stop`), `src/remote_commands.rs` (the player's WebSocket, open while it plays and for 15 minutes of a pause) and `src/playback_reports.rs` with `src/player/reporter.rs` (the player's reports, also as the page is left). All browsers have the same device id, and the tabs of one browser share a session: tell sessions apart by their id, the own one by the `X-Own-Session-Id` header of `GET /Sessions`, or the `OwnSessionId` of a `Sessions` message. The home page gets the sessions pushed on a socket of its own (`src/server_socket.rs`) while it can be seen, and polls only while nothing comes on it (`Source`). A takeover stops the other player with `Stop?takenOver=true`; a player that is stopped so shows who took over (`src/taken_over.rs`, over the page it returns to).
   - Logic is kept in pure helper functions with `#[test]`s next to them, since the WASM UI itself has no test harness. Styles are in `styles.css`.
 - **Tests:**
-  - `crates/jf-api/tests/common` provides `TestHarness`: a full `AppState` and router on a temporary data folder, with `complete_setup_and_login()` and `json_req()`. Integration tests drive the HTTP API through it.
+  - `crates/jf-api/tests/integration/common` provides `TestHarness`: a full `AppState` and router on a temporary data folder, with `complete_setup_and_login()` and `json_req()`. Integration tests drive the HTTP API through it. They are modules of one binary: a new file goes into `tests/integration/` and is listed in its `main.rs` (likewise in `jf-plugins` and the TheTVDB plugin). A test that changes process-wide state, such as the environment, has to run itself in a process of its own (`artwork_providers.rs`).
   - Scanner tests in `jf-library` use `connect_in_memory()` and temporary folders.
 
 ## Known gaps
