@@ -1,5 +1,12 @@
 # syntax=docker/dockerfile:1.7
 
+# The cargo builds below keep the crate downloads and their target/ folders in BuildKit cache
+# mounts, so a source change reuses the compiled dependencies. `docker builder prune` empties
+# them. Cargo only compares file times, and COPY keeps the times of the build context: a checkout
+# older than the cached build would look unchanged. So each build first touches the sources, and
+# the workspace's own crates are always compiled again.
+# What is built is copied to /out, because a cache mount is not part of the image.
+
 # ---------------------------------------------------------------------------
 # Stage 1: Build the pure-Rust WebAssembly frontend (crates/jf-web)
 # Runs natively on BUILDPLATFORM since WASM output is architecture-independent.
@@ -22,7 +29,14 @@ RUN rustup target add wasm32-unknown-unknown \
     && trunk --version
 
 COPY crates/jf-web/ ./
-RUN trunk build --release
+# The web client is built on the build machine whatever the image is for, so its caches are
+# keyed by BUILDARCH.
+RUN --mount=type=cache,id=jf-web-cargo-registry-${BUILDARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=jf-web-cargo-git-${BUILDARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=jf-web-target-${BUILDARCH},target=/app/crates/jf-web/target,sharing=locked \
+    --mount=type=cache,id=jf-web-trunk-${BUILDARCH},target=/root/.cache/trunk,sharing=locked \
+    find . -path ./target -prune -o -type f -exec touch {} + \
+    && trunk build --release
 # Stamped after the build, so that a new commit doesn't rebuild the WASM.
 ARG JF_BUILD_COMMIT=unknown
 ARG JF_BUILD_DIRTY=false
@@ -58,9 +72,19 @@ COPY plugins ./plugins
 # ---------------------------------------------------------------------------
 FROM rust-builder AS server-builder
 
+ARG TARGETARCH
+ARG TARGETVARIANT
 ARG JF_BUILD_COMMIT=unknown
 ARG JF_BUILD_DIRTY=false
-RUN cargo build --release --bin jf-server
+# The server and the plugin build share their caches: same Cargo.lock, mostly the same
+# dependencies. Each target architecture has its own. Their ids differ from the web client's,
+# so that the two builds of one image don't wait for each other.
+RUN --mount=type=cache,id=jf-cargo-registry-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=jf-cargo-git-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=jf-target-${TARGETARCH}${TARGETVARIANT},target=/app/target,sharing=locked \
+    find Cargo.toml Cargo.lock migrations crates plugins -type f -exec touch {} + \
+    && cargo build --release --bin jf-server \
+    && mkdir /out && cp target/release/jf-server /out/
 
 # ---------------------------------------------------------------------------
 # Optional: the TheTVDB plugin as a folder to copy into appData/plugins. The image ships no
@@ -70,11 +94,18 @@ RUN cargo build --release --bin jf-server
 # ---------------------------------------------------------------------------
 FROM rust-builder AS plugin-tvdb-builder
 
-RUN cargo build --release -p jellyfin-rust-plugin-tvdb
+ARG TARGETARCH
+ARG TARGETVARIANT
+RUN --mount=type=cache,id=jf-cargo-registry-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=jf-cargo-git-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=jf-target-${TARGETARCH}${TARGETVARIANT},target=/app/target,sharing=locked \
+    find Cargo.toml Cargo.lock migrations crates plugins -type f -exec touch {} + \
+    && cargo build --release -p jellyfin-rust-plugin-tvdb \
+    && mkdir /out && cp target/release/jellyfin-rust-plugin-tvdb /out/
 
 FROM scratch AS plugin-tvdb
 
-COPY --from=plugin-tvdb-builder /app/target/release/jellyfin-rust-plugin-tvdb /tvdb/
+COPY --from=plugin-tvdb-builder /out/jellyfin-rust-plugin-tvdb /tvdb/
 COPY plugins/tvdb/plugin.json plugins/tvdb/LICENSE /tvdb/
 
 # ---------------------------------------------------------------------------
@@ -109,7 +140,7 @@ RUN groupadd --gid 1000 jellyfin \
     && mkdir -p /config /media /usr/share/jellyfin-web \
     && chown -R jellyfin:jellyfin /config /usr/share/jellyfin-web
 
-COPY --from=server-builder /app/target/release/jf-server /usr/local/bin/jf-server
+COPY --from=server-builder /out/jf-server /usr/local/bin/jf-server
 COPY --from=web-builder /app/crates/jf-web/dist /usr/share/jellyfin-web
 
 ENV JF_HOST=0.0.0.0 \
