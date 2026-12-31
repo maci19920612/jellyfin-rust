@@ -368,6 +368,11 @@ impl TranscodeManager {
     }
 }
 
+/// Whether a job that starts at `segment` soon makes `position` too.
+fn near(segment: u64, position: u64) -> bool {
+    (segment..=segment.saturating_add(WORTH_WAITING_FOR)).contains(&position)
+}
+
 /// Everything a job that was just entered in its session needs to start.
 struct NewRun {
     input: PathBuf,
@@ -411,8 +416,9 @@ impl ActiveTranscode {
             () if ready => Step::Ready(path),
             () if made_soon => Step::Wait,
             // The player has asked for another part since, and gave this request up: a job for it
-            // would take the player's away.
-            () if whole.position != index => return Err(TranscodeError::Superseded),
+            // would take the player's away. Not if that part comes right after: it asks for a few
+            // at once, and a job that starts here makes them all.
+            () if !near(index, whole.position) => return Err(TranscodeError::Superseded),
             () => Step::Start(whole.runs),
         }))
     }
@@ -820,5 +826,28 @@ mod tests {
         f.mgr.stop_session("s1").await;
         f.open("s1", 0.0).await.unwrap();
         f.fetch("s1", 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_just_behind_the_latest_gets_its_segment() {
+        let f = Fixture::new("whole-parallel", TranscodeLimits::default());
+        f.open("s1", 0.0).await.unwrap();
+        let ask = async |index, first_time| {
+            let mut sessions = f.mgr.sessions.lock().await;
+            sessions.get_mut("s1").unwrap().want_segment(index, first_time)
+        };
+        // After a seek the player asks for two at once, and the job starts at the second one.
+        let Ok(Some(Step::Start(runs))) = ask(15, true).await else { panic!("no start") };
+        assert!(matches!(ask(16, true).await, Ok(Some(Step::Start(_)))));
+        assert!(f.mgr.start_run("s1", &f.clip, 16, runs).await.unwrap());
+        let Ok(Some(Step::Start(runs))) = ask(15, false).await else { panic!("given up") };
+        assert!(f.mgr.start_run("s1", &f.clip, 15, runs).await.unwrap());
+        // That takes nothing from the second one.
+        assert!(matches!(ask(16, false).await, Ok(Some(Step::Wait | Step::Ready(_)))));
+        for index in (3..LAST).rev().step_by(5) {
+            let (first, second) = tokio::join!(f.segment("s1", index), f.segment("s1", index + 1));
+            assert!(matches!(first, Ok(Some(_))), "{index}: {first:?}");
+            assert!(matches!(second, Ok(Some(_))), "{index} + 1: {second:?}");
+        }
     }
 }
