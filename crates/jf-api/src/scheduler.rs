@@ -258,6 +258,8 @@ fn daily_hour(trigger: &TaskTriggerDto) -> Option<u32> {
 ///
 /// Returns `None` if the task is currently running or has no active triggers.
 /// Overdue tasks are clamped to `startup_at + startup_grace` so server boot stays responsive.
+/// A `startup_at` or a last start later than `now` (the clock was set back) is ignored, as it
+/// would put the task off until the clock got there again.
 pub fn compute_next_run_utc(
     task: &TaskInfoDto,
     clock: &dyn Clock,
@@ -272,10 +274,12 @@ pub fn compute_next_run_utc(
         .last_execution_result
         .as_ref()
         .and_then(|r| DateTime::parse_from_rfc3339(&r.start_time_utc).ok())
-        .map(|dt| dt.with_timezone(&Utc));
+        .map(|dt| dt.with_timezone(&Utc))
+        .filter(|last| *last <= now);
 
-    let earliest_auto =
-        startup_at + chrono::Duration::from_std(startup_grace).unwrap_or(chrono::Duration::zero());
+    let startup_at = (startup_at <= now).then_some(startup_at);
+    let grace = chrono::Duration::from_std(startup_grace).unwrap_or(chrono::Duration::zero());
+    let earliest_auto = startup_at.map(|startup| startup + grace);
 
     let mut best: Option<DateTime<Utc>> = None;
     for trigger in &task.triggers {
@@ -283,7 +287,7 @@ pub fn compute_next_run_utc(
             match last_start {
                 Some(last) => last + interval,
                 // Never run before: due as soon as the startup grace delay elapses.
-                None => startup_at,
+                None => startup_at.unwrap_or(now),
             }
         } else if let Some(hour) = daily_hour(trigger) {
             match last_start {
@@ -298,13 +302,17 @@ pub fn compute_next_run_utc(
                 }
                 // Never run before: anchor to the first occurrence after startup so waking at or
                 // slightly after that exact slot fires it instead of skipping a whole day.
-                None => clock.next_daily_utc(startup_at, hour),
+                // With no usable startup time there is nothing to anchor to: due now.
+                None => match startup_at {
+                    Some(startup) => clock.next_daily_utc(startup, hour),
+                    None => clock.prev_or_eq_daily_utc(now, hour),
+                },
             }
         } else {
             continue;
         };
 
-        let effective = raw_due.max(earliest_auto);
+        let effective = earliest_auto.map_or(raw_due, |earliest| raw_due.max(earliest));
         best = Some(match best {
             Some(prev) => prev.min(effective),
             None => effective,
@@ -395,8 +403,9 @@ impl TaskScheduler {
     /// Evaluates every task once, starting due tasks when allowed, and returns when to wake next.
     pub async fn tick(&self) -> TickOutcome {
         self.runner.sync_plugin_tasks().await;
-        let now = self.clock.now_utc();
         let all_tasks = self.tasks.list_raw().await;
+        // Read after the tasks, so that none of their runs looks like one from the future.
+        let now = self.clock.now_utc();
 
         let mut heavy_running = all_tasks
             .iter()

@@ -227,8 +227,8 @@ impl TaskManager {
     }
 
     pub async fn list(&self) -> Vec<TaskInfoDto> {
-        let now = self.clock.now_utc();
         let mut list = self.list_raw().await;
+        let now = self.clock.now_utc();
         for t in &mut list {
             self.populate_next_run(t, now);
         }
@@ -236,8 +236,8 @@ impl TaskManager {
     }
 
     pub async fn get(&self, id: &str) -> Option<TaskInfoDto> {
-        let now = self.clock.now_utc();
         let mut task = self.tasks.read().await.get(id).cloned()?;
+        let now = self.clock.now_utc();
         self.populate_next_run(&mut task, now);
         Some(task)
     }

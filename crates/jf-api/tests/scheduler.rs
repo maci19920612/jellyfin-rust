@@ -857,3 +857,55 @@ async fn segment_step_after_a_scan_does_not_move_the_full_run() {
     let stored = h.state.db.get_scheduled_task_run(SEGMENTS).await.unwrap().unwrap();
     assert_eq!(stored.start_time_utc, start.to_rfc3339());
 }
+
+#[tokio::test]
+async fn a_last_start_in_the_future_is_ignored() {
+    let start = utc(2026, 12, 30, 10, 0, 0);
+    let (clock, tasks, runner, scheduler) = setup_scheduler(
+        None,
+        start,
+        FixedOffset::east_opt(0).unwrap(),
+        Duration::from_secs(60),
+    );
+    // Stored while the clock was a month ahead.
+    let ahead = utc(2027, 1, 30, 10, 0, 0).to_rfc3339();
+    for id in ["RefreshLibrary", trickplay::TASK_ID] {
+        tasks.mark_finished(id, ahead.clone(), None).await;
+    }
+
+    // As never run: the interval task after the grace delay, the daily one at its next slot.
+    let next = |id: &'static str| {
+        let tasks = tasks.clone();
+        async move { tasks.get(id).await.unwrap().next_run_time_utc.unwrap() }
+    };
+    assert_eq!(next("RefreshLibrary").await, (start + chrono::Duration::seconds(60)).to_rfc3339());
+    assert_eq!(next(trickplay::TASK_ID).await, utc(2026, 12, 31, 3, 0, 0).to_rfc3339());
+
+    clock.advance(Duration::from_secs(60));
+    scheduler.tick().await;
+    assert!(runner.started_ids().contains(&"RefreshLibrary".to_string()));
+}
+
+#[tokio::test]
+async fn a_startup_time_in_the_future_is_ignored() {
+    let now = utc(2026, 12, 30, 10, 0, 0);
+    let clock = FakeClock::utc(now);
+    let startup = utc(2027, 1, 30, 10, 0, 0);
+    let grace = Duration::from_secs(60);
+    let next = |task: &jf_api::tasks::TaskInfoDto| {
+        compute_next_run_utc(task, &clock, now, startup, grace).unwrap()
+    };
+
+    // Never run: both are due, not put off until after the startup time.
+    let tasks = TaskManager::new().with_clock(Arc::new(clock.clone()));
+    let interval = tasks.get("RefreshLibrary").await.unwrap();
+    assert_eq!(next(&interval), now);
+    let daily = trickplay::task_info();
+    assert_eq!(next(&daily), utc(2026, 12, 30, 3, 0, 0));
+
+    // Run an hour ago: the interval counts from that run.
+    let last = now - chrono::Duration::hours(1);
+    tasks.mark_finished("RefreshLibrary", last.to_rfc3339(), None).await;
+    let interval = tasks.get("RefreshLibrary").await.unwrap();
+    assert_eq!(next(&interval), last + chrono::Duration::hours(12));
+}
