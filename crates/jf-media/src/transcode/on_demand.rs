@@ -659,6 +659,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_whose_player_never_comes_back_is_forgotten() {
+        let f = Fixture::new("whole-forget", TranscodeLimits::default());
+        f.open("rests", 0.0).await.unwrap();
+        f.mgr.reap_idle_sessions(Duration::ZERO).await;
+        f.open("plays", 0.0).await.unwrap();
+        let mut sessions = f.mgr.sessions.lock().await;
+        reaper::forget_resting(&mut sessions, Instant::now());
+        assert_eq!(sessions.len(), 2);
+        let much_later = Instant::now() + reaper::REST_FOR + Duration::from_secs(1);
+        reaper::forget_resting(&mut sessions, much_later);
+        assert_eq!(sessions.keys().collect::<Vec<_>>(), ["plays"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_idle_session_gives_its_slot_to_a_new_one_and_goes_on_later() {
         let limits = TranscodeLimits {
             per_user: 1,

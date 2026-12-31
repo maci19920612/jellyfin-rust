@@ -30,7 +30,7 @@ const DELETING_GRACE: Duration = Duration::from_secs(60);
 
 /// How long a stopped session that streams a whole item may go on after its last request: as long
 /// as the tokens in its playlist.
-const REST_FOR: Duration = Duration::from_secs(21_600);
+pub(super) const REST_FOR: Duration = Duration::from_secs(21_600);
 /// The most such sessions that are kept; the ones that rest longest go first.
 const MAX_RESTING: usize = 200;
 
@@ -171,7 +171,7 @@ async fn reap_idle(sessions: &SessionTable, max_idle: Duration) -> usize {
 }
 
 /// Forgets sessions that have rested for [`REST_FOR`], and the oldest beyond [`MAX_RESTING`].
-fn forget_resting(sessions: &mut HashMap<String, ActiveTranscode>, now: Instant) {
+pub(super) fn forget_resting(sessions: &mut HashMap<String, ActiveTranscode>, now: Instant) {
     let mut resting: Vec<(Duration, String)> = sessions
         .iter()
         .filter(|(_, a)| a.rests())
