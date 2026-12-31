@@ -54,6 +54,8 @@ A full Rust port of the [Jellyfin Media Server](https://github.com/jellyfin/jell
 docker compose up -d --build
 ```
 
+The image has no `.git`, so to see the commit in the dashboard give it to the build: `JF_BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build` (add `JF_BUILD_DIRTY=true` for uncommitted changes).
+
 Customize host ports and volume paths via environment variables:
 
 ```bash
