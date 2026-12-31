@@ -63,10 +63,15 @@ jobs:
           restore-keys: server-${{ steps.rust.outputs.version }}-
 
       - name: Build
+        env:
+          # Dropping .cargo/config.toml modifies the checkout; keep CI builds marked clean.
+          JF_BUILD_DIRTY: "false"
         run: cargo build --workspace --all-targets --locked
 
       # --no-fail-fast runs every test binary, so one run lists all the failures.
       - name: Test
+        env:
+          JF_BUILD_DIRTY: "false"
         run: cargo test --workspace --locked --no-fail-fast
 
   web:

@@ -8,9 +8,28 @@ use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 use crate::api;
+use crate::build_info::web_build_commit;
 use crate::icons;
 use crate::models::*;
 use crate::router::Route;
+
+const WEB_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn format_build_commit(commit: &str, dirty: bool) -> String {
+    let c = commit.trim();
+    let base = if c.is_empty() { "unknown" } else { c };
+    if dirty {
+        format!("{base}-dirty")
+    } else {
+        base.to_string()
+    }
+}
+
+fn format_version_with_commit(version: &str, commit: &str, dirty: bool) -> String {
+    let v = version.trim();
+    let c = format_build_commit(commit, dirty);
+    format!("{v} ({c})")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -669,6 +688,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     let api_keys = use_state(Vec::<Value>::new);
     let tasks = use_state(Vec::<Value>::new);
     let storage = use_state(|| json!({}));
+    let system_info = use_state(SystemInfo::default);
     let counts = use_state(CountsState::default);
     let general = use_state(|| ServerGeneralState {
         server_name: props.server_info.server_name.clone(),
@@ -722,6 +742,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
         let api_keys = api_keys.clone();
         let tasks = tasks.clone();
         let storage = storage.clone();
+        let system_info = system_info.clone();
         let counts = counts.clone();
         let general = general.clone();
         let branding = branding.clone();
@@ -777,6 +798,11 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                     api::get_json::<Value>("/System/Info/Storage", Some(&auth.token)).await
                 {
                     storage.set(st);
+                }
+                if let Ok(si) =
+                    api::get_json::<SystemInfo>("/System/Info", Some(&auth.token)).await
+                {
+                    system_info.set(si);
                 }
                 if let Ok(c) = api::get_json::<Value>("/Items/Counts", Some(&auth.token)).await {
                     counts.set(CountsState {
@@ -1121,6 +1147,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                         "dashboard" => render_overview(
                             &server_display_name,
                             &props.server_info.version,
+                            &system_info,
                             &counts,
                             &sessions,
                             &activity,
@@ -1208,6 +1235,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                         _ => render_overview(
                             &server_display_name,
                             &props.server_info.version,
+                            &system_info,
                             &counts,
                             &sessions,
                             &activity,
@@ -1229,6 +1257,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
 fn render_overview(
     server_name: &str,
     version: &str,
+    system_info: &SystemInfo,
     counts: &CountsState,
     sessions: &[Value],
     activity: &[Value],
@@ -1238,6 +1267,17 @@ fn render_overview(
     on_shutdown: &Callback<MouseEvent>,
     switch_tab: &Callback<&'static str>,
 ) -> Html {
+    let server_ver = format_version_with_commit(
+        if system_info.version.trim().is_empty() {
+            version
+        } else {
+            &system_info.version
+        },
+        &system_info.build_commit,
+        system_info.build_dirty,
+    );
+    // The page's commit carries its own "-dirty" suffix.
+    let web_ver = format_version_with_commit(WEB_VERSION, &web_build_commit(), false);
     let path_rows: &[(&str, &str)] = &[
         ("Cache", "CacheFolder"),
         ("Image Cache", "ImageCacheFolder"),
@@ -1259,8 +1299,8 @@ fn render_overview(
                 </div>
                 <div class="jf-admin-card jf-server-info-card">
                     <div class="jf-kv-row"><span>{"Server name"}</span><span>{server_name}</span></div>
-                    <div class="jf-kv-row"><span>{"Server version"}</span><span>{version}</span></div>
-                    <div class="jf-kv-row"><span>{"Web version"}</span><span>{version}</span></div>
+                    <div class="jf-kv-row"><span>{"Server version"}</span><span>{server_ver}</span></div>
+                    <div class="jf-kv-row"><span>{"Web version"}</span><span>{web_ver}</span></div>
                     <div class="jf-kv-row"><span>{"Build version"}</span><span>{version}</span></div>
                 </div>
 
@@ -4153,5 +4193,53 @@ mod tests {
         assert_eq!(partial.min_resume_pct, 10);
         assert_eq!(partial.max_resume_pct, 90);
         assert_eq!(partial.ffmpeg_path, "Native libav (embedded)");
+    }
+
+    #[test]
+    fn format_build_commit_and_version_labels() {
+        assert_eq!(format_build_commit("0a77f56", false), "0a77f56");
+        assert_eq!(format_build_commit("0a77f56", true), "0a77f56-dirty");
+        assert_eq!(format_build_commit("unknown", false), "unknown");
+        assert_eq!(format_build_commit("", false), "unknown");
+        assert_eq!(format_build_commit("   ", false), "unknown");
+        assert_eq!(format_build_commit(" abc1234 ", true), "abc1234-dirty");
+
+        assert_eq!(
+            format_version_with_commit("12.4.0", "0a77f56", false),
+            "12.4.0 (0a77f56)"
+        );
+        assert_eq!(
+            format_version_with_commit("12.4.0", "0a77f56", true),
+            "12.4.0 (0a77f56-dirty)"
+        );
+        assert_eq!(
+            format_version_with_commit("12.4.0", "", false),
+            "12.4.0 (unknown)"
+        );
+        // As the page's meta tag gives it.
+        assert_eq!(
+            format_version_with_commit("12.4.0", "0a77f56-dirty", false),
+            "12.4.0 (0a77f56-dirty)"
+        );
+    }
+
+    #[test]
+    fn system_info_deserializes_with_and_without_build_commit() {
+        let full: SystemInfo = serde_json::from_str(
+            r#"{"Version":"12.4.0","BuildCommit":"0a77f56","BuildDirty":true}"#,
+        )
+        .unwrap();
+        assert_eq!(full.version, "12.4.0");
+        assert_eq!(full.build_commit, "0a77f56");
+        assert!(full.build_dirty);
+
+        let legacy: SystemInfo = serde_json::from_str(r#"{"Version":"12.4.0"}"#).unwrap();
+        assert_eq!(legacy.version, "12.4.0");
+        assert_eq!(legacy.build_commit, "");
+        assert!(!legacy.build_dirty);
+        assert_eq!(
+            format_version_with_commit(&legacy.version, &legacy.build_commit, legacy.build_dirty),
+            "12.4.0 (unknown)"
+        );
     }
 }

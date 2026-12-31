@@ -1,3 +1,4 @@
+mod build_info;
 mod config;
 
 use std::net::SocketAddr;
@@ -189,7 +190,8 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_trusted_proxies(cfg.parsed_trusted_proxies()?)
     .with_transcode_limits(cfg.transcode_limits())
     .with_setup_token(setup_token)
-    .with_stream_token_secret(stream_token_secret);
+    .with_stream_token_secret(stream_token_secret)
+    .with_build_info(build_info::COMMIT, build_info::DIRTY);
 
     // Stops idle HLS sessions and keeps the transcode directory under its cap until exit.
     state.transcode.spawn_background_reaper();
@@ -247,6 +249,9 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
     info!(
         %addr,
         server_id = %server_id,
+        version = %state.server_version,
+        commit = %build_info::format_commit(&state.build_commit, state.build_dirty),
+        dirty = state.build_dirty,
         hwaccel = %hwaccel,
         data_dir = %cfg.data_dir.display(),
         media_dir = %cfg.media_dir.display(),

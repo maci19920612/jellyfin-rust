@@ -17,6 +17,17 @@ pub struct PublicSystemInfo {
     pub setup_token_required: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+pub struct SystemInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub build_commit: String,
+    #[serde(default)]
+    pub build_dirty: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct UserPolicy {

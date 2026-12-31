@@ -25,6 +25,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub media_dir: PathBuf,
     pub server_version: String,
+    pub build_commit: String,
+    pub build_dirty: bool,
     pub transcode: TranscodeManager,
     pub ws_hub: WsHub,
     pub tasks: TaskManager,
@@ -90,6 +92,8 @@ impl AppState {
             data_dir,
             media_dir: PathBuf::from("/"),
             server_version: "12.4.0".to_string(),
+            build_commit: "unknown".to_string(),
+            build_dirty: false,
             transcode: TranscodeManager::new(transcode_dir, hwaccel),
             ws_hub: WsHub::new(),
             tasks: TaskManager::new(),
@@ -141,6 +145,13 @@ impl AppState {
 
     pub fn with_plugins(mut self, plugins: jf_plugins::PluginHost) -> Self {
         self.plugins = plugins;
+        self
+    }
+
+    /// The git commit the server binary was built from, as `GET /System/Info` reports it.
+    pub fn with_build_info(mut self, commit: impl Into<String>, dirty: bool) -> Self {
+        self.build_commit = commit.into();
+        self.build_dirty = dirty;
         self
     }
 
