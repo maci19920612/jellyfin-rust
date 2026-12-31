@@ -272,7 +272,7 @@ async fn library_scan_metadata_thumbnails_subtitles_and_native_transcode_e2e() {
     assert_eq!(st, StatusCode::NO_CONTENT);
 
     // Run scanner synchronously for deterministic test assertions
-    let summary = jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+    let summary = jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir, jf_library::ScanKind::Manual)
         .await
         .unwrap();
     assert_eq!(summary.libraries_scanned, 1);

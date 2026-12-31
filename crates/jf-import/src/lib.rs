@@ -75,7 +75,7 @@ pub async fn run_import(db: &Db, opts: &ImportOptions) -> anyhow::Result<ImportR
     for id in &libraries.changed {
         if let Some(lib) = db.get_library_by_id(id).await? {
             tracing::info!(library = %lib.name, "scanning");
-            jf_library::scan_library(db, &lib, &opts.media_dir).await?;
+            jf_library::scan_library(db, &lib, &opts.media_dir, jf_library::ScanKind::Manual).await?;
         }
     }
     let items = items::read_items(&src.up, &src.mapper).await?;

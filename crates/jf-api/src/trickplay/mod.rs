@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use jf_db::{ItemQuery, ItemRow, TrickplayInfoRow};
 use jf_media::trickplay::{capped_width, generate_trickplay, sheet_dir_name, TrickplayParams};
 use tokio_util::sync::CancellationToken;
@@ -650,16 +650,6 @@ pub fn until_next_run(now: NaiveDateTime, hour: u32) -> Duration {
     (next - now).to_std().unwrap_or(Duration::from_secs(3600))
 }
 
-/// Runs the task every day at [`DAILY_HOUR`] local time, as upstream's default trigger does.
-pub fn spawn_daily_task(state: AppState) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(until_next_run(Local::now().naive_local(), DAILY_HOUR)).await;
-            state.run_scheduled_task(TASK_ID);
-        }
-    });
-}
-
 /// The task as `/ScheduledTasks` lists it.
 pub fn task_info() -> TaskInfoDto {
     TaskInfoDto {
@@ -668,11 +658,16 @@ pub fn task_info() -> TaskInfoDto {
         current_progress_percentage: None,
         id: TASK_ID.to_string(),
         last_execution_result: None,
-        triggers: vec![TaskTriggerDto { trigger_type: "DailyTrigger".to_string(), interval_ticks: None }],
+        triggers: vec![TaskTriggerDto {
+            trigger_type: "DailyTrigger".to_string(),
+            interval_ticks: None,
+            time_of_day_ticks: Some(i64::from(DAILY_HOUR) * crate::scheduler::TICKS_PER_HOUR),
+        }],
         description: "Creates trickplay images for videos in enabled libraries.".to_string(),
         category: "Library".to_string(),
         is_hidden: false,
         key: TASK_ID.to_string(),
+        next_run_time_utc: None,
     }
 }
 

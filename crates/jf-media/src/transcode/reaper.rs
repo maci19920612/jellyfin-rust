@@ -20,6 +20,10 @@ use crate::limits::TranscodeLimits;
 /// directory is over its cap: a minute of video at 4 s segments.
 const KEEP_BEHIND_CLIENT: u64 = 15;
 
+/// Minimum age of a `.deleting-*` directory before [`TranscodeManager::cleanup_orphans`] removes
+/// it, so an in-progress background delete isn't raced.
+const DELETING_GRACE: Duration = Duration::from_secs(60);
+
 impl TranscodeManager {
     /// Starts the task that, every `reap_interval`, stops HLS sessions idle for longer than
     /// `idle_timeout` and then enforces `max_dir_bytes`. It holds only a weak reference to the
@@ -56,6 +60,80 @@ impl TranscodeManager {
     /// directories it deleted.
     pub async fn enforce_dir_cap(&self) -> usize {
         enforce_cap(&self.sessions, &self.base_dir, &self.limits).await
+    }
+
+    /// Removes orphaned directories and stray files from the transcode directory that belong to
+    /// no active HLS session, without interrupting any running session.
+    ///
+    /// Unlike [`Self::spawn_background_reaper`], which only deletes orphans once total disk usage
+    /// exceeds `max_dir_bytes`, this removes stale leftovers (such as directories from a crashed
+    /// server or interrupted `.deleting-*` folders older than [`DELETING_GRACE`]) unconditionally.
+    pub async fn cleanup_orphans(&self) -> usize {
+        self.cleanup_orphans_with_grace(DELETING_GRACE).await
+    }
+
+    async fn cleanup_orphans_with_grace(&self, deleting_grace: Duration) -> usize {
+        let root = self.base_dir.clone();
+        let (doomed_dirs, doomed_files) = {
+            let sessions = self.sessions.lock().await;
+            let Ok(read) = std::fs::read_dir(&root) else {
+                return 0;
+            };
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            for entry in read.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if sessions.contains_key(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if name.starts_with(".deleting-") {
+                    let is_old = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age >= deleting_grace);
+                    if !is_old {
+                        continue;
+                    }
+                    if file_type.is_dir() {
+                        dirs.push(path);
+                    } else {
+                        files.push(path);
+                    }
+                    continue;
+                }
+                if file_type.is_dir() {
+                    dirs.push(move_aside(&path));
+                } else {
+                    // Files and symlinks are removed directly without following links.
+                    files.push(path);
+                }
+            }
+            (dirs, files)
+        };
+        let count = doomed_dirs.len() + doomed_files.len();
+        delete_dirs(doomed_dirs).await;
+        if !doomed_files.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for file in doomed_files {
+                    if let Err(e) = std::fs::remove_file(&file)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        warn!(file = %file.display(), error = %e, "could not delete orphaned transcode file");
+                    }
+                }
+            })
+            .await;
+        }
+        if count > 0 {
+            info!(removed = count, "cleaned orphaned entries from transcode directory");
+        }
+        count
     }
 }
 
@@ -280,4 +358,68 @@ pub(super) fn dir_size(dir: &Path) -> u64 {
             _ => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hwaccel::HwAccel;
+    use crate::transcode::{has_transcode_headroom, ActiveTranscode};
+
+    #[tokio::test]
+    async fn cleanup_orphans_keeps_active_sessions_and_removes_stale_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "jf_transcode_orphans_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mgr = TranscodeManager::new(base.clone(), HwAccel::None);
+
+        let active_dir = base.join("active-session");
+        let orphan_dir = base.join("orphan-session");
+        let deleting_dir = base.join(".deleting-old-1234");
+        let stray_file = base.join("leftover.tmp");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::create_dir_all(&deleting_dir).unwrap();
+        std::fs::write(active_dir.join("seg_00000.ts"), b"live").unwrap();
+        std::fs::write(orphan_dir.join("seg_00000.ts"), b"stale").unwrap();
+        std::fs::write(&stray_file, b"tmp").unwrap();
+
+        mgr.sessions.lock().await.insert(
+            "active-session".into(),
+            ActiveTranscode::new(active_dir.clone(), "u1", "i1"),
+        );
+
+        // Fresh .deleting-* is spared when grace > 0.
+        let removed = mgr.cleanup_orphans_with_grace(Duration::from_secs(60)).await;
+        assert_eq!(removed, 2);
+        assert!(active_dir.exists());
+        assert!(!orphan_dir.exists());
+        assert!(!stray_file.exists());
+        assert!(deleting_dir.exists());
+
+        // Stale .deleting-* is removed once past grace.
+        let removed = mgr.cleanup_orphans_with_grace(Duration::ZERO).await;
+        assert_eq!(removed, 1);
+        assert!(!deleting_dir.exists());
+        assert!(active_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transcode_headroom_leaves_room_for_playback() {
+        assert!(has_transcode_headroom(0, 4));
+        assert!(has_transcode_headroom(2, 4));
+        assert!(!has_transcode_headroom(3, 4));
+        assert!(!has_transcode_headroom(4, 4));
+
+        assert!(has_transcode_headroom(0, 2));
+        assert!(!has_transcode_headroom(1, 2));
+
+        assert!(has_transcode_headroom(0, 1));
+        assert!(!has_transcode_headroom(1, 1));
+
+        assert!(has_transcode_headroom(0, 0));
+    }
 }

@@ -48,7 +48,7 @@ async fn fixture(name: &str, disabled: &[&str]) -> Fixture {
     off.extend_from_slice(disabled);
     let options = json!({ "DisabledMetadataFetchers": off, "DisabledImageFetchers": off });
     h.state.db.set_library_options(&library.id, &options.to_string()).await.unwrap();
-    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     Fixture { h, token, media, episode, library }
 }
 
@@ -98,7 +98,7 @@ async fn an_episode_lists_its_grabbed_frame_as_primary_image() {
     // Local artwork found by a later scan replaces the grab.
     let thumb = fx.episode.with_file_name("Show - S01E01-thumb.jpg");
     std::fs::copy(&grab, &thumb).unwrap();
-    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     let primary = fx.h.state.db.get_item_image(&id, "Primary").await.unwrap().unwrap();
     assert_eq!(Path::new(&primary.path), thumb.as_path());
     assert!(!primary.is_screen_grab());
@@ -185,7 +185,7 @@ async fn a_refresh_lists_no_grab_for_a_movie() {
         .unwrap();
     let off = json!({ "DisabledMetadataFetchers": ["TheMovieDb", "TVMaze"], "DisabledImageFetchers": ["TheMovieDb", "TVMaze"] });
     h.state.db.set_library_options(&library.id, &off.to_string()).await.unwrap();
-    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     let id = h.state.db.get_item_by_path(&movie.to_string_lossy()).await.unwrap().unwrap().id;
 
     let url = format!("/Items/{id}/Refresh?ImageRefreshMode=FullRefresh&ReplaceAllImages=true");

@@ -209,8 +209,10 @@ async fn serve(cfg: ServerConfig) -> anyhow::Result<()> {
         state.db.get_config("metadata_country").await?.unwrap_or_else(|| "US".into()),
     );
     let state = state.with_plugins(plugin_host.clone());
-    // The "Generate Trickplay Images" task, daily at 03:00 as upstream's default trigger.
-    jf_api::trickplay::spawn_daily_task(state.clone());
+    // Restore persisted last-run results before serving HTTP or starting the scheduler.
+    state.tasks.load_persisted_runs().await;
+    // Unified scheduler for all built-in and plugin scheduled tasks (including daily trickplay).
+    state.spawn_task_scheduler();
     // Video thumbnails taken before they were grabbed at 10 % of the runtime are taken again,
     // in the background; the old ones are served until then.
     {

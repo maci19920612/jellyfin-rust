@@ -11,6 +11,7 @@ pub mod media_delete;
 pub mod net;
 pub mod openapi;
 pub mod routes;
+pub mod scheduler;
 pub mod screen_grab;
 pub mod segments;
 pub mod state;
