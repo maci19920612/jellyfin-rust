@@ -348,55 +348,65 @@ impl AppState {
         self.spawn_library_scan(Some(library))
     }
 
-    fn spawn_library_scan(&self, library: Option<LibraryRow>) -> bool {
-        if self
-            .scan_in_progress
+    /// Takes the flag that keeps library scans from overlapping, or `None` while a scan runs.
+    pub fn try_begin_scan(&self) -> Option<ScanGuard> {
+        self.scan_in_progress
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+            .is_ok()
+            .then(|| ScanGuard(self.scan_in_progress.clone()))
+    }
+
+    fn spawn_library_scan(&self, library: Option<LibraryRow>) -> bool {
+        let Some(guard) = self.try_begin_scan() else {
             return false;
-        }
+        };
         let state = self.clone();
-        let flag = self.scan_in_progress.clone();
         tokio::spawn(async move {
-            let only = library.as_ref().map(|l| l.name.as_str());
-            info!(library = ?only, "starting background library scan");
-            let started = Utc::now();
-            let scanned = match &library {
-                Some(lib) => jf_library::scan_library(&state.db, lib, &state.media_dir).await,
-                None => jf_library::scan_all_libraries(&state.db, &state.media_dir).await,
-            };
-            match scanned {
-                Ok(summary) => {
-                    crate::segments::extract::spawn_after_scan(&state);
-                    let library_id = library.as_ref().map(|l| l.id.as_str());
-                    let thumbs =
-                        crate::routes::metadata::pregenerate_missing_thumbnails(&state, library_id)
-                            .await;
-                    info!(
-                        library = ?only,
-                        libraries = summary.libraries_scanned,
-                        upserted = summary.items_upserted,
-                        removed = summary.items_removed,
-                        thumbnails_generated = thumbs,
-                        "background library scan complete"
-                    );
-                    state.ws_hub.broadcast(
-                        "LibraryChanged",
-                        Some(json!({
-                            "ItemsUpdated": summary.items_upserted,
-                            "ItemsRemoved": summary.items_removed
-                        })),
-                    );
-                    // Clients hear of new items first; with ScanBehavior Blocking the scan then
-                    // waits for their trickplay sheets.
-                    crate::trickplay::after_scan(&state, started).await;
-                }
-                Err(err) => error!(error = %err, "background library scan failed"),
+            if let Err(err) = state.run_library_scan(library, guard).await {
+                error!(error = %err, "background library scan failed");
             }
-            flag.store(false, Ordering::SeqCst);
         });
         true
+    }
+
+    /// A library scan and everything that follows one, for all libraries or `library`: the
+    /// segment step, thumbnails, `LibraryChanged` and trickplay. The scan flag is held until
+    /// the end.
+    async fn run_library_scan(
+        &self,
+        library: Option<LibraryRow>,
+        _guard: ScanGuard,
+    ) -> anyhow::Result<()> {
+        let only = library.as_ref().map(|l| l.name.as_str());
+        info!(library = ?only, "starting background library scan");
+        let started = Utc::now();
+        let summary = match &library {
+            Some(lib) => jf_library::scan_library(&self.db, lib, &self.media_dir).await,
+            None => jf_library::scan_all_libraries(&self.db, &self.media_dir).await,
+        }?;
+        crate::segments::extract::spawn_after_scan(self);
+        let library_id = library.as_ref().map(|l| l.id.as_str());
+        let thumbs =
+            crate::routes::metadata::pregenerate_missing_thumbnails(self, library_id).await;
+        info!(
+            library = ?only,
+            libraries = summary.libraries_scanned,
+            upserted = summary.items_upserted,
+            removed = summary.items_removed,
+            thumbnails_generated = thumbs,
+            "background library scan complete"
+        );
+        self.ws_hub.broadcast(
+            "LibraryChanged",
+            Some(json!({
+                "ItemsUpdated": summary.items_upserted,
+                "ItemsRemoved": summary.items_removed
+            })),
+        );
+        // Clients hear of new items first; with ScanBehavior Blocking the scan then waits for
+        // their trickplay sheets.
+        crate::trickplay::after_scan(self, started).await;
+        Ok(())
     }
 
     pub fn trigger_metadata_refresh(
@@ -544,10 +554,18 @@ impl AppState {
         self.notify_scheduler();
     }
 
-    /// Attempts to start a scheduled task immediately, returning `false` if it is already running
-    /// or does not exist. Acquires the task's running lock before spawning so concurrent manual
+    /// Attempts to start a scheduled task immediately, returning `false` if it is already running,
+    /// does not exist, or is the library scan while another scan runs. Acquires the task's running lock before spawning so concurrent manual
     /// and scheduled triggers can never overlap.
     pub async fn start_scheduled_task(&self, task_id: &str) -> bool {
+        // The scan task doesn't start beside another scan: the scheduler tries again.
+        let scan = match task_id {
+            "RefreshLibrary" => match self.try_begin_scan() {
+                Some(guard) => Some(guard),
+                None => return false,
+            },
+            _ => None,
+        };
         if !self.tasks.mark_running(task_id).await {
             return false;
         }
@@ -560,27 +578,11 @@ impl AppState {
             state
                 .run_task_guarded(&id, started, async move {
                     match work_id.as_str() {
-                        "RefreshLibrary" => {
-                            let scan_started = Utc::now();
-                            match jf_library::scan_all_libraries(
-                                &work_state.db,
-                                &work_state.media_dir,
-                            )
+                        "RefreshLibrary" => work_state
+                            .run_library_scan(None, scan.expect("taken above"))
                             .await
-                            {
-                                Ok(_) => {
-                                    crate::segments::extract::spawn_after_scan(&work_state);
-                                    crate::routes::metadata::pregenerate_missing_thumbnails(
-                                        &work_state,
-                                        None,
-                                    )
-                                    .await;
-                                    crate::trickplay::after_scan(&work_state, scan_started).await;
-                                    None
-                                }
-                                Err(e) => Some(e.to_string()),
-                            }
-                        }
+                            .err()
+                            .map(|e| e.to_string()),
                         "TaskExtractMediaSegments" => {
                             let (tasks, task_id) = (work_state.tasks.clone(), work_id.clone());
                             let progress = move |percent: f64| {
@@ -619,6 +621,15 @@ impl AppState {
         tokio::spawn(async move {
             state.start_scheduled_task(&id).await;
         });
+    }
+}
+
+/// Held while a library scan runs; releases the scan flag when dropped, also by a panic.
+pub struct ScanGuard(Arc<AtomicBool>);
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 

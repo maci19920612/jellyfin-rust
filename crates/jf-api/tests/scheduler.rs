@@ -746,3 +746,85 @@ async fn panicking_task_is_marked_failed_and_releases_heavy_slot() {
         "panicked task must wait for its next interval instead of retrying immediately"
     );
 }
+
+/// A server on a fake clock, with no startup grace.
+async fn harness_at(name: &str, start: DateTime<Utc>) -> (TestHarness, FakeClock) {
+    let clock = FakeClock::utc(start);
+    let mut h = TestHarness::new(name).await;
+    h.state = h
+        .state
+        .clone()
+        .with_task_clock(Arc::new(clock.clone()))
+        .with_startup_grace(Duration::ZERO);
+    h.app = jf_api::build_router(h.state.clone());
+    (h, clock)
+}
+
+/// Lets spawned work run until `task_id` is no longer running.
+async fn wait_until_idle(h: &TestHarness, task_id: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while h.state.tasks.get(task_id).await.unwrap().state == "Running" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the task finishes");
+}
+
+#[tokio::test]
+async fn scheduled_scan_holds_the_scan_flag_and_tells_clients() {
+    let start = utc(2026, 12, 30, 4, 0, 0);
+    let (h, _clock) = harness_at("scheduled_scan", start).await;
+    let mut events = h.state.ws_hub.subscribe();
+
+    assert!(h.state.start_scheduled_task("RefreshLibrary").await);
+    assert!(h.state.library_scan_running());
+    assert!(!h.state.trigger_library_scan(), "no second scan beside the scheduled one");
+
+    wait_until_idle(&h, "RefreshLibrary").await;
+    assert!(!h.state.library_scan_running(), "the flag is free again");
+    let result = h.state.tasks.get("RefreshLibrary").await.unwrap().last_execution_result;
+    assert_eq!(result.unwrap().status, "Completed");
+    let mut changed = false;
+    while let Ok(event) = events.try_recv() {
+        changed |= format!("{event:?}").contains("LibraryChanged");
+    }
+    assert!(changed, "clients hear of the scheduled scan");
+}
+
+#[tokio::test]
+async fn scheduled_scan_waits_while_another_scan_runs() {
+    let start = utc(2026, 12, 30, 4, 0, 0);
+    let (h, clock) = harness_at("scan_busy", start).await;
+    let scheduler = h.state.task_scheduler();
+
+    let other = h.state.try_begin_scan().expect("no scan yet");
+    let out = scheduler.tick().await;
+    assert!(!out.started.contains(&"RefreshLibrary".to_string()), "{out:?}");
+    let task = h.state.tasks.get("RefreshLibrary").await.unwrap();
+    assert_eq!(task.state, "Idle");
+    assert!(task.last_execution_result.is_none(), "nothing ran");
+
+    drop(other);
+    clock.advance(Duration::from_secs(60));
+    // Another heavy task may still be running from the first tick.
+    for id in ["TaskExtractMediaSegments", trickplay::TASK_ID] {
+        wait_until_idle(&h, id).await;
+    }
+    let out = scheduler.tick().await;
+    assert!(out.started.contains(&"RefreshLibrary".to_string()), "{out:?}");
+    wait_until_idle(&h, "RefreshLibrary").await;
+}
+
+#[tokio::test]
+async fn a_panicking_scan_frees_the_scan_flag() {
+    let h = TestHarness::new("scan_panic").await;
+    let guard = h.state.try_begin_scan().expect("no scan yet");
+    assert!(h.state.try_begin_scan().is_none(), "one scan at a time");
+    let scan = tokio::spawn(async move {
+        let _guard = guard;
+        panic!("simulated boom");
+    });
+    assert!(scan.await.is_err());
+    assert!(!h.state.library_scan_running());
+}
