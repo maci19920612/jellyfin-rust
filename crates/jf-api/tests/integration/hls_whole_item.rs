@@ -1,12 +1,11 @@
 //! HLS streams whose playlist lists the whole item: `master.m3u8` without a start position, or
 //! with `wholeItem=true`.
 
-mod common;
-
 use axum::body::Body;
-use common::{ffmpeg_bin, mk_item_row, ScratchDir, TestHarness};
 use http::{Method, Request, StatusCode};
 use serde_json::json;
+
+use crate::common::{ffmpeg_bin, mk_item_row, ScratchDir, TestHarness};
 
 /// A minute of H.264 with a keyframe every 3 s: copied, its segments start every 6 s.
 fn make_clip(path: &std::path::Path) {
