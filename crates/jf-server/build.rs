@@ -19,25 +19,24 @@ fn parse_bool(val: &str) -> bool {
     matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
 }
 
+/// Reruns this script when the checked-out commit changes. The index is not watched: `git add`
+/// and `git status` rewrite it without changing the commit.
 fn emit_git_rerun_hints() {
-    if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"])
-        && PathBuf::from(&head_path).exists()
-    {
-        println!("cargo:rerun-if-changed={head_path}");
-    }
-    if let Some(sym_ref) = git_output(&["rev-parse", "--symbolic-full-name", "HEAD"])
-        && sym_ref != "HEAD"
-        && let Some(ref_path) = git_output(&["rev-parse", "--git-path", &sym_ref])
-        && PathBuf::from(&ref_path).exists()
-    {
-        println!("cargo:rerun-if-changed={ref_path}");
-    }
-    for name in ["packed-refs", "index"] {
-        if let Some(path) = git_output(&["rev-parse", "--git-path", name])
-            && PathBuf::from(&path).exists()
-        {
+    let watch = |name: &str| match git_output(&["rev-parse", "--git-path", name]) {
+        // Cargo would rerun the script on every build for a path that does not exist.
+        Some(path) if PathBuf::from(&path).exists() => {
             println!("cargo:rerun-if-changed={path}");
+            true
         }
+        _ => false,
+    };
+    watch("HEAD");
+    // Written on every commit, checkout and reset, also of a branch that is only in packed-refs.
+    watch("logs/HEAD");
+    if let Some(branch) = git_output(&["symbolic-ref", "--quiet", "HEAD"])
+        && !watch(&branch)
+    {
+        watch("packed-refs");
     }
 }
 
@@ -73,7 +72,8 @@ fn main() {
         Some(v) => parse_bool(&v),
         None if env_commit.is_none() && in_git_worktree && commit != "unknown" => {
             Command::new("git")
-                .args(["status", "--porcelain"])
+                // Don't refresh the index as a side effect of a build.
+                .args(["--no-optional-locks", "status", "--porcelain"])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())

@@ -1,12 +1,13 @@
-//! Build-time commit metadata captured by `build.rs`.
+//! The git commit this binary was built from, as captured by `build.rs`. It lives in this
+//! crate, which nothing depends on, so that a new commit recompiles nothing else.
 
-/// Short git commit hash this binary was built from, or `"unknown"`.
+/// Short git commit hash, or `"unknown"`.
 pub const COMMIT: &str = env!("JF_BUILD_COMMIT");
 
 /// Whether the working tree had uncommitted changes at build time.
 pub const DIRTY: bool = matches!(env!("JF_BUILD_DIRTY").as_bytes(), b"true");
 
-/// Formats a commit hash and dirty flag for display (e.g. `"0a77f56"`, `"0a77f56-dirty"`, `"unknown"`).
+/// The commit as the startup log shows it (e.g. `"0a77f56"`, `"0a77f56-dirty"`, `"unknown"`).
 pub fn format_commit(commit: &str, dirty: bool) -> String {
     let c = commit.trim();
     let base = if c.is_empty() { "unknown" } else { c };
@@ -15,11 +16,6 @@ pub fn format_commit(commit: &str, dirty: bool) -> String {
     } else {
         base.to_string()
     }
-}
-
-/// Display form of this build's commit (with `-dirty` suffix when uncommitted changes were present).
-pub fn display() -> String {
-    format_commit(COMMIT, DIRTY)
 }
 
 #[cfg(test)]
@@ -39,6 +35,5 @@ mod tests {
     #[test]
     fn embedded_commit_is_non_empty() {
         assert!(!COMMIT.trim().is_empty());
-        assert!(!display().is_empty());
     }
 }

@@ -92,7 +92,7 @@ echo "    appData (rw): ${APP_DATA_DIR}"
 echo "    media   (ro): ${MEDIA_DIR}"
 
 # Resolve build commit unless explicitly provided, so uncommitted edits are reflected even
-# when Cargo skips re-running build.rs because HEAD and index did not change.
+# when Cargo skips re-running jf-server's build.rs because HEAD did not move.
 EXPLICIT_COMMIT="${JF_BUILD_COMMIT:-}"
 if [ -z "$EXPLICIT_COMMIT" ]; then
   if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then

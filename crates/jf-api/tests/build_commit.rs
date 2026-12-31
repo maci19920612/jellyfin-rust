@@ -2,11 +2,15 @@ mod common;
 
 use http::{Method, StatusCode};
 
+use jf_api::build_router;
+
 use common::TestHarness;
 
 #[tokio::test]
 async fn system_info_exposes_build_commit_only_when_authenticated() {
-    let h = TestHarness::new("build_commit").await;
+    let mut h = TestHarness::new("build_commit").await;
+    h.state = h.state.clone().with_build_info("abc1234", true);
+    h.app = build_router(h.state.clone());
 
     // Public info must keep Version = "12.4.0" and MUST NOT leak build commit info.
     let (st, pub_info) = h
@@ -30,13 +34,18 @@ async fn system_info_exposes_build_commit_only_when_authenticated() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(info["Version"], "12.4.0");
-    let commit = info["BuildCommit"]
-        .as_str()
-        .expect("BuildCommit should be a string");
-    assert!(!commit.trim().is_empty(), "BuildCommit must not be empty");
-    assert_eq!(commit, jf_api::build_info::COMMIT);
-    let dirty = info["BuildDirty"]
-        .as_bool()
-        .expect("BuildDirty should be a bool");
-    assert_eq!(dirty, jf_api::build_info::DIRTY);
+    assert_eq!(info["BuildCommit"], "abc1234");
+    assert_eq!(info["BuildDirty"], true);
+}
+
+#[tokio::test]
+async fn system_info_says_unknown_when_no_build_commit_was_given() {
+    let h = TestHarness::new("build_commit_unknown").await;
+    let (token, _) = h.complete_setup_and_login().await;
+    let (st, info) = h
+        .json_req(Method::GET, "/System/Info", Some(&token), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(info["BuildCommit"], "unknown");
+    assert_eq!(info["BuildDirty"], false);
 }

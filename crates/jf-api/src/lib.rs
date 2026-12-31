@@ -1,4 +1,3 @@
-pub mod build_info;
 pub mod client_ip;
 pub mod direct_play;
 pub mod dto;
