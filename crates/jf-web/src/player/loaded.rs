@@ -6,11 +6,11 @@ const MERGE_GAP_SECS: f64 = 0.5;
 /// them, and doesn't render the player again.
 const BAR_STEPS: f64 = 10_000.0;
 
-/// Where the element's time 0 lies on the item's timeline. Direct play plays the file's own
-/// timeline, even when `base_offset` holds a resume position (the element seeks there itself).
-/// Every transcode, fMP4 or HLS, starts its timestamps at 0 at `base_offset`.
-pub(super) fn element_time_offset(is_direct: bool, base_offset: f64) -> f64 {
-    if is_direct { 0.0 } else { base_offset }
+/// Where the element's time 0 lies on the item's timeline. A stream of the whole item (see
+/// `plays_whole_item`) has the item's own timeline, even when `base_offset` holds a resume position
+/// (the element seeks there itself). Any other starts its timestamps at 0 at `base_offset`.
+pub(super) fn element_time_offset(whole_item: bool, base_offset: f64) -> f64 {
+    if whole_item { 0.0 } else { base_offset }
 }
 
 /// The element's loaded ranges (element seconds) as sorted, separate fractions of the item's

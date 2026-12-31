@@ -425,10 +425,19 @@ fn direct_play_fallback(is_direct: bool, code: u16, already_fell_back: bool) -> 
     is_direct && matches!(code, 3 | 4) && !already_fell_back
 }
 
-/// Where the media a token must cover starts: a direct play is the whole file whatever its
-/// resume point, as a seek back can come later.
-fn direct_token_start(is_direct: bool, start_secs: f64) -> f64 {
-    if is_direct { 0.0 } else { start_secs }
+/// Whether the element plays a stream of the whole item: its own time is then the item's, its
+/// length the item's, and a seek is one of the element, wherever it goes. Direct play always is,
+/// and native HLS if the item's `runtime_ticks` are known, as its playlist lists every segment.
+/// (On an iPhone the element's full screen is Apple's player, which knows nothing else.) Any
+/// other transcode starts at the position asked for, and each seek asks for a new one.
+fn plays_whole_item(is_direct: bool, native_hls: bool, runtime_ticks: Option<i64>) -> bool {
+    is_direct || (native_hls && runtime_ticks.is_some_and(|ticks| ticks > 0))
+}
+
+/// Where the media a token must cover starts: a stream of the whole item is needed from its start
+/// whatever its resume point, as a seek back can come later.
+fn token_start(whole_item: bool, start_secs: f64) -> f64 {
+    if whole_item { 0.0 } else { start_secs }
 }
 
 /// `can_play(mime)` answered from `cache` when asked before.
@@ -526,7 +535,8 @@ fn browser_supports_native_hls() -> bool {
 }
 
 /// The stream URL for the player. `stream_token` is an item token for `item_id`; the server
-/// writes its own tokens into HLS playlists.
+/// writes its own tokens into HLS playlists. With `whole_item` (see [`plays_whole_item`]) an HLS
+/// stream only begins to play at `start_secs`; otherwise it consists of what follows that.
 fn build_stream_url_for_platform(
     item_id: &str,
     stream_token: &str,
@@ -535,6 +545,7 @@ fn build_stream_url_for_platform(
     start_secs: f64,
     audio_idx: Option<i32>,
     use_hls: bool,
+    whole_item: bool,
     play_session_id: &str,
 ) -> String {
     if is_direct && quality == QualityPreset::Auto {
@@ -558,6 +569,9 @@ fn build_stream_url_for_platform(
     if start_secs > 0.5 {
         let ticks = (start_secs * 10_000_000.0) as i64;
         url.push_str(&format!("&startTimeTicks={ticks}"));
+    }
+    if use_hls && whole_item {
+        url.push_str("&wholeItem=true");
     }
     if let Some(a) = audio_idx {
         url.push_str(&format!("&audioStreamIndex={a}"));
@@ -685,6 +699,7 @@ fn build_stream_url(
         quality,
         start_secs,
         audio_idx,
+        false,
         false,
         "hls-default",
     )
@@ -1063,6 +1078,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
         && *quality == QualityPreset::Auto
         && !audio_switched
         && !*direct_play_failed;
+    let whole_item = plays_whole_item(is_direct, use_native_hls, props.item.run_time_ticks);
 
     // What the reports to the server say; `now` is filled in below, once the stream is known.
     let reporter = Reporter {
@@ -1179,7 +1195,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             is_direct,
             use_native_hls,
             *duration_secs,
-            direct_token_start(is_direct, *base_offset),
+            token_start(whole_item, *base_offset),
         );
         use_effect_with(for_url.clone(), move |for_url| {
             let for_url = for_url.clone();
@@ -1223,6 +1239,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             *base_offset,
             *audio_idx,
             use_native_hls,
+            whole_item,
             &hls_session_id,
         )
     });
@@ -1236,7 +1253,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             transcoding: !is_direct,
             hls_session: (use_native_hls && !is_direct).then(|| hls_session_id.clone()),
         },
-        offset: element_time_offset(is_direct, *base_offset),
+        offset: element_time_offset(whole_item, *base_offset),
     };
 
     // Reports the start, and then each pause and change of tracks; and every 10 s while it plays.
@@ -1430,7 +1447,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     });
 
     let sub_fetch_url = active_subtitle.as_ref().zip(stream_token.as_deref()).map(|(sub, token)| {
-        let start_ticks = if !is_direct && *base_offset > 1.0 {
+        let start_ticks = if !whole_item && *base_offset > 1.0 {
             Some((*base_offset * 10_000_000.0) as i64)
         } else {
             None
@@ -1466,7 +1483,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let refresh_loaded = {
         let video_ref = video_ref.clone();
         let loaded = loaded.clone();
-        let offset = element_time_offset(is_direct, *base_offset);
+        let offset = element_time_offset(whole_item, *base_offset);
         let item_duration = *duration_secs;
         let generation = *seek_generation;
         Callback::from(move |()| {
@@ -1547,14 +1564,14 @@ pub fn video_player(props: &PlayerProps) -> Html {
                         duration_secs.set(d);
                     }
                 }
-                current_time.set(element_time_offset(is_direct, base) + t);
+                current_time.set(element_time_offset(whole_item, base) + t);
             }
         })
     };
 
     // Loads a new stream URL (a new seek generation, so its item token is checked again) that
-    // starts at `position`: transcode seeks, and restarts of a failed stream of either kind.
-    // Direct play resumes there in `onloadedmetadata`.
+    // starts at `position`: seeks in a stream that isn't of the whole item, and restarts of a
+    // failed stream of any kind. One of the whole item resumes there in `onloadedmetadata`.
     let restart_at = {
         let video_ref = video_ref.clone();
         let base_offset = base_offset.clone();
@@ -1586,7 +1603,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             let clamped = target.clamp(0.0, if max_dur > 0.0 { max_dur } else { target.max(0.0) });
             scrubbing_time.set(None);
             reporter.report_seek(clamped);
-            if is_direct {
+            if whole_item {
                 current_time.set(clamped);
                 if let Some(v) = video_ref.cast::<HtmlVideoElement>() {
                     v.set_current_time(clamped);
@@ -2240,7 +2257,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
     let drawn_loaded = loaded_with_sent(
         loaded_for(&loaded, *seek_generation, casting),
         sent,
-        element_time_offset(is_direct, *base_offset),
+        element_time_offset(whole_item, *base_offset),
         *duration_secs,
     );
     let remaining = (*duration_secs - displayed_time).max(0.0);
@@ -2335,10 +2352,10 @@ pub fn video_player(props: &PlayerProps) -> Html {
                     move |_| {
                         refresh_decoded_size.emit(());
                         if let Some(v) = video_ref.cast::<HtmlVideoElement>()
-                            && is_direct
+                            && whole_item
                         {
                             let d = v.duration();
-                            if d.is_finite() && d > 0.0 {
+                            if is_direct && d.is_finite() && d > 0.0 {
                                 duration_secs.set(d);
                             }
                             if base > 0.5 && v.current_time() < 0.5 {
@@ -2630,7 +2647,7 @@ pub fn video_player(props: &PlayerProps) -> Html {
             {
                 if active_subtitle.is_some() && !sub_cues.is_empty() {
                     let stream_time =
-                        (*current_time - element_time_offset(is_direct, *base_offset)).max(0.0);
+                        (*current_time - element_time_offset(whole_item, *base_offset)).max(0.0);
                     let cue_t = stream_time - *sub_offset_secs;
                     let active_texts: Vec<&str> = sub_cues
                         .iter()
@@ -3664,12 +3681,12 @@ mod tests {
     #[test]
     fn an_fmp4_stream_names_its_play_session() {
         let url = build_stream_url_for_platform(
-            "vid1", "tok", false, QualityPreset::Mbps4, 0.0, None, false, "hls-vid1-1-0-0-4m",
+            "vid1", "tok", false, QualityPreset::Mbps4, 0.0, None, false, false, "hls-vid1-1-0-0-4m",
         );
         assert!(url.starts_with("/Videos/vid1/transcode.mp4?stream_token=tok"), "{url}");
         assert!(url.contains("&playSessionId=hls-vid1-1-0-0-4m"), "{url}");
         let direct = build_stream_url_for_platform(
-            "vid1", "tok", true, QualityPreset::Auto, 0.0, None, false, "hls-vid1-1-0-0-auto",
+            "vid1", "tok", true, QualityPreset::Auto, 0.0, None, false, true, "hls-vid1-1-0-0-auto",
         );
         assert!(!direct.contains("playSessionId"), "{direct}");
         assert_eq!(
@@ -3727,7 +3744,7 @@ mod tests {
             (false, QualityPreset::Kbps420, true),
         ] {
             urls.push(build_stream_url_for_platform(
-                "vid1", token, is_direct, quality, 42.0, Some(1), use_hls, "hls-vid1",
+                "vid1", token, is_direct, quality, 42.0, Some(1), use_hls, use_hls, "hls-vid1",
             ));
         }
         urls.push(subtitle_url("vid1", 2, token, None));
@@ -3877,8 +3894,8 @@ mod tests {
         let covering = TokenNeed::Covering { remaining_secs: 7200.0 };
         // A seek back to the start must not outlive the token, wherever playback resumed.
         assert_eq!(stream_token_need(true, false, 7200.0, 0.0), covering);
-        assert_eq!(direct_token_start(true, 2700.0), 0.0);
-        assert_eq!(direct_token_start(false, 2700.0), 2700.0);
+        assert_eq!(token_start(true, 2700.0), 0.0);
+        assert_eq!(token_start(false, 2700.0), 2700.0);
     }
 
     #[test]
@@ -3933,21 +3950,43 @@ mod tests {
 
         // HLS URL builder emits master.m3u8 with stream_token, playSessionId, and seek and
         // quality params
-        let hls_url = build_stream_url_for_platform(
-            "vid1",
-            "tok123",
-            false,
-            QualityPreset::Mbps4,
-            12.0,
-            Some(1),
-            true,
-            "hls-vid1-123-0-1-4m",
-        );
+        let hls_url = |whole_item| {
+            build_stream_url_for_platform(
+                "vid1",
+                "tok123",
+                false,
+                QualityPreset::Mbps4,
+                12.0,
+                Some(1),
+                true,
+                whole_item,
+                "hls-vid1-123-0-1-4m",
+            )
+        };
         assert_eq!(
-            hls_url,
+            hls_url(false),
             "/Videos/vid1/master.m3u8?stream_token=tok123&playSessionId=hls-vid1-123-0-1-4m\
              &startTimeTicks=120000000&audioStreamIndex=1&maxHeight=720&videoBitrate=4000000"
         );
+        assert_eq!(
+            hls_url(true),
+            "/Videos/vid1/master.m3u8?stream_token=tok123&playSessionId=hls-vid1-123-0-1-4m\
+             &startTimeTicks=120000000&wholeItem=true&audioStreamIndex=1&maxHeight=720&videoBitrate=4000000"
+        );
+    }
+
+    #[test]
+    fn apples_player_gets_a_stream_of_the_whole_item() {
+        let runtime = Some(13_200_000_000);
+        // Its full screen shows the length and the times of the stream: they must be the item's.
+        assert!(plays_whole_item(false, true, runtime));
+        assert_eq!(element_time_offset(plays_whole_item(false, true, runtime), 600.0), 0.0);
+        // The server can list the segments only of an item whose length it knows.
+        assert!(!plays_whole_item(false, true, None));
+        assert!(!plays_whole_item(false, true, Some(0)));
+        // The progressive stream of other browsers starts where it is asked to.
+        assert!(!plays_whole_item(false, false, runtime));
+        assert!(plays_whole_item(true, false, None) && plays_whole_item(true, true, None));
     }
 
     #[test]

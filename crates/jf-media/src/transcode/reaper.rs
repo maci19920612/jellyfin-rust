@@ -12,17 +12,27 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use super::{
-    delete_dirs, hls_segment_index, move_aside, remove_session, SessionTable, TranscodeManager,
+    delete_dirs, hls_segment_index, move_aside, stop_idle_session, ActiveTranscode, SessionTable,
+    TranscodeManager,
 };
 use crate::limits::TranscodeLimits;
 
 /// Segments an HLS session keeps behind the last one its client requested when the transcode
 /// directory is over its cap: a minute of video at 4 s segments.
 const KEEP_BEHIND_CLIENT: u64 = 15;
+/// Segments kept ahead of the client of a session that streams a whole item, beyond those its job
+/// may be ahead: it may ask for a few at once.
+const KEEP_AHEAD: u64 = 5;
 
 /// Minimum age of a `.deleting-*` directory before [`TranscodeManager::cleanup_orphans`] removes
 /// it, so an in-progress background delete isn't raced.
 const DELETING_GRACE: Duration = Duration::from_secs(60);
+
+/// How long a stopped session that streams a whole item may go on after its last request: as long
+/// as the tokens in its playlist.
+pub(super) const REST_FOR: Duration = Duration::from_secs(21_600);
+/// The most such sessions that are kept; the ones that rest longest go first.
+const MAX_RESTING: usize = 200;
 
 impl TranscodeManager {
     /// Starts the task that, every `reap_interval`, stops HLS sessions idle for longer than
@@ -143,19 +153,36 @@ async fn reap_idle(sessions: &SessionTable, max_idle: Duration) -> usize {
         let now = Instant::now();
         let idle: Vec<(String, Duration)> = sessions
             .iter()
+            .filter(|(_, a)| !a.rests())
             .map(|(id, a)| (id.clone(), now.duration_since(a.last_accessed)))
             .filter(|(_, idle)| *idle > max_idle)
             .collect();
+        forget_resting(&mut sessions, now);
         idle.into_iter()
             .filter_map(|(id, idle)| {
                 info!(session = %id, idle_secs = idle.as_secs(), "stopping idle HLS session");
-                remove_session(&mut sessions, &id)
+                stop_idle_session(&mut sessions, &id)
             })
             .collect()
     };
     let count = dirs.len();
     delete_dirs(dirs).await;
     count
+}
+
+/// Forgets sessions that have rested for [`REST_FOR`], and the oldest beyond [`MAX_RESTING`].
+pub(super) fn forget_resting(sessions: &mut HashMap<String, ActiveTranscode>, now: Instant) {
+    let mut resting: Vec<(Duration, String)> = sessions
+        .iter()
+        .filter(|(_, a)| a.rests())
+        .map(|(id, a)| (now.duration_since(a.last_accessed), id.clone()))
+        .collect();
+    resting.sort();
+    for (nth, (rested, id)) in resting.into_iter().enumerate() {
+        if nth >= MAX_RESTING || rested > REST_FOR {
+            sessions.remove(&id);
+        }
+    }
 }
 
 /// A top-level entry of the transcode directory and the bytes of the files in it.
@@ -203,7 +230,18 @@ async fn enforce_cap(
                 Trim {
                     session: e.name.clone(),
                     dir: e.path.clone(),
-                    client_segment: active.client_segment.load(Ordering::SeqCst),
+                    keep: match &active.whole {
+                        // The player goes back and forth: also what it left ahead goes.
+                        Some(whole) => {
+                            let client = whole.position;
+                            let ahead = client.saturating_add(limits.max_ahead_segments + KEEP_AHEAD);
+                            client.saturating_sub(KEEP_BEHIND_CLIENT)..=ahead
+                        }
+                        None => {
+                            let client = active.client_segment.load(Ordering::SeqCst);
+                            client.saturating_sub(KEEP_BEHIND_CLIENT)..=u64::MAX
+                        }
+                    },
                     cancel: active.cancel.clone(),
                 }
             })
@@ -241,7 +279,7 @@ async fn enforce_cap(
         let mut idle: Vec<(Instant, Entry)> = live
             .into_iter()
             .filter_map(|e| {
-                let accessed = sessions.get(&e.name)?.last_accessed;
+                let accessed = sessions.get(&e.name).filter(|a| !a.rests())?.last_accessed;
                 (now.duration_since(accessed) > max_idle).then_some((accessed, e))
             })
             .collect();
@@ -250,7 +288,7 @@ async fn enforce_cap(
             if total <= max_bytes {
                 break;
             }
-            let Some(dir) = remove_session(&mut sessions, &session.name) else {
+            let Some(dir) = stop_idle_session(&mut sessions, &session.name) else {
                 continue;
             };
             info!(
@@ -275,23 +313,20 @@ async fn enforce_cap(
     count
 }
 
-/// A session's directory and how far its client has got, for [`delete_old_segments`].
+/// A session's directory and the segments around its client, for [`delete_old_segments`].
 struct Trim {
     session: String,
     dir: PathBuf,
-    client_segment: u64,
+    keep: std::ops::RangeInclusive<u64>,
     /// Set once the session is stopped.
     cancel: Arc<AtomicBool>,
 }
 
-/// Deletes the finished segments of a session more than [`KEEP_BEHIND_CLIENT`] behind its
-/// client. Its playlist still lists them: a player that seeks back into them gets `404` and
-/// starts over. Stops if the session is stopped meanwhile, as a new session with the same id
-/// gets the same directory. Returns the bytes and the number of files deleted.
+/// Deletes the finished segments of a session outside `keep`. Its playlist still lists them: a
+/// player that seeks back into them gets `404` and starts over, unless the session streams a whole
+/// item, which makes them again. Stops if the session is stopped meanwhile, as a new session with
+/// the same id gets the same directory. Returns the bytes and the number of files deleted.
 fn delete_old_segments(trim: &Trim) -> (u64, usize) {
-    let Some(first_kept) = trim.client_segment.checked_sub(KEEP_BEHIND_CLIENT) else {
-        return (0, 0);
-    };
     let Ok(read) = std::fs::read_dir(&trim.dir) else {
         return (0, 0);
     };
@@ -301,7 +336,7 @@ fn delete_old_segments(trim: &Trim) -> (u64, usize) {
             .file_name()
             .to_str()
             .and_then(hls_segment_index)
-            .is_some_and(|index| index < first_kept);
+            .is_some_and(|index| !trim.keep.contains(&index));
         if !old {
             continue;
         }

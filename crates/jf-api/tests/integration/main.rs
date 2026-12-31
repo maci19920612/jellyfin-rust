@@ -8,6 +8,7 @@ mod bitrate_test;
 mod build_commit;
 mod delete_media;
 mod e2e_controllers;
+mod hls_whole_item;
 mod identify;
 mod item_locks;
 mod library_options;

@@ -15,7 +15,7 @@ use jf_media::worker::{set_worker_executable, WorkerRequest, WORKER_ARG};
 use jf_media::{
     check_hwaccel, extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg,
     probe_file, resize_image_jpeg, resolve_actual_start_secs, HlsParams, HwAccel,
-    TranscodeError, TranscodeLimits, TranscodeManager,
+    SessionRequester, TranscodeError, TranscodeLimits, TranscodeManager,
 };
 use tokio::sync::RwLock;
 
@@ -362,6 +362,69 @@ async fn worker_hls_follows_client_position() {
 }
 
 #[tokio::test]
+async fn a_worker_makes_a_whole_items_segments_where_the_player_is() {
+    let _workers = WORKERS.write().await;
+    use_worker();
+    let dir = test_dir("whole");
+    let clip = make_clip(&dir, 120);
+    let limits = TranscodeLimits {
+        per_user: 1,
+        max_ahead_segments: 2,
+        slot_wait: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let mgr = TranscodeManager::with_limits(dir.join("hls"), HwAccel::None, limits);
+    let remux = HlsParams {
+        max_height: None,
+        ..Default::default()
+    };
+    let who = SessionRequester {
+        user_id: "userA",
+        item_id: "item1",
+        any_owner: false,
+    };
+    let timeline = mgr
+        .open_whole_item("whole", &who, &clip, &remux, 120.0, 0.0)
+        .await
+        .unwrap()
+        .expect("a timeline");
+    assert_eq!(timeline.segment_count(), 30);
+    let fetch = async |index| mgr.whole_item_segment("whole", &clip, index).await;
+    for index in 0..4 {
+        fetch(index).await.unwrap().expect("the session");
+    }
+    let first = single_worker().await;
+
+    // The worker says which segments it has finished: the next ones are waited for, not made by
+    // another one. A seek replaces it, and its successor takes over the only slot.
+    let far = fetch(20).await.unwrap().expect("the session");
+    assert!(probe_file_sync(&far).is_some());
+    wait_for("the first worker to exit", Duration::from_secs(2), || !is_alive(first)).await;
+    let second = single_worker().await;
+    assert_ne!(first, second);
+    fetch(21).await.unwrap().expect("the session");
+    assert_eq!(single_worker().await, second);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let written = segment_count(far.parent().unwrap());
+    // 4 and 3 ahead at first, 2 and 3 ahead now.
+    assert!(written <= 12, "{written} segments written");
+
+    // Idle, it has no worker; and it gets one when the player goes on.
+    assert_eq!(mgr.reap_idle_sessions(Duration::ZERO).await, 1);
+    wait_for("the second worker to exit", Duration::from_secs(2), || !is_alive(second)).await;
+    fetch(22).await.unwrap().expect("the session");
+    let third = single_worker().await;
+
+    // One that dies ends the session, as the player's new one shall start over.
+    unsafe { libc::kill(third, libc::SIGKILL) };
+    wait_for("the killed worker to be reaped", Duration::from_secs(5), || !is_alive(third)).await;
+    let res = fetch(29).await;
+    assert!(matches!(res, Err(TranscodeError::JobFailed)), "{res:?}");
+    assert!(worker_pids().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn worker_crash_mid_hls_ends_the_session() {
     let _workers = WORKERS.write().await;
     use_worker();
@@ -543,6 +606,7 @@ async fn sandbox_sets_core_and_nofile_limits() {
         params: HlsParams::default(),
         hwaccel_device: None,
         max_ahead_segments: 10,
+        whole: None,
     });
     assert_eq!(hls["core"], 0, "{hls}");
     assert_eq!(hls["nofile"], 256, "{hls}");

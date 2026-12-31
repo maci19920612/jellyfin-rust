@@ -9,7 +9,8 @@
 //! - `Fmp4` writes the raw fMP4 stream to stdout.
 //! - `Hls` writes its playlist and segments into `out_dir` and exits 0, or 1 when the transcode
 //!   fails. While it runs, the host sends `pos <n>` lines with the highest segment the client
-//!   has requested, which the job is paced to. End of input stops the job.
+//!   has requested, which the job is paced to. End of input stops the job. A job with `whole`
+//!   writes segments only, and a `seg <n>` line to stdout for each one it has finished.
 //!
 //! Before it runs the job, the worker restricts itself to [`WorkerRequest::sandbox_policy`] with
 //! [`crate::sandbox::apply`], and refuses the job if that fails.
@@ -31,7 +32,7 @@ use tracing::error;
 
 use crate::sandbox::SandboxPolicy;
 use crate::hwaccel::HwAccel;
-use crate::transcode::{HlsPacer, HlsParams};
+use crate::transcode::{HlsPacer, HlsParams, WholeJob};
 
 mod host;
 
@@ -61,6 +62,12 @@ pub enum WorkerRequest {
         max_height: Option<u32>,
         quality: Option<u8>,
     },
+    /// What the container lists of its keyframes, if an HLS stream with `params` copies the video
+    /// (see [`crate::transcode::KeyframeIndex`]).
+    KeyframeIndex {
+        path: PathBuf,
+        params: HlsParams,
+    },
     ExtractSubtitle {
         path: PathBuf,
         stream_index: i32,
@@ -78,6 +85,9 @@ pub enum WorkerRequest {
         hwaccel_device: Option<String>,
         /// How many segments the job may get ahead of the client's `pos`.
         max_ahead_segments: u64,
+        /// Set for a stream of the whole item, whose playlist the host has written already.
+        #[serde(default)]
+        whole: Option<WholeJob>,
     },
     Fmp4 {
         input: PathBuf,
@@ -114,6 +124,7 @@ impl WorkerRequest {
         match self {
             Self::Probe { .. } => "probe",
             Self::Keyframes { .. } => "keyframes",
+            Self::KeyframeIndex { .. } => "keyframe_index",
             Self::Thumbnail { .. } => "thumbnail",
             Self::ResizeImage { .. } => "resize_image",
             Self::ExtractSubtitle { .. } => "extract_subtitle",
@@ -130,6 +141,7 @@ impl WorkerRequest {
         match self {
             Self::Probe { path }
             | Self::Keyframes { path }
+            | Self::KeyframeIndex { path, .. }
             | Self::ExtractSubtitle { path, .. }
             | Self::ResolveStart { path, .. } => (Some(path), None),
             Self::Thumbnail { media, out } => (Some(media), Some(out)),
@@ -175,6 +187,7 @@ impl WorkerRequest {
                 .collect(),
             Self::Probe { .. }
             | Self::Keyframes { .. }
+            | Self::KeyframeIndex { .. }
             | Self::ExtractSubtitle { .. }
             | Self::ResolveStart { .. }
             | Self::Fmp4 { .. }
@@ -183,6 +196,7 @@ impl WorkerRequest {
         let cpu_secs = match self {
             Self::Probe { .. }
             | Self::Keyframes { .. }
+            | Self::KeyframeIndex { .. }
             | Self::ResolveStart { .. }
             | Self::Thumbnail { .. }
             | Self::ResizeImage { .. }
@@ -219,9 +233,10 @@ impl WorkerRequest {
     /// How long a result job may run before its worker is killed. Streams have no limit.
     fn timeout(&self) -> Option<Duration> {
         match self {
-            Self::Probe { .. } | Self::Keyframes { .. } | Self::ResolveStart { .. } => {
-                Some(Duration::from_secs(30))
-            }
+            Self::Probe { .. }
+            | Self::Keyframes { .. }
+            | Self::KeyframeIndex { .. }
+            | Self::ResolveStart { .. } => Some(Duration::from_secs(30)),
             Self::Thumbnail { .. } | Self::ResizeImage { .. } => Some(Duration::from_secs(60)),
             // Opening a GPU and encoding a few frames takes seconds at most.
             Self::HwAccelProbe { .. } => Some(Duration::from_secs(30)),
@@ -266,6 +281,15 @@ fn pos_line(segment: u64) -> String {
 
 fn parse_pos_line(line: &str) -> Option<u64> {
     line.strip_prefix("pos ")?.trim().parse().ok()
+}
+
+/// The line with which an HLS worker says that it has finished segment `segment`.
+fn segment_line(segment: u64) -> String {
+    format!("seg {segment}\n")
+}
+
+fn parse_segment_line(line: &str) -> Option<u64> {
+    line.strip_prefix("seg ")?.trim().parse().ok()
 }
 
 static WORKER_EXE: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -368,6 +392,9 @@ fn run(request: WorkerRequest) -> i32 {
         } => respond(Ok(crate::transcode::resize_image_jpeg_sync(
             &src, &dst, max_width, max_height, quality,
         ))),
+        WorkerRequest::KeyframeIndex { path, params } => respond(
+            crate::transcode::keyframe_index_sync(&path, &params).map_err(|e| e.to_string()),
+        ),
         WorkerRequest::ExtractSubtitle { path, stream_index } => respond(
             crate::subtitles::extract_subtitle_sync(&path, stream_index).map_err(|e| e.to_string()),
         ),
@@ -380,12 +407,14 @@ fn run(request: WorkerRequest) -> i32 {
             params,
             hwaccel_device,
             max_ahead_segments,
+            whole,
         } => run_hls(
             &input,
             &out_dir,
             &params,
             hwaccel_device.as_deref(),
             max_ahead_segments,
+            whole.as_ref(),
         ),
         WorkerRequest::Fmp4 {
             input,
@@ -448,9 +477,10 @@ fn run_hls(
     params: &HlsParams,
     hwaccel_device: Option<&str>,
     max_ahead_segments: u64,
+    whole: Option<&WholeJob>,
 ) -> i32 {
     let cancel = Arc::new(AtomicBool::new(false));
-    let client_segment = Arc::new(AtomicU64::new(0));
+    let client_segment = Arc::new(AtomicU64::new(whole.map_or(0, |job| job.first_segment)));
     {
         let cancel = cancel.clone();
         let client_segment = client_segment.clone();
@@ -466,14 +496,31 @@ fn run_hls(
         });
     }
     let pacer = HlsPacer::new(&client_segment, max_ahead_segments);
-    match crate::transcode::run_hls_transcode_sync(
-        input,
-        out_dir,
-        params,
-        hwaccel_device,
-        &cancel,
-        pacer,
-    ) {
+    let result = match whole {
+        Some(job) => crate::transcode::run_whole_hls_sync(
+            input,
+            out_dir,
+            params,
+            hwaccel_device,
+            job,
+            &cancel,
+            &pacer,
+            &mut |segment| {
+                let mut out = std::io::stdout().lock();
+                // The host has gone if this fails: the end of the input says so as well.
+                let _ = out.write_all(segment_line(segment).as_bytes()).and_then(|()| out.flush());
+            },
+        ),
+        None => crate::transcode::run_hls_transcode_sync(
+            input,
+            out_dir,
+            params,
+            hwaccel_device,
+            &cancel,
+            pacer,
+        ),
+    };
+    match result {
         Ok(()) => 0,
         Err(e) => {
             error!(error = %e, "HLS transcode failed");
@@ -545,6 +592,15 @@ mod tests {
     }
 
     #[test]
+    fn segment_lines_name_the_finished_segment() {
+        assert_eq!(segment_line(12), "seg 12\n");
+        assert_eq!(parse_segment_line("seg 12"), Some(12));
+        for other in ["pos 12", "seg", "seg -1", "seg 1 2", "", "seg 99999999999999999999"] {
+            assert_eq!(parse_segment_line(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn requests_are_one_json_line() {
         let request = WorkerRequest::Hls {
             input: "/media/a.mkv".into(),
@@ -552,6 +608,7 @@ mod tests {
             params: HlsParams::default(),
             hwaccel_device: Some("/dev/dri/renderD129".into()),
             max_ahead_segments: 10,
+            whole: None,
         };
         let line = serde_json::to_string(&request).unwrap();
         assert!(!line.contains('\n'));
@@ -644,6 +701,7 @@ mod tests {
                 params: HlsParams::default(),
                 hwaccel_device: None,
                 max_ahead_segments: 10,
+                whole: None,
             }),
             (read(), vec![PathBuf::from("/data/transcodes/s1")], None)
         );
@@ -670,6 +728,7 @@ mod tests {
             },
             hwaccel_device: None,
             max_ahead_segments: 10,
+            whole: None,
         };
         let fmp4 = |hwaccel| WorkerRequest::Fmp4 {
             input: media(),

@@ -16,8 +16,9 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tracing::{debug, error, warn};
 
-use super::{WORKER_ARG, WorkerRequest, WorkerResponse, pos_line};
+use super::{WORKER_ARG, WorkerRequest, WorkerResponse, parse_segment_line, pos_line};
 use crate::limits::{ReleaseOnDrop, TranscodeSlot};
+use crate::transcode::RunProgress;
 
 /// Largest answer a result job may send.
 const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
@@ -26,6 +27,8 @@ const MAX_LOG_LINE: usize = 4096;
 /// Read size for an fMP4 worker's stdout: the in-process stream's write buffer size, so chunks
 /// are no larger than in-process ones.
 const FMP4_CHUNK: usize = 64 * 1024;
+/// Longest line an HLS worker writes to its stdout; the rest of a longer one is dropped.
+const MAX_SEGMENT_LINE: usize = 32;
 /// How long a streaming worker may keep running after closing its stdout before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
@@ -378,6 +381,8 @@ pub(crate) struct HlsJob {
     /// Woken when `client_segment` may have moved.
     pub(crate) segment_requested: Arc<Notify>,
     pub(crate) slot: ReleaseOnDrop,
+    /// Told what the job has finished, if it makes a part of a whole item's stream.
+    pub(crate) progress: Option<Arc<RunProgress>>,
 }
 
 /// Starts an HLS job in a fresh worker. A task forwards the client position to it and, once it
@@ -410,10 +415,12 @@ async fn supervise_hls(
         client_segment,
         segment_requested,
         slot,
+        progress,
     } = job;
     let mut stdin = Some(stdin);
     let mut sent = 0;
-    let mut sink = [0u8; 512];
+    let mut output = [0u8; 512];
+    let mut line = Vec::new();
     loop {
         tokio::select! {
             () = segment_requested.notified() => {
@@ -428,10 +435,21 @@ async fn supervise_hls(
                     }
                 }
             }
-            // An HLS worker writes nothing here: end of output means it is exiting.
-            read = stdout.read(&mut sink) => {
-                if matches!(read, Ok(0) | Err(_)) {
-                    break;
+            // Which segments are finished. End of output means the worker is exiting.
+            read = stdout.read(&mut output) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    for &byte in &output[..n] {
+                        if byte == b'\n' {
+                            let finished = std::str::from_utf8(&line).ok().and_then(parse_segment_line);
+                            if let (Some(progress), Some(segment)) = (&progress, finished) {
+                                progress.finished(segment);
+                            }
+                            line.clear();
+                        } else if line.len() < MAX_SEGMENT_LINE {
+                            line.push(byte);
+                        }
+                    }
                 }
             }
         }
@@ -450,6 +468,9 @@ async fn supervise_hls(
             warn!(session, error = %e, "could not reap HLS media worker");
             failed.store(true, Ordering::SeqCst);
         }
+    }
+    if let Some(progress) = progress {
+        progress.end();
     }
 }
 
