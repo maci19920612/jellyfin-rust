@@ -42,8 +42,18 @@ fn should_descend(root: &Path, dir: &Path) -> bool {
     !dir.join(".ignore").is_file()
 }
 
-/// Scans each library root, skipping one that resolves outside `media_dir` (swapped for a symlink
-/// out of it, or left out by a narrower media dir) but keeping its items. Items keep paths under
+/// Whether `root` holds nothing but hidden files, as the mount point of a disk that isn't mounted
+/// does.
+fn is_bare(root: &Path) -> bool {
+    std::fs::read_dir(root).is_ok_and(|mut entries| {
+        entries.all(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with('.')))
+    })
+}
+
+/// Scans each library root. What cannot be looked at keeps its items: a root that is missing,
+/// unreadable or empty (a disk that isn't mounted), one that resolves outside `media_dir` (swapped
+/// for a symlink out of it, or left out by a narrower media dir), and any folder or file the walk
+/// cannot read. Items of a path that is no longer the library's are removed. Items keep paths under
 /// the root as stored, so their ids survive; files are checked again when they are opened. The
 /// walk follows no symlinks below the root.
 pub async fn scan_library(
@@ -56,12 +66,13 @@ pub async fn scan_library(
         ..Default::default()
     };
     let mut seen_paths = Vec::new();
-    let mut kept_roots = Vec::new();
+    let mut kept_paths = Vec::new();
     let media_root = std::fs::canonicalize(media_dir).ok();
 
     for root_str in lib.paths() {
         let Ok(canonical_root) = std::fs::canonicalize(&root_str) else {
-            warn!(library = %lib.name, path = %root_str, "library path does not exist");
+            warn!(library = %lib.name, path = %root_str, "library path cannot be read, keeping its items");
+            kept_paths.push(root_str);
             continue;
         };
         if !media_root
@@ -74,7 +85,7 @@ pub async fn scan_library(
                 resolved = %canonical_root.display(),
                 "skipping library path that resolves outside the media dir, keeping its items"
             );
-            kept_roots.push(root_str);
+            kept_paths.push(root_str);
             continue;
         }
         let root = Path::new(&root_str);
@@ -84,12 +95,31 @@ pub async fn scan_library(
             continue;
         }
 
+        if is_bare(root) {
+            warn!(library = %lib.name, path = %root_str, "library path is empty, keeping its items");
+            kept_paths.push(root_str);
+            continue;
+        }
+
         let walker = WalkDir::new(root)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| !e.file_type().is_dir() || should_descend(root, e.path()));
 
-        for entry in walker.filter_map(Result::ok) {
+        for entry in walker {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    // What cannot be read is not gone. An error without a path (while a folder
+                    // was being listed) may be anywhere under the root.
+                    let unread = err
+                        .path()
+                        .map_or_else(|| root_str.clone(), |p| p.to_string_lossy().into_owned());
+                    warn!(library = %lib.name, path = %unread, error = %err, "could not read part of a library, keeping its items");
+                    kept_paths.push(unread);
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -135,7 +165,7 @@ pub async fn scan_library(
     }
 
     summary.items_removed = db
-        .delete_missing_paths(&lib.id, &seen_paths, &kept_roots)
+        .delete_missing_paths(&lib.id, &seen_paths, &kept_paths)
         .await?;
     // Series of loose files have no folder to go with: they go with their last file.
     summary.items_removed += db.delete_series_without_files(&lib.id).await?;
@@ -1226,6 +1256,8 @@ mod tests {
         let b = db.get_item_by_path(&b_path).await.unwrap().unwrap();
 
         // The media dir is narrowed so root b falls outside it, and a file of root a is gone.
+        // Root a isn't left empty.
+        std::fs::write(roots[0].join("notes.txt"), b"").unwrap();
         std::fs::remove_dir_all(roots[0].join("Movie A (2024)")).unwrap();
         let summary = scan_library(&db, &lib, &base.join("media")).await.unwrap();
         assert_eq!(summary.items_removed, 1, "only root a's missing item is removed");
@@ -1233,5 +1265,135 @@ mod tests {
         assert_eq!(kept.map(|item| item.id), Some(b.id));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A movie library over `roots`, each with the movies named, scanned once.
+    async fn scanned_movies(db: &Db, roots: &[(&Path, &[&str])]) -> LibraryRow {
+        for (root, names) in roots {
+            for name in *names {
+                std::fs::create_dir_all(root.join(name)).unwrap();
+                std::fs::write(movie_file(root, name), b"dummy").unwrap();
+            }
+        }
+        let paths: Vec<String> = roots.iter().map(|(r, _)| r.to_string_lossy().to_string()).collect();
+        let lib = db.create_library("Movies", "movies", &paths).await.unwrap();
+        scan_library(db, &lib, Path::new("/")).await.unwrap();
+        lib
+    }
+
+    fn movie_file(root: &Path, name: &str) -> std::path::PathBuf {
+        root.join(name).join(format!("{name}.mp4"))
+    }
+
+    #[tokio::test]
+    async fn keeps_items_of_a_missing_root() {
+        let db = connect_in_memory().await.unwrap();
+        let base = std::env::temp_dir().join(format!("jf-missing-root-{}", new_id()));
+        let root = base.join("disk");
+        let lib = scanned_movies(&db, &[(&root, &["One (2024)"])]).await;
+        let before = item_at(&db, &movie_file(&root, "One (2024)")).await;
+
+        std::fs::rename(&root, base.join("unplugged")).unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+
+        assert_eq!(summary.items_removed, 0);
+        assert_eq!(item_at(&db, &movie_file(&root, "One (2024)")).await.id, before.id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn keeps_items_of_an_empty_root() {
+        let db = connect_in_memory().await.unwrap();
+        let base = std::env::temp_dir().join(format!("jf-empty-root-{}", new_id()));
+        let root = base.join("mount");
+        let lib = scanned_movies(&db, &[(&root, &["One (2024)"])]).await;
+
+        std::fs::remove_dir_all(root.join("One (2024)")).unwrap();
+        std::fs::write(root.join(".DS_Store"), b"").unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+
+        assert_eq!(summary.items_removed, 0);
+        assert_eq!(items_of(&db, &lib, "Movie").await.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn removes_a_deleted_file_of_a_root_that_holds_others() {
+        let db = connect_in_memory().await.unwrap();
+        let base = std::env::temp_dir().join(format!("jf-one-gone-{}", new_id()));
+        let lib = scanned_movies(&db, &[(&base, &["One (2024)", "Two (2024)"])]).await;
+
+        std::fs::remove_file(movie_file(&base, "One (2024)")).unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+
+        assert_eq!(summary.items_removed, 1);
+        let left = items_of(&db, &lib, "Movie").await;
+        assert_eq!(left.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Two"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn removes_the_items_of_a_path_the_library_no_longer_has() {
+        let db = connect_in_memory().await.unwrap();
+        let base = std::env::temp_dir().join(format!("jf-path-removed-{}", new_id()));
+        let (stays, goes) = (base.join("a"), base.join("b"));
+        let lib = scanned_movies(&db, &[(&stays, &["One (2024)"]), (&goes, &["Two (2024)"])]).await;
+
+        // The kept root is missing: that doesn't keep the removed one's items.
+        std::fs::rename(&stays, base.join("unplugged")).unwrap();
+        db.update_library_paths(&lib.id, &[stays.to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        let lib = db.get_library(&lib.id).await.unwrap().unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+
+        assert_eq!(summary.items_removed, 1);
+        let left = items_of(&db, &lib, "Movie").await;
+        assert_eq!(left.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["One"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn keeps_items_of_a_folder_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let db = connect_in_memory().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("jf-unreadable-{}", new_id()));
+        // The series' only season, and a movie folder next to a readable one.
+        let season = dir.join("shows").join("Example Show").join("Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        let episode = season.join("Example Show - S01E01.mkv");
+        std::fs::write(&episode, b"dummy").unwrap();
+        let movies = dir.join("movies");
+        let movie_lib = scanned_movies(&db, &[(&movies, &["One (2024)", "Two (2024)"])]).await;
+        let shows = db
+            .create_library("Shows", "tvshows", &[dir.join("shows").to_string_lossy().to_string()])
+            .await
+            .unwrap();
+        scan_library(&db, &shows, Path::new("/")).await.unwrap();
+        let series = items_of(&db, &shows, "Series").await;
+        assert_eq!(series.len(), 1);
+
+        let locked = [season.clone(), movies.join("One (2024)")];
+        let mode = |m| std::fs::Permissions::from_mode(m);
+        for folder in &locked {
+            std::fs::set_permissions(folder, mode(0o000)).unwrap();
+        }
+        // Root reads them anyway; then there is nothing to test.
+        let enforced = std::fs::read_dir(&locked[0]).is_err();
+        let shows_rescan = scan_library(&db, &shows, Path::new("/")).await;
+        let movies_rescan = scan_library(&db, &movie_lib, Path::new("/")).await;
+        for folder in &locked {
+            std::fs::set_permissions(folder, mode(0o755)).unwrap();
+        }
+
+        if enforced {
+            assert_eq!(shows_rescan.unwrap().items_removed, 0);
+            assert_eq!(movies_rescan.unwrap().items_removed, 0);
+            assert_eq!(items_of(&db, &shows, "Series").await[0].id, series[0].id);
+            assert_eq!(items_of(&db, &shows, "Episode").await.len(), 1);
+            assert_eq!(items_of(&db, &movie_lib, "Movie").await.len(), 2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
