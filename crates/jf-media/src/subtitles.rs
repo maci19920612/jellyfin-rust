@@ -190,7 +190,7 @@ fn parse_vtt_ts(ts: &str) -> Option<f64> {
 /// Shift all WebVTT cue timestamps by `-offset_secs` (positive `offset_secs` moves cues
 /// earlier, e.g. for seek offset; negative `offset_secs` delays cues).
 pub fn shift_vtt_timestamps(vtt: &str, offset_secs: f64) -> String {
-    if offset_secs.abs() <= 0.001 {
+    if !offset_secs.is_finite() || offset_secs.abs() <= 0.001 {
         return vtt.to_string();
     }
     let normalized = vtt.replace("\r\n", "\n");
@@ -1222,7 +1222,10 @@ fn format_embedded_ass_packet(data: &[u8], start_secs: f64, end_secs: f64) -> Op
     if cleaned.is_empty() {
         return None;
     }
-    if cleaned.len() >= "Dialogue:".len() && cleaned[.."Dialogue:".len()].eq_ignore_ascii_case("Dialogue:") {
+    if cleaned
+        .get(.."Dialogue:".len())
+        .is_some_and(|head| head.eq_ignore_ascii_case("Dialogue:"))
+    {
         return Some(format!("{}\n", cleaned.replace(['\r', '\n', '\0'], "")));
     }
     // Matroska ASS/SSA packet layout:
@@ -1519,5 +1522,13 @@ mod tests {
         );
         assert_eq!(format_embedded_ass_packet(b"", 0.0, 1.0), None);
         assert_eq!(format_embedded_ass_packet(b"broken", 0.0, 1.0), None);
+        // Invalid UTF-8 bytes decoded as U+FFFD must not panic on a byte-index slice boundary.
+        assert_eq!(
+            format_embedded_ass_packet(b"a\xff\xff\xff\xff,1,Default,,0,0,0,,Hi", 1.0, 2.0)
+                .as_deref(),
+            Some("Dialogue: 1,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n")
+        );
+        // Non-finite offset is a no-op for VTT too.
+        assert_eq!(shift_vtt_timestamps(vtt, f64::NAN), vtt);
     }
 }

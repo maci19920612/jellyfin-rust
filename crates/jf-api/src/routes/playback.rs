@@ -918,7 +918,7 @@ struct SubtitleQuery {
         SubtitleQuery,
     ),
     responses(
-        (status = 200, description = "Success", content_type = "text/*"),
+        (status = 200, description = "Success", content(("text/vtt"), ("application/x-subrip"), ("text/x-ssa"))),
         (status = 400, description = "Unsupported subtitle format or invalid offset"),
         (status = 401, description = "Not signed in"),
         (status = 404, description = "Not found"),
