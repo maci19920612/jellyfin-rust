@@ -55,7 +55,7 @@ A Jellyfin-compatible server: the REST and WebSocket API follows upstream Jellyf
   - `SessionsStart` on the WebSocket subscribes to the list of `GET /Sessions` (`push_sessions` in `src/ws.rs`): whatever changes that list must call `WsHub::sessions_changed` once it is stored. A socket that subscribes within 5 s of its opening only watches: it says nothing about its session's player (`Role`), so a home page neither keeps a dead playback listed nor makes its session one that takes commands.
   - Feature modules sit next to the routes: `refresh.rs` (metadata providers), `media_delete.rs`, `segments/`, `trickplay/`, `screen_grab.rs`, `missing.rs`.
 - **`jf-library`** walks the library folders and upserts rows into `items`.
-  - A scan removes only what it can see is gone: the items of a root that is missing, empty or outside the media dir, and of a folder the walk cannot read, are kept (`delete_missing_paths`).
+  - A scan removes only what it can see is gone: the items of a root that is missing, empty or outside the media dir, and of a folder the walk cannot read, are kept (`delete_missing_paths`). A scan that runs by itself (`ScanKind::Automatic`) also keeps the items of an empty folder below a root; one a person starts removes them.
   - Item identity is the file `path`. Series and seasons are container rows; a series has a folder path, or none when its episodes are loose files.
   - The metadata refresh (`jf-api/src/refresh.rs`, `apply_name`) renames items after the first provider that knows them, so lookups by name break after a refresh. The scanner therefore finds an existing series again by its folder path, or by the name its episodes were scanned under (`items.series_name`).
   - A series without a folder is removed when its last file is gone.

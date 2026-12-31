@@ -22,11 +22,25 @@ pub struct ScanSummary {
     pub items_removed: u64,
 }
 
-pub async fn scan_all_libraries(db: &Db, media_dir: &Path) -> anyhow::Result<ScanSummary> {
+/// Who asked for a scan, which decides what it removes below a library root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanKind {
+    /// Runs by itself. A folder that is there but empty keeps its items: it may be the mount
+    /// point of a disk that isn't mounted.
+    Automatic,
+    /// A person asked for it: the items of an emptied folder go, so that it can be cleaned up.
+    Manual,
+}
+
+pub async fn scan_all_libraries(
+    db: &Db,
+    media_dir: &Path,
+    kind: ScanKind,
+) -> anyhow::Result<ScanSummary> {
     let libraries = db.list_libraries().await?;
     let mut total = ScanSummary::default();
     for lib in libraries {
-        let s = scan_library(db, &lib, media_dir).await?;
+        let s = scan_library(db, &lib, media_dir, kind).await?;
         total.libraries_scanned += 1;
         total.items_upserted += s.items_upserted;
         total.items_removed += s.items_removed;
@@ -53,13 +67,15 @@ fn is_bare(root: &Path) -> bool {
 /// Scans each library root. What cannot be looked at keeps its items: a root that is missing,
 /// unreadable or empty (a disk that isn't mounted), one that resolves outside `media_dir` (swapped
 /// for a symlink out of it, or left out by a narrower media dir), and any folder or file the walk
-/// cannot read. Items of a path that is no longer the library's are removed. Items keep paths under
+/// cannot read, and in an automatic scan any empty folder with items. Items of a path that is no
+/// longer the library's are removed. Items keep paths under
 /// the root as stored, so their ids survive; files are checked again when they are opened. The
 /// walk follows no symlinks below the root.
 pub async fn scan_library(
     db: &Db,
     lib: &LibraryRow,
     media_dir: &Path,
+    kind: ScanKind,
 ) -> anyhow::Result<ScanSummary> {
     let mut summary = ScanSummary {
         libraries_scanned: 1,
@@ -120,6 +136,18 @@ pub async fn scan_library(
                     continue;
                 }
             };
+            if kind == ScanKind::Automatic
+                && entry.depth() > 0
+                && entry.file_type().is_dir()
+                && is_bare(entry.path())
+            {
+                let folder = entry.path().to_string_lossy().into_owned();
+                if db.has_items_below(&lib.id, &folder).await? {
+                    warn!(library = %lib.name, path = %folder, "folder is empty, keeping its items: a scan started by hand removes them");
+                    kept_paths.push(folder);
+                }
+                continue;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -878,7 +906,7 @@ mod tests {
             .create_library("Movies", "movies", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         (db, lib, dir, file)
     }
 
@@ -894,7 +922,7 @@ mod tests {
         item.overview = Some("Edited overview".into());
         db.upsert_item(&item).await.unwrap();
 
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         let after = item_at(&db, &file).await;
         assert_eq!(after.id, item.id);
         assert_eq!(after.name, "Edited Name");
@@ -907,7 +935,7 @@ mod tests {
         let (db, lib, dir, file) = scanned_movie("nfo").await;
         let nfo = file.with_extension("nfo");
         std::fs::write(&nfo, "<movie><title>New Title</title></movie>").unwrap();
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         let item = item_at(&db, &file).await;
         assert_eq!(item.name, "New Title");
 
@@ -917,7 +945,7 @@ mod tests {
         };
         db.set_item_locks(&item.id, &locks).await.unwrap();
         std::fs::write(&nfo, "<movie><title>Newer Title</title></movie>").unwrap();
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         assert_eq!(item_at(&db, &file).await.name, "New Title");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -933,7 +961,7 @@ mod tests {
             .unwrap();
         std::fs::write(file.parent().unwrap().join("poster.jpg"), b"img").unwrap();
 
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         let primary = db.get_item_image(&item.id, "Primary").await.unwrap().unwrap();
         assert_eq!(primary.path, chosen.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
@@ -949,7 +977,7 @@ mod tests {
         let poster = file.parent().unwrap().join("poster.jpg");
         std::fs::write(&poster, b"img").unwrap();
 
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         let primary = db.get_item_image(&item.id, "Primary").await.unwrap().unwrap();
         assert_eq!(primary.path, poster.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
@@ -966,7 +994,7 @@ mod tests {
         db.set_item_locks(&item.id, &locks).await.unwrap();
         std::fs::write(file.parent().unwrap().join("poster.jpg"), b"img").unwrap();
 
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         assert!(db.get_item_image(&item.id, "Primary").await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -987,7 +1015,7 @@ mod tests {
             .create_library("Shows", "tvshows", &[dir.join("shows").to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &shows, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &shows, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         let series = db.find_items_by_provider_id("Series", "Tvdb", "123").await.unwrap();
         assert_eq!(series.len(), 1, "series ids from the folder name");
 
@@ -995,7 +1023,7 @@ mod tests {
             .create_library("Movies", "movies", &[dir.join("movies").to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &movies, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &movies, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         let movie = db.get_item_by_path(&movie_path.to_string_lossy()).await.unwrap().unwrap();
         let ids = movie.provider_ids();
         assert_eq!(ids.get("Tmdb").map(String::as_str), Some("55"), "{ids:?}");
@@ -1008,7 +1036,7 @@ mod tests {
         enriched.set_provider_ids(&more);
         enriched.tagline = Some("A tagline".into());
         db.upsert_item(&enriched).await.unwrap();
-        scan_library(&db, &movies, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &movies, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
         let again = db.get_item_by_path(&movie_path.to_string_lossy()).await.unwrap().unwrap();
         assert_eq!(again.provider_ids().get("Tvdb").map(String::as_str), Some("9"));
         assert_eq!(again.provider_ids().get("Tmdb").map(String::as_str), Some("55"));
@@ -1034,12 +1062,12 @@ mod tests {
             .create_library("Movies", "movies", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        let summary = scan_library(&db, &lib, &dir).await.unwrap();
+        let summary = scan_library(&db, &lib, &dir, ScanKind::Manual).await.unwrap();
         assert_eq!(summary.items_upserted, 1);
 
         // Now place .ignore in root — should skip entire library root and prune existing
         std::fs::write(dir.join(".ignore"), b"").unwrap();
-        let summary2 = scan_library(&db, &lib, &dir).await.unwrap();
+        let summary2 = scan_library(&db, &lib, &dir, ScanKind::Manual).await.unwrap();
         assert_eq!(summary2.items_upserted, 0);
         assert_eq!(summary2.items_removed, 1);
 
@@ -1065,7 +1093,7 @@ mod tests {
             .create_library("Shows", "tvshows", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &lib, std::path::Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, std::path::Path::new("/"), ScanKind::Manual).await.unwrap();
 
         for (file, expected) in &files {
             let path = season.join(file).to_string_lossy().to_string();
@@ -1106,15 +1134,15 @@ mod tests {
             .create_library("Mixed", "mixed", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
         let series = items_of(&db, &lib, "Series").await;
         assert_eq!(series.len(), 1);
         rename(&db, &series[0], "Example Show: The Sequel").await;
 
         // A rescan, then one with a new episode.
-        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
         std::fs::write(file(3), b"dummy").unwrap();
-        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
 
         let after = items_of(&db, &lib, "Series").await;
         let names: Vec<_> = after.iter().map(|s| (s.id.as_str(), s.name.as_str())).collect();
@@ -1139,12 +1167,12 @@ mod tests {
             .create_library("Shows", "tvshows", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
         let series = items_of(&db, &lib, "Series").await;
         assert_eq!(series.len(), 1);
         rename(&db, &series[0], "Example Show: The Sequel").await;
 
-        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
 
         let after = items_of(&db, &lib, "Series").await;
         assert_eq!(after.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [series[0].id.as_str()]);
@@ -1164,12 +1192,12 @@ mod tests {
             .create_library("Mixed", "mixed", &[dir.to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
         let show = item_at(&db, &gone).await.series_id.unwrap();
         assert_eq!(items_of(&db, &lib, "Series").await.len(), 2);
 
         std::fs::remove_file(&gone).unwrap();
-        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
 
         let series = items_of(&db, &lib, "Series").await;
         assert_eq!(series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Other Show"]);
@@ -1199,7 +1227,7 @@ mod tests {
         let roots = [&inside, &escape].map(|p| p.to_string_lossy().to_string());
         let lib = db.create_library("Movies", "movies", &roots).await.unwrap();
 
-        let summary = scan_library(&db, &lib, &media).await.unwrap();
+        let summary = scan_library(&db, &lib, &media, ScanKind::Manual).await.unwrap();
         assert_eq!(summary.items_upserted, 1);
         let stored = inside.join("Movie (2024)").join("Movie (2024).mp4");
         let item = db.get_item_by_path(&stored.to_string_lossy()).await.unwrap();
@@ -1227,10 +1255,10 @@ mod tests {
         let stored = root.join("Movie (2024)").join("Movie (2024).mp4");
         let stored = stored.to_string_lossy();
 
-        scan_library(&db, &lib, &media).await.unwrap();
+        scan_library(&db, &lib, &media, ScanKind::Manual).await.unwrap();
         let first = db.get_item_by_path(&stored).await.unwrap();
         let first = first.expect("the item is stored under the library's own root");
-        let rescan = scan_library(&db, &lib, &media).await.unwrap();
+        let rescan = scan_library(&db, &lib, &media, ScanKind::Manual).await.unwrap();
         assert_eq!(rescan.items_removed, 0);
         let second = db.get_item_by_path(&stored).await.unwrap().unwrap();
         assert_eq!(second.id, first.id);
@@ -1249,7 +1277,7 @@ mod tests {
         }
         let paths = roots.clone().map(|p| p.to_string_lossy().to_string());
         let lib = db.create_library("Movies", "movies", &paths).await.unwrap();
-        let summary = scan_library(&db, &lib, &base).await.unwrap();
+        let summary = scan_library(&db, &lib, &base, ScanKind::Manual).await.unwrap();
         assert_eq!(summary.items_upserted, 2);
         let b_path = roots[1].join("Movie B (2024)").join("Movie B (2024).mp4");
         let b_path = b_path.to_string_lossy();
@@ -1259,7 +1287,7 @@ mod tests {
         // Root a isn't left empty.
         std::fs::write(roots[0].join("notes.txt"), b"").unwrap();
         std::fs::remove_dir_all(roots[0].join("Movie A (2024)")).unwrap();
-        let summary = scan_library(&db, &lib, &base.join("media")).await.unwrap();
+        let summary = scan_library(&db, &lib, &base.join("media"), ScanKind::Manual).await.unwrap();
         assert_eq!(summary.items_removed, 1, "only root a's missing item is removed");
         let kept = db.get_item_by_path(&b_path).await.unwrap();
         assert_eq!(kept.map(|item| item.id), Some(b.id));
@@ -1277,7 +1305,7 @@ mod tests {
         }
         let paths: Vec<String> = roots.iter().map(|(r, _)| r.to_string_lossy().to_string()).collect();
         let lib = db.create_library("Movies", "movies", &paths).await.unwrap();
-        scan_library(db, &lib, Path::new("/")).await.unwrap();
+        scan_library(db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
         lib
     }
 
@@ -1294,7 +1322,7 @@ mod tests {
         let before = item_at(&db, &movie_file(&root, "One (2024)")).await;
 
         std::fs::rename(&root, base.join("unplugged")).unwrap();
-        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
 
         assert_eq!(summary.items_removed, 0);
         assert_eq!(item_at(&db, &movie_file(&root, "One (2024)")).await.id, before.id);
@@ -1310,7 +1338,7 @@ mod tests {
 
         std::fs::remove_dir_all(root.join("One (2024)")).unwrap();
         std::fs::write(root.join(".DS_Store"), b"").unwrap();
-        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
 
         assert_eq!(summary.items_removed, 0);
         assert_eq!(items_of(&db, &lib, "Movie").await.len(), 1);
@@ -1324,7 +1352,7 @@ mod tests {
         let lib = scanned_movies(&db, &[(&base, &["One (2024)", "Two (2024)"])]).await;
 
         std::fs::remove_file(movie_file(&base, "One (2024)")).unwrap();
-        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
 
         assert_eq!(summary.items_removed, 1);
         let left = items_of(&db, &lib, "Movie").await;
@@ -1345,7 +1373,7 @@ mod tests {
             .await
             .unwrap();
         let lib = db.get_library(&lib.id).await.unwrap().unwrap();
-        let summary = scan_library(&db, &lib, Path::new("/")).await.unwrap();
+        let summary = scan_library(&db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
 
         assert_eq!(summary.items_removed, 1);
         let left = items_of(&db, &lib, "Movie").await;
@@ -1370,7 +1398,7 @@ mod tests {
             .create_library("Shows", "tvshows", &[dir.join("shows").to_string_lossy().to_string()])
             .await
             .unwrap();
-        scan_library(&db, &shows, Path::new("/")).await.unwrap();
+        scan_library(&db, &shows, Path::new("/"), ScanKind::Manual).await.unwrap();
         let series = items_of(&db, &shows, "Series").await;
         assert_eq!(series.len(), 1);
 
@@ -1381,8 +1409,8 @@ mod tests {
         }
         // Root reads them anyway; then there is nothing to test.
         let enforced = std::fs::read_dir(&locked[0]).is_err();
-        let shows_rescan = scan_library(&db, &shows, Path::new("/")).await;
-        let movies_rescan = scan_library(&db, &movie_lib, Path::new("/")).await;
+        let shows_rescan = scan_library(&db, &shows, Path::new("/"), ScanKind::Manual).await;
+        let movies_rescan = scan_library(&db, &movie_lib, Path::new("/"), ScanKind::Manual).await;
         for folder in &locked {
             std::fs::set_permissions(folder, mode(0o755)).unwrap();
         }
@@ -1395,5 +1423,77 @@ mod tests {
             assert_eq!(items_of(&db, &movie_lib, "Movie").await.len(), 2);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Movies at two depths below the root, the mount point-like `disk` among them.
+    async fn movies_on_a_disk(db: &Db, base: &Path) -> LibraryRow {
+        let lib = scanned_movies(db, &[(base, &["One (2024)"])]).await;
+        for folder in ["disk/Two (2024)", "disk/more/Three (2024)"] {
+            let folder = base.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            std::fs::write(folder.join(format!("{name}.mp4")), b"dummy").unwrap();
+        }
+        scan_library(db, &lib, Path::new("/"), ScanKind::Manual).await.unwrap();
+        assert_eq!(items_of(db, &lib, "Movie").await.len(), 3);
+        lib
+    }
+
+    /// Leaves `folder` as an unmounted disk does: there, with nothing but hidden files.
+    fn empty_out(folder: &Path) {
+        std::fs::remove_dir_all(folder).unwrap();
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join(".DS_Store"), b"").unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_automatic_scan_keeps_the_items_of_an_empty_folder_and_a_manual_one_does_not() {
+        // The mount point itself, and a folder deeper down.
+        for (emptied, gone) in [("disk", 2), ("disk/more", 1)] {
+            let db = connect_in_memory().await.unwrap();
+            let base = std::env::temp_dir().join(format!("jf-empty-folder-{}", new_id()));
+            let lib = movies_on_a_disk(&db, &base).await;
+            empty_out(&base.join(emptied));
+
+            let summary = scan_library(&db, &lib, Path::new("/"), ScanKind::Automatic)
+                .await
+                .unwrap();
+            assert_eq!(summary.items_removed, 0, "{emptied}");
+            let summary = scan_library(&db, &lib, Path::new("/"), ScanKind::Manual)
+                .await
+                .unwrap();
+            assert_eq!(summary.items_removed, gone, "{emptied}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[tokio::test]
+    async fn both_kinds_of_scan_remove_a_folder_that_is_gone() {
+        for kind in [ScanKind::Automatic, ScanKind::Manual] {
+            let db = connect_in_memory().await.unwrap();
+            let base = std::env::temp_dir().join(format!("jf-gone-folder-{}", new_id()));
+            let lib = movies_on_a_disk(&db, &base).await;
+            std::fs::remove_dir_all(base.join("disk")).unwrap();
+
+            let summary = scan_library(&db, &lib, Path::new("/"), kind).await.unwrap();
+            assert_eq!(summary.items_removed, 2, "{kind:?}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[tokio::test]
+    async fn both_kinds_of_scan_keep_the_items_of_a_missing_or_empty_root() {
+        for kind in [ScanKind::Automatic, ScanKind::Manual] {
+            let db = connect_in_memory().await.unwrap();
+            let base = std::env::temp_dir().join(format!("jf-gone-root-{}", new_id()));
+            let lib = scanned_movies(&db, &[(&base, &["One (2024)"])]).await;
+
+            empty_out(&base);
+            let summary = scan_library(&db, &lib, Path::new("/"), kind).await.unwrap();
+            assert_eq!(summary.items_removed, 0, "empty, {kind:?}");
+            std::fs::remove_dir_all(&base).unwrap();
+            let summary = scan_library(&db, &lib, Path::new("/"), kind).await.unwrap();
+            assert_eq!(summary.items_removed, 0, "missing, {kind:?}");
+        }
     }
 }

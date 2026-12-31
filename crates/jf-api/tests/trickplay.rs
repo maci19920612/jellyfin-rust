@@ -48,7 +48,7 @@ async fn fixture(name: &str) -> Fixture {
         .create_library("Shows", "tvshows", &[media.path().to_string_lossy().into_owned()])
         .await
         .unwrap();
-    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&h.state.db, &library, &h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     let episode = h.state.db.get_item_by_path(&file.to_string_lossy()).await.unwrap().expect("scanned episode");
     settings::save(
         &h.state.db,
@@ -206,7 +206,7 @@ async fn a_scan_makes_sheets_where_asked_and_drops_those_of_removed_files() {
     assert_eq!(fx.rows().await.len(), 1);
 
     std::fs::remove_file(&fx.file).unwrap();
-    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     assert!(fx.h.state.db.get_item_by_id(&fx.episode_id).await.unwrap().is_none());
     // A folder of sheets nothing lists goes too.
     let stray = trickplay::data_root(&fx.h.state.data_dir, "ffff0000000000000000000000000000");
@@ -537,7 +537,7 @@ async fn two_videos_of_one_name_do_not_share_a_trickplay_folder() {
     let fx = fixture("tp_stem").await;
     let twin = fx.file.with_extension("mp4");
     std::fs::copy(&fx.file, &twin).unwrap();
-    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     let twin_id = fx.h.state.db.get_item_by_path(&twin.to_string_lossy()).await.unwrap().unwrap().id;
     assert_ne!(twin_id, fx.episode_id);
     fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "SaveTrickplayWithMedia": true })).await;
@@ -593,7 +593,7 @@ async fn a_blocking_scan_waits_for_new_and_changed_videos_only() {
     let scan = chrono::Utc::now();
     let second = fx.file.with_file_name("Show - S01E02.mkv");
     std::fs::copy(&fx.file, &second).unwrap();
-    jf_library::scan_library(db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     trickplay::after_scan(&fx.h.state, scan).await;
     let new_id = db.get_item_by_path(&second.to_string_lossy()).await.unwrap().unwrap().id;
     assert_eq!(db.get_trickplay_infos(&new_id).await.unwrap().len(), 1);
@@ -605,7 +605,7 @@ async fn a_blocking_scan_waits_for_new_and_changed_videos_only() {
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
     std::fs::File::options().write(true).open(&fx.file).unwrap().set_modified(later).unwrap();
     let scan = chrono::Utc::now();
-    jf_library::scan_library(db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     trickplay::after_scan(&fx.h.state, scan).await;
     assert_ne!(fx.rows().await[0].created_at, made);
     assert_eq!(db.get_trickplay_infos(&new_id).await.unwrap()[0].created_at, kept);
@@ -618,7 +618,7 @@ async fn a_scan_makes_sheets_for_videos_scanned_before_trickplay_was_switched_on
     fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": true }))
         .await;
     let scan = chrono::Utc::now();
-    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     trickplay::after_scan(&fx.h.state, scan).await;
     assert_eq!(wait_for_rows(&fx).await.len(), 1);
 }
@@ -629,7 +629,7 @@ async fn a_scan_fills_no_gaps_where_extracting_during_scans_is_off() {
     fx.set_switches(json!({ "EnableTrickplayImageExtraction": true, "ExtractTrickplayImagesDuringLibraryScan": false }))
         .await;
     let scan = chrono::Utc::now();
-    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     trickplay::after_scan(&fx.h.state, scan).await;
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert!(fx.rows().await.is_empty());
@@ -670,7 +670,7 @@ async fn a_trickplay_folder_that_cannot_be_deleted_does_not_stop_deleting_a_seas
     let fx = fixture("tp_delete_locked").await;
     let second = fx.file.with_file_name("Show - S01E02.mkv");
     std::fs::copy(&fx.file, &second).unwrap();
-    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&fx.h.state.db, &fx.library, &fx.h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     let db = &fx.h.state.db;
     let second_id = db.get_item_by_path(&second.to_string_lossy()).await.unwrap().unwrap().id;
     let season = db.get_item_by_id(&fx.episode_id).await.unwrap().unwrap().season_id.unwrap();

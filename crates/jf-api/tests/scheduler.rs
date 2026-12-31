@@ -18,6 +18,7 @@ use jf_api::scheduler::{
 use jf_api::segments::extract::spawn_after_scan;
 use jf_api::tasks::TaskManager;
 use jf_api::trickplay;
+use jf_library::ScanKind;
 use jf_plugin_sdk::manifest::Manifest;
 use jf_plugins::ActivePlugin;
 use tokio::sync::Notify;
@@ -778,7 +779,7 @@ async fn scheduled_scan_holds_the_scan_flag_and_tells_clients() {
     let (h, _clock) = harness_at("scheduled_scan", start).await;
     let mut events = h.state.ws_hub.subscribe();
 
-    assert!(h.state.start_scheduled_task("RefreshLibrary").await);
+    assert!(h.state.start_scheduled_task("RefreshLibrary", ScanKind::Manual).await);
     assert!(h.state.library_scan_running());
     assert!(!h.state.trigger_library_scan(), "no second scan beside the scheduled one");
 
@@ -843,7 +844,7 @@ async fn segment_step_after_a_scan_does_not_move_the_full_run() {
     assert!(task.last_execution_result.is_none());
     assert_eq!(task.next_run_time_utc.as_deref(), Some(start.to_rfc3339().as_str()));
 
-    assert!(h.state.start_scheduled_task(SEGMENTS).await);
+    assert!(h.state.start_scheduled_task(SEGMENTS, ScanKind::Manual).await);
     wait_until_idle(&h, SEGMENTS).await;
     clock.advance(Duration::from_secs(11 * 3600));
     spawn_after_scan(&h.state).await.unwrap();
@@ -908,4 +909,50 @@ async fn a_startup_time_in_the_future_is_ignored() {
     tasks.mark_finished("RefreshLibrary", last.to_rfc3339(), None).await;
     let interval = tasks.get("RefreshLibrary").await.unwrap();
     assert_eq!(next(&interval), last + chrono::Duration::hours(12));
+}
+
+/// The scheduler's own run keeps what an emptied folder held; "Run" removes it.
+#[tokio::test]
+async fn only_a_scan_a_person_starts_removes_an_emptied_folders_items() {
+    let media = std::env::temp_dir().join(format!("jf_scan_kind_{}", std::process::id()));
+    let movies = media.join("movies");
+    for name in ["One (2024)", "disk/Two (2024)"] {
+        let folder = movies.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.file_name().unwrap().to_str().unwrap().to_string() + ".mp4";
+        std::fs::write(folder.join(file), b"dummy").unwrap();
+    }
+    let start = utc(2026, 12, 30, 4, 0, 0);
+    let clock = FakeClock::utc(start);
+    let mut h = TestHarness::new_with_media("scan_kind", media.clone()).await;
+    h.state = h
+        .state
+        .clone()
+        .with_task_clock(Arc::new(clock.clone()))
+        .with_startup_grace(Duration::ZERO);
+    h.app = jf_api::build_router(h.state.clone());
+    let (token, _) = h.complete_setup_and_login().await;
+    let paths = [movies.to_string_lossy().to_string()];
+    let lib = h.state.db.create_library("Movies", "movies", &paths).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &media, ScanKind::Manual)
+        .await
+        .unwrap();
+    let count = || async { h.state.db.count_segment_items().await.unwrap() };
+    assert_eq!(count().await, 2);
+
+    // The disk mounted at "disk" is gone, and its mount point is left.
+    std::fs::remove_dir_all(movies.join("disk")).unwrap();
+    std::fs::create_dir(movies.join("disk")).unwrap();
+
+    let out = h.state.task_scheduler().tick().await;
+    assert!(out.started.contains(&"RefreshLibrary".to_string()), "{out:?}");
+    wait_until_idle(&h, "RefreshLibrary").await;
+    assert_eq!(count().await, 2, "the scheduled scan keeps them");
+
+    let uri = "/ScheduledTasks/Running/RefreshLibrary";
+    let (st, _) = h.json_req(Method::POST, uri, Some(&token), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    wait_until_idle(&h, "RefreshLibrary").await;
+    assert_eq!(count().await, 1, "a scan started by hand removes them");
+    let _ = std::fs::remove_dir_all(&media);
 }

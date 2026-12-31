@@ -17,7 +17,7 @@ async fn movie_library(h: &TestHarness, name: &str, title: &str, people: Value) 
     let lib = h.state.db.create_library(name, "movies", &[dir.to_string_lossy().to_string()]).await.unwrap();
     let options = json!({ "DisabledMetadataFetchers": OFFLINE, "DisabledImageFetchers": OFFLINE });
     h.state.db.set_library_options(&lib.id, &options.to_string()).await.unwrap();
-    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     let (rows, _) = h
         .state
         .db

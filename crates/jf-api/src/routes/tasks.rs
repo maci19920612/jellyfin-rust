@@ -91,7 +91,9 @@ async fn start_task(
     if state.tasks.get(&task_id).await.is_none() {
         return Err(ApiError::NotFound(format!("Task {task_id} not found")));
     }
-    state.start_scheduled_task(&task_id).await;
+    state
+        .start_scheduled_task(&task_id, jf_library::ScanKind::Manual)
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -97,7 +97,7 @@ pub async fn tv_library_with(h: &TestHarness, manifest: &str, settings: Value, d
     let lib = h.state.db.create_library("Shows", "tvshows", &[root]).await.unwrap();
     let options = json!({ "DisabledMetadataFetchers": disabled, "DisabledImageFetchers": disabled });
     h.state.db.set_library_options(&lib.id, &options.to_string()).await.unwrap();
-    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir).await.unwrap();
+    jf_library::scan_library(&h.state.db, &lib, &h.state.media_dir, jf_library::ScanKind::Manual).await.unwrap();
     h.state.db.get_library(&lib.id).await.unwrap().unwrap()
 }
 

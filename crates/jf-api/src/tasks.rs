@@ -90,7 +90,7 @@ impl TaskManager {
                     interval_ticks: Some(12 * TICKS_PER_HOUR),
                     time_of_day_ticks: None,
                 }],
-                description: "Scans your media libraries for new, updated, and removed files."
+                description: "Scans your media libraries for new, updated, and removed files. On schedule, a folder that has become empty keeps its items, as it may be a disk that isn't mounted; running the task removes them."
                     .to_string(),
                 category: "Library".to_string(),
                 is_hidden: false,

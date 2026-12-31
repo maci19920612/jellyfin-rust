@@ -77,7 +77,7 @@ async fn stream_refuses_symlink_escape() {
     h.app = build_router(h.state.clone());
     let (tok, _) = h.complete_setup_and_login().await;
     add_library(&h, &tok, "Shows", &media.join("Shows")).await;
-    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir, jf_library::ScanKind::Manual)
         .await
         .unwrap();
 

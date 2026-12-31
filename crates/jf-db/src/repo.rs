@@ -1034,6 +1034,24 @@ impl Db {
         qb.build_query_as().fetch_all(&self.pool).await
     }
 
+    /// Whether the library has an item with a file or folder somewhere below `folder`.
+    pub async fn has_items_below(
+        &self,
+        library_id: &str,
+        folder: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let prefix = format!("{folder}{}", std::path::MAIN_SEPARATOR);
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM items
+             WHERE library_id = ? AND is_virtual = 0 AND substr(path, 1, length(?)) = ?)",
+        )
+        .bind(library_id)
+        .bind(&prefix)
+        .bind(&prefix)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Deletes the library's items whose path is not in `present_paths`, except those at, under
     /// or above one of `kept_paths`: what a scan could not look at. Above, so that a series
     /// stays when the only folder with its episodes cannot be read.

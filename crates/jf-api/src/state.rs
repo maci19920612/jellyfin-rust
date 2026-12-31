@@ -6,6 +6,7 @@ use std::time::Duration;
 use chrono::Utc;
 use jf_auth::stream_token::StreamScope;
 use jf_db::{Db, ItemAccess, ItemRow, LibraryRow, UserRow};
+use jf_library::ScanKind;
 use jf_media::{HwAccel, TranscodeLimits, TranscodeManager};
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -362,7 +363,7 @@ impl AppState {
         };
         let state = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = state.run_library_scan(library, guard).await {
+            if let Err(err) = state.run_library_scan(library, ScanKind::Manual, guard).await {
                 error!(error = %err, "background library scan failed");
             }
         });
@@ -375,14 +376,15 @@ impl AppState {
     async fn run_library_scan(
         &self,
         library: Option<LibraryRow>,
+        kind: ScanKind,
         _guard: ScanGuard,
     ) -> anyhow::Result<()> {
         let only = library.as_ref().map(|l| l.name.as_str());
         info!(library = ?only, "starting background library scan");
         let started = Utc::now();
         let summary = match &library {
-            Some(lib) => jf_library::scan_library(&self.db, lib, &self.media_dir).await,
-            None => jf_library::scan_all_libraries(&self.db, &self.media_dir).await,
+            Some(lib) => jf_library::scan_library(&self.db, lib, &self.media_dir, kind).await,
+            None => jf_library::scan_all_libraries(&self.db, &self.media_dir, kind).await,
         }?;
         crate::segments::extract::spawn_after_scan(self);
         let library_id = library.as_ref().map(|l| l.id.as_str());
@@ -437,12 +439,12 @@ impl AppState {
                 if let Ok(libs) = state.db.list_libraries().await
                     && let Some(lib) = libs.into_iter().find(|l| l.id == *lid)
                     && let Err(e) =
-                        jf_library::scan_library(&state.db, &lib, &state.media_dir).await
+                        jf_library::scan_library(&state.db, &lib, &state.media_dir, ScanKind::Manual).await
                 {
                     error!(error = %e, library = %lib.name, "library scan before metadata refresh failed");
                 }
             } else if let Err(e) =
-                jf_library::scan_all_libraries(&state.db, &state.media_dir).await
+                jf_library::scan_all_libraries(&state.db, &state.media_dir, ScanKind::Manual).await
             {
                 error!(error = %e, "library scan before metadata refresh failed");
             }
@@ -560,9 +562,10 @@ impl AppState {
     }
 
     /// Attempts to start a scheduled task immediately, returning `false` if it is already running,
-    /// does not exist, or is the library scan while another scan runs. Acquires the task's running lock before spawning so concurrent manual
+    /// does not exist, or is the library scan while another scan runs. `kind` says who asked: it
+    /// matters to the library scan. Acquires the task's running lock before spawning so concurrent manual
     /// and scheduled triggers can never overlap.
-    pub async fn start_scheduled_task(&self, task_id: &str) -> bool {
+    pub async fn start_scheduled_task(&self, task_id: &str, kind: ScanKind) -> bool {
         // The scan task doesn't start beside another scan: the scheduler tries again.
         let scan = match task_id {
             "RefreshLibrary" => match self.try_begin_scan() {
@@ -584,7 +587,7 @@ impl AppState {
                 .run_task_guarded(&id, started, async move {
                     match work_id.as_str() {
                         "RefreshLibrary" => work_state
-                            .run_library_scan(None, scan.expect("taken above"))
+                            .run_library_scan(None, kind, scan.expect("taken above"))
                             .await
                             .err()
                             .map(|e| e.to_string()),
@@ -624,7 +627,7 @@ impl AppState {
         let id = task_id.to_string();
         let state = self.clone();
         tokio::spawn(async move {
-            state.start_scheduled_task(&id).await;
+            state.start_scheduled_task(&id, ScanKind::Manual).await;
         });
     }
 }
@@ -678,6 +681,10 @@ impl crate::scheduler::TaskRunner for AppStateRunner {
         task_id: String,
         _started_at: chrono::DateTime<Utc>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
-        Box::pin(async move { self.state.start_scheduled_task(&task_id).await })
+        Box::pin(async move {
+            self.state
+                .start_scheduled_task(&task_id, ScanKind::Automatic)
+                .await
+        })
     }
 }
