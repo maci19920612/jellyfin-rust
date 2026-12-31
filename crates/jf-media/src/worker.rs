@@ -64,6 +64,8 @@ pub enum WorkerRequest {
     ExtractSubtitle {
         path: PathBuf,
         stream_index: i32,
+        #[serde(default)]
+        format: crate::subtitles::SubtitleFormat,
     },
     ResolveStart {
         path: PathBuf,
@@ -368,9 +370,24 @@ fn run(request: WorkerRequest) -> i32 {
         } => respond(Ok(crate::transcode::resize_image_jpeg_sync(
             &src, &dst, max_width, max_height, quality,
         ))),
-        WorkerRequest::ExtractSubtitle { path, stream_index } => respond(
-            crate::subtitles::extract_subtitle_sync(&path, stream_index).map_err(|e| e.to_string()),
-        ),
+        WorkerRequest::ExtractSubtitle {
+            path,
+            stream_index,
+            format,
+        } => {
+            use crate::subtitles::{ExtractOutcome, SubtitleError};
+            let outcome = match crate::subtitles::extract_subtitle_sync(&path, stream_index, format)
+            {
+                Ok(text) => Ok(ExtractOutcome::Ok(text)),
+                Err(SubtitleError::NotFound) => Ok(ExtractOutcome::NotFound),
+                Err(SubtitleError::UnsupportedFormat(msg)) => {
+                    Ok(ExtractOutcome::UnsupportedFormat(msg))
+                }
+                Err(SubtitleError::TooLarge(max)) => Ok(ExtractOutcome::TooLarge(max)),
+                Err(e) => Err(e.to_string()),
+            };
+            respond(outcome)
+        }
         WorkerRequest::ResolveStart { path, secs } => respond(Ok(
             crate::subtitles::resolve_actual_start_secs_sync(&path, secs),
         )),
@@ -540,6 +557,7 @@ mod tests {
         let request = WorkerRequest::ExtractSubtitle {
             path: "/media/a.mkv".into(),
             stream_index: 2,
+            format: crate::subtitles::SubtitleFormat::Vtt,
         };
         assert_eq!(request.timeout(), Some(Duration::from_secs(600)));
     }
@@ -616,7 +634,8 @@ mod tests {
         assert_eq!(
             policy(WorkerRequest::ExtractSubtitle {
                 path: media(),
-                stream_index: 2
+                stream_index: 2,
+                format: crate::subtitles::SubtitleFormat::Ass,
             }),
             (read(), vec![], Some(120))
         );

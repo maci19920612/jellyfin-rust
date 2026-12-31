@@ -13,8 +13,9 @@ use jf_db::new_id;
 use jf_media::{
     DEFAULT_AUDIO_BITRATE,
     apply_vtt_position, build_master_playlist_with_codecs, discover_external_subtitles,
-    extract_embedded_subtitle_vtt, load_external_subtitle_vtt, resolve_actual_start_secs,
-    shift_vtt_timestamps, HlsParams, SessionDenied, SessionRequester, TranscodeError,
+    extract_embedded_subtitle, load_external_subtitle, resolve_actual_start_secs,
+    shift_subtitle_timestamps, HlsParams, SessionDenied, SessionRequester, SubtitleError,
+    SubtitleFormat, TranscodeError,
 };
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
@@ -913,11 +914,12 @@ struct SubtitleQuery {
         ("item_id" = String, Path, description = "Item id"),
         ("media_source_id" = String, Path, description = "Media source id"),
         ("index" = i32, Path, description = "Subtitle stream index"),
-        ("format" = String, Path, description = "Subtitle format, such as vtt or srt"),
+        ("format" = String, Path, description = "Subtitle format: vtt, srt, ass or ssa"),
         SubtitleQuery,
     ),
     responses(
         (status = 200, description = "Success", content_type = "text/*"),
+        (status = 400, description = "Unsupported subtitle format or invalid offset"),
         (status = 401, description = "Not signed in"),
         (status = 404, description = "Not found"),
     ),
@@ -926,9 +928,16 @@ struct SubtitleQuery {
 async fn get_subtitle(
     auth: MediaAuth,
     State(state): State<AppState>,
-    Path((item_id, _media_source_id, index, _format)): Path<(String, String, i32, String)>,
+    Path((item_id, _media_source_id, index, format)): Path<(String, String, i32, String)>,
     Query(q): Query<SubtitleQuery>,
 ) -> Result<Response, ApiError> {
+    let subtitle_format = SubtitleFormat::parse(&format).ok_or_else(|| {
+        ApiError::BadRequest(format!("Unsupported subtitle format: {format}"))
+    })?;
+    let user_offset = q.offset_seconds.unwrap_or(0.0);
+    if !user_offset.is_finite() {
+        return Err(ApiError::BadRequest("Invalid offsetSeconds".to_string()));
+    }
     let user = auth.authorize_item(&state, &item_id).await?;
     let item = state.get_accessible_item(&user, &item_id).await?;
     let path_str = item
@@ -945,26 +954,34 @@ async fn get_subtitle(
         .map(|m| m + 1)
         .unwrap_or(0);
 
-    let vtt = if index >= base_ext_idx {
+    let map_sub_err = |e: SubtitleError| match e {
+        SubtitleError::NotFound => ApiError::NotFound("Subtitle track not found".to_string()),
+        SubtitleError::UnsupportedFormat(msg) => ApiError::BadRequest(msg),
+        SubtitleError::TooLarge(max) => {
+            ApiError::BadRequest(format!("Subtitle exceeds maximum size of {max} bytes"))
+        }
+        other => ApiError::Internal(anyhow::anyhow!(other)),
+    };
+
+    let content = if index >= base_ext_idx {
         let externals = discover_external_subtitles(&media_path);
         let sub = externals
             .get((index - base_ext_idx) as usize)
             .ok_or_else(|| ApiError::NotFound("Subtitle track not found".to_string()))?;
         let sub_path = state.resolve_media_file(&sub.path.to_string_lossy())?;
-        load_external_subtitle_vtt(&sub_path)
+        load_external_subtitle(&sub_path, subtitle_format)
             .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
+            .map_err(map_sub_err)?
     } else {
-        extract_embedded_subtitle_vtt(&media_path, index)
+        extract_embedded_subtitle(&media_path, index, subtitle_format)
             .await
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
+            .map_err(map_sub_err)?
     };
 
     let start_secs = q
         .start_time_ticks
         .map(|t| (t as f64 / 10_000_000.0).max(0.0))
         .unwrap_or(0.0);
-    let user_offset = q.offset_seconds.unwrap_or(0.0);
     let base_shift = if start_secs > 0.0 {
         resolve_actual_start_secs(&media_path, start_secs).await
     } else {
@@ -972,23 +989,23 @@ async fn get_subtitle(
     };
     // Positive user_offset delays cues (+user_offset => subtract -user_offset)
     let total_shift = base_shift - user_offset;
-    let vtt = if total_shift.abs() > 0.001 {
-        shift_vtt_timestamps(&vtt, total_shift)
+    let content = if total_shift.abs() > 0.001 {
+        shift_subtitle_timestamps(&content, subtitle_format, total_shift)
     } else {
-        vtt
+        content
     };
-    let vtt = match q.position.as_deref() {
-        Some(pos) if !pos.is_empty() => apply_vtt_position(&vtt, pos),
-        _ => vtt,
+    let content = match (subtitle_format, q.position.as_deref()) {
+        (SubtitleFormat::Vtt, Some(pos)) if !pos.is_empty() => apply_vtt_position(&content, pos),
+        _ => content,
     };
 
     Ok((
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
+            (header::CONTENT_TYPE, subtitle_format.content_type()),
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ],
-        vtt,
+        content,
     )
         .into_response())
 }
