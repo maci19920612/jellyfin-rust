@@ -37,6 +37,8 @@ async fn initialize(dir: &Path, data: &Path, entry: &Path, settings: serde_json:
         data,
         entry,
     );
+    // Something in the server's environment that the plugin must not get.
+    cmd.env("JF_TEST_SECRET_X", "1");
     let mut child = cmd.spawn().unwrap();
     let (client, _) = RpcClient::spawn(
         child.stdout.take().unwrap(),
@@ -57,8 +59,6 @@ async fn launcher_passes_only_the_allowed_environment() {
     let root = temp_dir("env");
     let (dir, entry) = plugin_dir(&root);
     let data = root.join("data");
-    // SAFETY: tests in this binary do not read this variable concurrently.
-    unsafe { std::env::set_var("JF_TEST_SECRET_X", "1") };
     let r = initialize(&dir, &data, &entry, json!({"mode": "env"})).await;
     let keys: Vec<&str> = r.message.as_deref().unwrap().split(',').collect();
     assert!(!keys.contains(&"JF_TEST_SECRET_X"), "{keys:?}");
