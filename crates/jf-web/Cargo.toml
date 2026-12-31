@@ -47,6 +47,11 @@ web-sys = { version = "0.3", features = [
 ] }
 yew = { version = "0.21", features = ["csr"] }
 
+# Line numbers in backtraces without the rest of the debug info, as in the workspace, which
+# this crate is not part of.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"
 lto = true

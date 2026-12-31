@@ -3,6 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -237,7 +238,15 @@ pub fn ffmpeg_bin() -> &'static str {
     }
 }
 
+/// A short MKV with a video, a 5.1 audio and a subtitle track. Encoded once per test process;
+/// every caller gets a file of its own with those bytes. False where FFmpeg can't make it.
 pub fn generate_mkv_fixture(out_path: &std::path::Path) -> bool {
+    static FIXTURE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let bytes = FIXTURE.get_or_init(|| encode_mkv_fixture(out_path).then(|| std::fs::read(out_path).unwrap()));
+    bytes.as_ref().is_some_and(|bytes| std::fs::write(out_path, bytes).is_ok())
+}
+
+fn encode_mkv_fixture(out_path: &std::path::Path) -> bool {
     let srt_path = out_path.with_extension("tmp.srt");
     let _ = std::fs::write(
         &srt_path,
