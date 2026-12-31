@@ -15,6 +15,10 @@ pub(super) const CUT_TOLERANCE: i64 = ticks(CUT_TOLERANCE_SECS);
 /// How long before its first segment a job starts to read: sound may lie earlier in the file than
 /// the picture it belongs to, and the encoder needs some before the first it is to make.
 const PRE_ROLL_SECS: f64 = 1.0;
+/// The same for video that is encoded from a container without an index. A seek in one may end
+/// between two keyframes, and nothing can be decoded before the next: this is more than the
+/// 10 s that some encoders put between them.
+const PRE_ROLL_WITHOUT_INDEX_SECS: f64 = 12.0;
 /// How much of one stream is held back while nothing of the other comes.
 const MAX_WAIT: i64 = ticks(5.0);
 /// The demuxers that read a list of the keyframes from the file. Others may offer the ones they came
@@ -56,6 +60,10 @@ fn start_of(ictx: &ffmpeg::format::context::Input) -> f64 {
     }
 }
 
+fn has_index(ictx: &ffmpeg::format::context::Input) -> bool {
+    HAS_INDEX.iter().any(|name| ictx.format().name().contains(name))
+}
+
 pub(crate) fn keyframe_index_sync(
     input_path: &Path,
     params: &HlsParams,
@@ -70,7 +78,7 @@ pub(crate) fn keyframe_index_sync(
     if !hls_copies_video(&video.parameters(), params) {
         return Ok(KeyframeIndex::default());
     }
-    if !HAS_INDEX.iter().any(|name| ictx.format().name().contains(name)) {
+    if !has_index(&ictx) {
         return Ok(KeyframeIndex {
             copies_video: true,
             keyframes: Vec::new(),
@@ -402,8 +410,17 @@ pub(crate) fn run_whole_hls_sync(
 
     let mut ictx = crate::input::open_input(input_path).map_err(failed)?;
     let zero_secs = start_of(&ictx);
-    if start_secs > PRE_ROLL_SECS {
-        let ts = ((zero_secs + start_secs - PRE_ROLL_SECS) * f64::from(ffi::AV_TIME_BASE)) as i64;
+    let copies_video = ictx
+        .streams()
+        .best(ffmpeg::media::Type::Video)
+        .is_some_and(|video| hls_copies_video(&video.parameters(), params));
+    let pre_roll = if copies_video || has_index(&ictx) {
+        PRE_ROLL_SECS
+    } else {
+        PRE_ROLL_WITHOUT_INDEX_SECS
+    };
+    if start_secs > pre_roll {
+        let ts = ((zero_secs + start_secs - pre_roll) * f64::from(ffi::AV_TIME_BASE)) as i64;
         let _ = ictx.seek(ts, ..ts);
     }
 
@@ -421,7 +438,7 @@ pub(crate) fn run_whole_hls_sync(
         .map(|s| (s.index(), s.time_base(), s.parameters()));
 
     let frame_dur = estimate_frame_duration(in_vid_fps, in_vid_tb);
-    let (mut encoded, mut copied) = if hls_copies_video(&in_vid_params, params) {
+    let (mut encoded, mut copied) = if copies_video {
         let zero = (zero_secs / f64::from(in_vid_tb)).round() as i64;
         let copied = CopiedVideo {
             time_base: in_vid_tb,
@@ -588,15 +605,20 @@ mod tests {
     use super::*;
     use crate::transcode::tests::{ffmpeg, limits_test_dir as test_dir};
 
-    /// 40 s of H.264 with B-frames and keyframes at irregular times, and AC-3 sound, in the
-    /// container `name` ends in.
+    /// 40 s of video with keyframes at irregular times, see [`make_clip_with`].
     fn make_clip(dir: &Path, name: &str) -> PathBuf {
+        make_clip_with(dir, name, "0,3,5,11.4,12,19,24.2,33")
+    }
+
+    /// 40 s of H.264 with B-frames and keyframes at the times `keyframes`, and AC-3 sound, in the
+    /// container `name` ends in.
+    fn make_clip_with(dir: &Path, name: &str, keyframes: &str) -> PathBuf {
         let clip = dir.join(name);
         let status = std::process::Command::new(ffmpeg())
             .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=40:size=320x240:rate=25"])
             .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=40:sample_rate=48000"])
             .args(["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-bf", "2"])
-            .args(["-g", "9999", "-sc_threshold", "0", "-force_key_frames", "0,3,5,11.4,12,19,24.2,33"])
+            .args(["-g", "9999", "-sc_threshold", "0", "-force_key_frames", keyframes])
             .args(["-c:a", "ac3", "-ac", "2"])
             .arg(&clip)
             .status()
@@ -801,6 +823,25 @@ mod tests {
         drop(replaced);
         new_job.finish(3, false).expect("its file is still there");
         assert!(hls_segment_path(&dir, 3).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoding_starts_with_a_picture_also_without_an_index() {
+        let dir = test_dir("ts-encode");
+        let clip = make_clip_with(&dir, "clip.ts", "0,10,20,30");
+        let timeline = HlsTimeline::regular(40.0, 4.0).unwrap();
+        for first in 1..10 {
+            let out = dir.join(format!("from-{first}"));
+            run(&clip, &out, &encoding(), &timeline, first);
+            for i in first..10 {
+                let made = read(&out, i);
+                assert_eq!(made.video.len(), 100, "segment {i} from {first}");
+                assert!(made.starts_with_keyframe, "segment {i} from {first}");
+                assert!((made.video[0] - 1.4 - i as f64 * 4.0).abs() < 0.05, "segment {i} from {first}");
+                assert!(made.audio.len() > 180, "segment {i} from {first}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
