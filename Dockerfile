@@ -6,14 +6,21 @@
 # older than the cached build would look unchanged. So each build first touches the sources, and
 # the workspace's own crates are always compiled again.
 # What is built is copied to /out, because a cache mount is not part of the image.
+# The target/ caches are per Debian release as well: ffmpeg-sys-next doesn't notice when the
+# FFmpeg headers change, so a newer release would keep the bindings made from the old ones.
+# Docker's default cleanup drops cache mounts that weren't used for about two days, once they
+# outgrow a small size limit, and the next build then compiles everything again.
+
+ARG DEBIAN_RELEASE=trixie
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build the pure-Rust WebAssembly frontend (crates/jf-web)
 # Runs natively on BUILDPLATFORM since WASM output is architecture-independent.
 # ---------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM rust:1-trixie AS web-builder
+FROM --platform=$BUILDPLATFORM rust:1-${DEBIAN_RELEASE} AS web-builder
 
 ARG BUILDARCH
+ARG DEBIAN_RELEASE
 ARG TRUNK_VERSION=0.21.14
 
 WORKDIR /app/crates/jf-web
@@ -33,7 +40,7 @@ COPY crates/jf-web/ ./
 # keyed by BUILDARCH.
 RUN --mount=type=cache,id=jf-web-cargo-registry-${BUILDARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=jf-web-cargo-git-${BUILDARCH},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=jf-web-target-${BUILDARCH},target=/app/crates/jf-web/target,sharing=locked \
+    --mount=type=cache,id=jf-web-target-${DEBIAN_RELEASE}-${BUILDARCH},target=/app/crates/jf-web/target,sharing=locked \
     --mount=type=cache,id=jf-web-trunk-${BUILDARCH},target=/root/.cache/trunk,sharing=locked \
     find . -path ./target -prune -o -type f -exec touch {} + \
     && trunk build --release
@@ -45,7 +52,7 @@ RUN sh stamp-build-info.sh dist/index.html
 # ---------------------------------------------------------------------------
 # Stage 2: The Rust workspace and FFmpeg 7 headers, shared by the server and plugin builds
 # ---------------------------------------------------------------------------
-FROM rust:1-trixie AS rust-builder
+FROM rust:1-${DEBIAN_RELEASE} AS rust-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -74,6 +81,7 @@ FROM rust-builder AS server-builder
 
 ARG TARGETARCH
 ARG TARGETVARIANT
+ARG DEBIAN_RELEASE
 ARG JF_BUILD_COMMIT=unknown
 ARG JF_BUILD_DIRTY=false
 # The server and the plugin build share their caches: same Cargo.lock, mostly the same
@@ -81,7 +89,7 @@ ARG JF_BUILD_DIRTY=false
 # so that the two builds of one image don't wait for each other.
 RUN --mount=type=cache,id=jf-cargo-registry-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=jf-cargo-git-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=jf-target-${TARGETARCH}${TARGETVARIANT},target=/app/target,sharing=locked \
+    --mount=type=cache,id=jf-target-${DEBIAN_RELEASE}-${TARGETARCH}${TARGETVARIANT},target=/app/target,sharing=locked \
     find Cargo.toml Cargo.lock migrations crates plugins -type f -exec touch {} + \
     && cargo build --release --bin jf-server \
     && mkdir /out && cp target/release/jf-server /out/
@@ -96,9 +104,10 @@ FROM rust-builder AS plugin-tvdb-builder
 
 ARG TARGETARCH
 ARG TARGETVARIANT
+ARG DEBIAN_RELEASE
 RUN --mount=type=cache,id=jf-cargo-registry-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=jf-cargo-git-${TARGETARCH}${TARGETVARIANT},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=jf-target-${TARGETARCH}${TARGETVARIANT},target=/app/target,sharing=locked \
+    --mount=type=cache,id=jf-target-${DEBIAN_RELEASE}-${TARGETARCH}${TARGETVARIANT},target=/app/target,sharing=locked \
     find Cargo.toml Cargo.lock migrations crates plugins -type f -exec touch {} + \
     && cargo build --release -p jellyfin-rust-plugin-tvdb \
     && mkdir /out && cp target/release/jellyfin-rust-plugin-tvdb /out/
@@ -111,7 +120,7 @@ COPY plugins/tvdb/plugin.json plugins/tvdb/LICENSE /tvdb/
 # ---------------------------------------------------------------------------
 # Stage 4: Minimal Debian Trixie runtime with native libav* shared libraries
 # ---------------------------------------------------------------------------
-FROM debian:trixie-slim AS runtime
+FROM debian:${DEBIAN_RELEASE}-slim AS runtime
 
 # VA-API drivers for JF_HWACCEL=vaapi (Mesa for AMD, the Intel media drivers on amd64) and the
 # oneVPL GPU runtime for JF_HWACCEL=qsv (Intel, amd64). NVENC needs the NVIDIA Container
