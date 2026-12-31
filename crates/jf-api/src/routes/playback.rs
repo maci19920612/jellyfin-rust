@@ -69,8 +69,15 @@ struct HlsQuery {
     max_width: Option<u32>,
     #[serde(alias = "MaxHeight")]
     max_height: Option<u32>,
+    /// Where the stream starts. For HLS it makes the stream's time 0 this position, and its playlist
+    /// grows as the transcode goes, unless `wholeItem` is set. Without it the playlist lists the
+    /// whole item.
     #[serde(alias = "StartTimeTicks")]
     start_time_ticks: Option<i64>,
+    /// jellyfin-rust's own: with `startTimeTicks`, an HLS playlist still lists the whole item, on
+    /// the item's own times, and only tells the player to start there.
+    #[serde(default, alias = "WholeItem")]
+    whole_item: bool,
     #[serde(alias = "AudioStreamIndex")]
     audio_stream_index: Option<usize>,
     #[serde(default, alias = "AllowHevc")]
@@ -108,8 +115,28 @@ fn transcode_error(e: TranscodeError) -> ApiError {
         TranscodeError::SessionNotFound => ApiError::NotFound(
             "The play session was stopped, start a new one".to_string(),
         ),
+        TranscodeError::SegmentNotFound | TranscodeError::Superseded => {
+            ApiError::NotFound(e.to_string())
+        }
         other => ApiError::Internal(anyhow::anyhow!(other)),
     }
+}
+
+/// How many seconds of an item an HLS playlist lists from its start, or `None` if the playlist is
+/// written as the transcode goes: when the client wants a stream that starts at a position, or
+/// nobody knows how long the item is.
+fn whole_item_secs(q: &HlsQuery, runtime_ticks: Option<i64>) -> Option<f64> {
+    let from_start = q.start_time_ticks.is_none_or(|t| t <= 0);
+    runtime_ticks
+        .filter(|ticks| *ticks > 0 && (q.whole_item || from_start))
+        .map(|ticks| ticks as f64 / 10_000_000.0)
+}
+
+/// How long the tokens in an item's HLS playlist last: as long as it takes to watch it, as a
+/// player fetches the playlist of a whole item only once.
+fn playlist_token_ttl(runtime_ticks: Option<i64>) -> Duration {
+    let runtime = Duration::from_secs((runtime_ticks.unwrap_or(0).max(0) / 10_000_000) as u64);
+    ITEM_TOKEN_TTL.max(runtime + Duration::from_secs(1_800))
 }
 
 /// [`transcode_error`] for a stream `user` asked for. A limit that refused it is logged with the
@@ -211,8 +238,7 @@ async fn playback_info(
             if let Some(url) = s.transcoding_url.as_mut() {
                 // The player fetches the URL as it is, so it carries a token for this item
                 // that lasts the whole item (never the session token).
-                let runtime = Duration::from_secs((item.runtime_ticks.unwrap_or(0).max(0) / 10_000_000) as u64);
-                let ttl = ITEM_TOKEN_TTL.max(runtime + Duration::from_secs(1_800));
+                let ttl = playlist_token_ttl(item.runtime_ticks);
                 let token = item_stream_token(&state, &auth.user.id, item.id.clone(), ttl);
                 url.push_str(&format!("&PlaySessionId={play_session_id}&stream_token={token}"));
                 if let Some(i) = request.audio_stream_index {
@@ -531,7 +557,7 @@ async fn hls_master_playlist(
     }
     // Players fetch the variant playlist by its URL alone, so it carries a token for this item
     // (never the session token, which would end up in logs and history).
-    let ttl = auth.derived_ttl(ITEM_TOKEN_TTL);
+    let ttl = auth.derived_ttl(playlist_token_ttl(item.runtime_ticks));
     let token = item_stream_token(&state, &user.id, item.id.clone(), ttl);
     let mut query_parts = vec![format!("stream_token={token}")];
     if let Some(vb) = q.video_bitrate {
@@ -548,6 +574,9 @@ async fn hls_master_playlist(
     }
     if let Some(st) = q.start_time_ticks {
         query_parts.push(format!("startTimeTicks={st}"));
+    }
+    if q.whole_item {
+        query_parts.push("wholeItem=true".to_string());
     }
     if let Some(ai) = q.audio_stream_index {
         query_parts.push(format!("audioStreamIndex={ai}"));
@@ -656,6 +685,20 @@ async fn hls_file(
     let input_path = item
         .path
         .ok_or_else(|| ApiError::NotFound("Item has no playable file".to_string()))?;
+    let playlist_headers = [
+        (
+            header::CONTENT_TYPE,
+            "application/vnd.apple.mpegurl; charset=utf-8",
+        ),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+    ];
+    // Safari/iOS AVPlayer fetches segments by URL alone, so each carries a fresh token for this
+    // item (never the session token).
+    let playlist_token = || {
+        let ttl = auth.derived_ttl(playlist_token_ttl(item.runtime_ticks));
+        item_stream_token(&state, &user.id, item.id.clone(), ttl)
+    };
 
     if filename == "main.m3u8" {
         let input_path = state.resolve_media_file(&input_path)?;
@@ -672,6 +715,26 @@ async fn hls_file(
             audio_stream_index: q.audio_stream_index,
             force_video_transcode: force_video_transcode(q.video_bitrate, q.allow_video_stream_copy),
         };
+        if let Some(duration) = whole_item_secs(&q, item.runtime_ticks) {
+            let start = params.start_time_secs.unwrap_or(0.0);
+            // The jobs of such a stream are told where to start one by one.
+            let params = HlsParams {
+                start_time_secs: None,
+                ..params.clone()
+            };
+            let timeline = state
+                .transcode
+                .open_whole_item(&play_session_id, &who, &input_path, &params, duration, start)
+                .await
+                .map_err(|e| stream_error(&user, e))?;
+            if let Some(timeline) = timeline {
+                let token = playlist_token();
+                let playlist = timeline.playlist(Some(start), |index| {
+                    format!("{}?stream_token={token}", jf_media::transcode::hls_segment_name(index))
+                });
+                return Ok((StatusCode::OK, playlist_headers, playlist).into_response());
+            }
+        }
         state
             .transcode
             .ensure_hls_session_for(&play_session_id, &who, &input_path, &params)
@@ -682,6 +745,17 @@ async fn hls_file(
     // Only segment requests keep a session alive and move the client position its transcode
     // is paced to. A paused player may keep polling the playlist, which must not hold a slot.
     if let Some(index) = jf_media::transcode::hls_segment_index(&filename) {
+        if state.transcode.streams_whole_item(&play_session_id).await {
+            let input_path = state.resolve_media_file(&input_path)?;
+            // The name is made anew from the number: `seg_1.ts` is no other file.
+            let made = state
+                .transcode
+                .whole_item_segment(&play_session_id, &input_path, index)
+                .await
+                .map_err(|e| stream_error(&user, e))?
+                .ok_or_else(|| ApiError::NotFound("Play session not found".to_string()))?;
+            return serve_segment(&made, &filename, &headers).await;
+        }
         state
             .transcode
             .note_segment_request(&play_session_id, index)
@@ -698,25 +772,16 @@ async fn hls_file(
         let raw = read_worker_playlist(&file_path)
             .await
             .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
-        // Safari/iOS AVPlayer fetches segments by URL alone, so each carries a fresh token for
-        // this item (never the session token).
-        let ttl = auth.derived_ttl(ITEM_TOKEN_TTL);
-        let token = item_stream_token(&state, &user.id, item.id, ttl);
-        let body = sanitize_worker_playlist(&raw, &token);
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header(
-                header::CONTENT_TYPE,
-                "application/vnd.apple.mpegurl; charset=utf-8",
-            )
-            .header(header::CACHE_CONTROL, "no-store")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(Body::from(body))
-            .unwrap());
+        let body = sanitize_worker_playlist(&raw, &playlist_token());
+        return Ok((StatusCode::OK, playlist_headers, body).into_response());
     }
 
-    // Serve .ts segments with Content-Length, Accept-Ranges, and 206 Partial Content for AVPlayer
-    let mut resp = jf_media::stream_worker_output(&file_path, &headers)
+    serve_segment(&file_path, &filename, &headers).await
+}
+
+/// A segment with `Content-Length`, `Accept-Ranges` and `206 Partial Content`, for AVPlayer.
+async fn serve_segment(path: &FsPath, filename: &str, headers: &HeaderMap) -> Result<Response, ApiError> {
+    let mut resp = jf_media::stream_worker_output(path, headers)
         .await
         .map_err(|_| ApiError::NotFound(format!("HLS asset {filename} not found")))?;
     resp.headers_mut().insert(
@@ -1130,7 +1195,32 @@ async fn stream_audio_ext(
 
 #[cfg(test)]
 mod playlist_tests {
-    use super::{force_video_transcode, sanitize_worker_playlist};
+    use super::{
+        force_video_transcode, playlist_token_ttl, sanitize_worker_playlist, whole_item_secs,
+        Duration, HlsQuery, ITEM_TOKEN_TTL,
+    };
+
+    #[test]
+    fn a_playlist_lists_the_whole_item_unless_it_starts_at_a_position() {
+        let secs = |start_time_ticks, whole_item, runtime| {
+            let q = HlsQuery { start_time_ticks, whole_item, ..HlsQuery::default() };
+            whole_item_secs(&q, runtime)
+        };
+        assert_eq!(secs(None, false, Some(600_000_000)), Some(60.0));
+        assert_eq!(secs(Some(0), false, Some(600_000_000)), Some(60.0));
+        assert_eq!(secs(Some(1), false, Some(600_000_000)), None);
+        assert_eq!(secs(Some(1), true, Some(600_000_000)), Some(60.0));
+        assert_eq!(secs(None, true, None), None);
+        assert_eq!(secs(None, true, Some(0)), None);
+    }
+
+    #[test]
+    fn a_playlists_tokens_last_as_long_as_the_item() {
+        let hours = |h: i64| Some(h * 36_000_000_000);
+        assert_eq!(playlist_token_ttl(None), ITEM_TOKEN_TTL);
+        assert_eq!(playlist_token_ttl(hours(2)), ITEM_TOKEN_TTL);
+        assert_eq!(playlist_token_ttl(hours(10)), Duration::from_secs(10 * 3_600 + 1_800));
+    }
 
     #[test]
     fn stream_copy_flags_and_bitrate_force_a_video_transcode() {
