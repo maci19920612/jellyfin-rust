@@ -44,8 +44,8 @@ impl HlsTimeline {
     }
 
     /// Segments of at least `segment_secs` that start at `keyframes` (seconds, in any order), for
-    /// video that is copied. `None` if they are no believable list of the item's keyframes; use
-    /// [`Self::regular`] then: such a segment starts at the first keyframe after its time.
+    /// video that is copied. `None` if they are no believable list of the item's keyframes. With
+    /// [`Self::regular`], a segment of copied video starts at the first keyframe after its time.
     pub fn from_keyframes(keyframes: &[f64], duration: f64, segment_secs: f64) -> Option<Self> {
         if !(duration.is_finite() && duration > 0.0 && segment_secs >= 1.0) {
             return None;

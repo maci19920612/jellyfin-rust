@@ -132,14 +132,19 @@ impl TranscodeManager {
         } else {
             read_keyframe_index(input_path, params).await?
         };
-        let timeline = index
+        let at_keyframes = index
             .copies_video
             .then(|| HlsTimeline::from_keyframes(&index.keyframes, duration_secs, segment_secs))
-            .flatten()
-            .unwrap_or(regular);
+            .flatten();
+        // Copied video whose list of keyframes has long holes would have no picture for as long
+        // after a seek.
+        let copies_video = index.copies_video && (at_keyframes.is_some() || !index.indexed);
+        let mut params = params.clone();
+        params.force_video_transcode |= !copies_video;
+        let timeline = at_keyframes.unwrap_or(regular);
         debug!(
             session = play_session_id,
-            copies_video = index.copies_video,
+            copies_video,
             keyframes = index.keyframes.len(),
             segments = timeline.segment_count(),
             "opened an HLS stream of a whole item"
@@ -157,7 +162,7 @@ impl TranscodeManager {
             let mut active = ActiveTranscode::new(dir, who.user_id, who.item_id);
             active.whole = Some(WholeItem {
                 timeline: timeline.clone(),
-                params: params.clone(),
+                params,
                 run: None,
                 runs: 0,
                 position: first,
@@ -786,5 +791,16 @@ mod tests {
         std::fs::write(&left, b"half a segment").unwrap();
         f.fetch("s1", 25).await;
         assert!(!left.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copied_video_with_too_few_keyframes_is_encoded() {
+        let mut f = Fixture::new("whole-few-keys", TranscodeLimits::default());
+        f.clip = crate::transcode::whole::tests::make_clip_with(&f.dir, "few.mkv", "0,35");
+        f.open("s1", 21.0).await.unwrap().expect("a timeline");
+        f.fetch("s1", 5).await;
+        let made = crate::transcode::whole::tests::read(&f.mgr.base_dir.join("s1"), 5);
+        assert!(made.starts_with_keyframe);
+        assert_eq!(made.video.len(), 100, "a picture for all of its 4 s");
     }
 }

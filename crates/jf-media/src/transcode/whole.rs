@@ -46,6 +46,9 @@ pub struct WholeJob {
 pub struct KeyframeIndex {
     /// Whether the stream copies the video. If not, there are no keyframes here: they are made.
     pub copies_video: bool,
+    /// Whether the container has a list of its keyframes. Without one the timeline doesn't depend on
+    /// them.
+    pub indexed: bool,
     /// The keyframes the container lists, in seconds of the item. Only a file's index is read,
     /// so there are few or none for a container without one.
     pub keyframes: Vec<f64>,
@@ -81,6 +84,7 @@ pub(crate) fn keyframe_index_sync(
     if !has_index(&ictx) {
         return Ok(KeyframeIndex {
             copies_video: true,
+            indexed: false,
             keyframes: Vec::new(),
         });
     }
@@ -106,6 +110,7 @@ pub(crate) fn keyframe_index_sync(
     }
     Ok(KeyframeIndex {
         copies_video: true,
+        indexed: true,
         keyframes,
     })
 }
@@ -601,7 +606,7 @@ pub(crate) fn run_whole_hls_sync(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::transcode::tests::{ffmpeg, limits_test_dir as test_dir};
 
@@ -612,7 +617,7 @@ mod tests {
 
     /// 40 s of H.264 with B-frames and keyframes at the times `keyframes`, and AC-3 sound, in the
     /// container `name` ends in.
-    fn make_clip_with(dir: &Path, name: &str, keyframes: &str) -> PathBuf {
+    pub(in crate::transcode) fn make_clip_with(dir: &Path, name: &str, keyframes: &str) -> PathBuf {
         let clip = dir.join(name);
         let status = std::process::Command::new(ffmpeg())
             .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=40:size=320x240:rate=25"])
@@ -666,13 +671,13 @@ mod tests {
 
     /// The times (seconds) of a segment's packets, and whether the first picture is a keyframe.
     #[derive(Debug, Default)]
-    struct Segment {
-        video: Vec<f64>,
+    pub(in crate::transcode) struct Segment {
+        pub(in crate::transcode) video: Vec<f64>,
         audio: Vec<f64>,
-        starts_with_keyframe: bool,
+        pub(in crate::transcode) starts_with_keyframe: bool,
     }
 
-    fn read(dir: &Path, index: u64) -> Segment {
+    pub(in crate::transcode) fn read(dir: &Path, index: u64) -> Segment {
         let mut segment = Segment::default();
         let Ok(mut ictx) = crate::input::open_input(&hls_segment_path(dir, index)) else {
             return segment;
