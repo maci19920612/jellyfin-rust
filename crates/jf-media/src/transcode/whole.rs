@@ -226,6 +226,17 @@ struct SegmentWriter<'a> {
 const MUXER_DELAY_US: c_int = 700_000;
 const PART_SUFFIX: &str = ".part";
 
+/// Deletes the unfinished files in `dir`, which a job that was killed left behind. For before a new
+/// job starts: one that was only cancelled may still write, but nobody needs its file.
+pub(super) fn delete_unfinished(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        if entry.file_name().to_string_lossy().ends_with(PART_SUFFIX) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 impl<'a> SegmentWriter<'a> {
     /// `add_streams` describes the output's streams.
     fn new(
@@ -233,12 +244,6 @@ impl<'a> SegmentWriter<'a> {
         add_streams: impl FnOnce(&mut ffmpeg::format::context::Output) -> Result<(), ffmpeg::Error>,
     ) -> Result<Self, TranscodeError> {
         let failed = |e: ffmpeg::Error| TranscodeError::Ffmpeg(e.to_string());
-        // What a job that was killed left behind.
-        for entry in std::fs::read_dir(dir)?.flatten() {
-            if entry.file_name().to_string_lossy().ends_with(PART_SUFFIX) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
         let part = dir.join(format!(".{}{PART_SUFFIX}", uuid::Uuid::new_v4().simple()));
         let mut octx = ffmpeg::format::output_as(&part, "mpegts").map_err(failed)?;
         add_streams(&mut octx).map_err(failed)?;
@@ -769,6 +774,33 @@ mod tests {
             .collect();
         let tenths = [Some(0), Some(50), Some(114), Some(120), Some(190), None, Some(242), None, Some(330), None];
         assert_eq!(starts, tenths);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_leaves_the_unfinished_file_of_another_alone() {
+        let dir = test_dir("two-writers");
+        let writer = || {
+            SegmentWriter::new(&dir, |octx| {
+                let mut s = octx.add_stream(ffmpeg::encoder::find(ffmpeg::codec::Id::H264))?;
+                // SAFETY: the stream was just added.
+                unsafe {
+                    let par = (*s.as_mut_ptr()).codecpar;
+                    (*par).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
+                    (*par).codec_id = ffi::AVCodecID::AV_CODEC_ID_H264;
+                }
+                Ok(())
+            })
+            .unwrap()
+        };
+        ensure_ffmpeg_init();
+        let mut new_job = writer();
+        // The one it replaced only comes to this now, and then sees that it was cancelled.
+        let replaced = writer();
+        assert_ne!(new_job.part, replaced.part);
+        drop(replaced);
+        new_job.finish(3, false).expect("its file is still there");
+        assert!(hls_segment_path(&dir, 3).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

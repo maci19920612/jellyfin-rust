@@ -2,7 +2,7 @@
 //! the session makes them on demand. Its job runs from the segment the player asked for; a
 //! request for one the job isn't about to make starts it again there, in the same session.
 
-use super::whole::{keyframe_index_sync, run_whole_hls_sync, KeyframeIndex, WholeJob};
+use super::whole::{delete_unfinished, keyframe_index_sync, run_whole_hls_sync, KeyframeIndex, WholeJob};
 use super::*;
 use crate::hls_timeline::HlsTimeline;
 
@@ -432,6 +432,8 @@ impl ActiveTranscode {
         if let Some(worker) = self.worker.take() {
             worker.kill();
         }
+        // Not left to the new job: by the time it starts, a newer one may have replaced it.
+        delete_unfinished(&self.dir)?;
         let slot = self.slot.take();
         self.cancel = Arc::default();
         self.failed = Arc::default();
@@ -773,5 +775,16 @@ mod tests {
             .open_whole_item("s2", &other, &f.clip, &HlsParams::default(), 0.0, 0.0)
             .await;
         assert!(matches!(unknown, Ok(None)), "{unknown:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_job_clears_what_a_killed_one_left() {
+        let f = Fixture::new("whole-left", TranscodeLimits::default());
+        f.open("s1", 0.0).await.unwrap();
+        f.fetch("s1", 0).await;
+        let left = f.mgr.base_dir.join("s1/.killed.part");
+        std::fs::write(&left, b"half a segment").unwrap();
+        f.fetch("s1", 25).await;
+        assert!(!left.exists());
     }
 }
