@@ -292,6 +292,62 @@ button,
   display: none;
 }
 
+/* What the user's other devices play, above the shelves */
+.jf-elsewhere {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-bottom: 30px;
+}
+
+.jf-elsewhere-card {
+  flex: 0 1 480px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px;
+  background: var(--bg-paper);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.jf-elsewhere-card .jf-thumb-box {
+  flex: 0 0 176px;
+}
+
+.jf-elsewhere-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.jf-elsewhere-where,
+.jf-elsewhere-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jf-elsewhere-where {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.jf-elsewhere-title {
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.jf-elsewhere-btn {
+  margin-top: 10px;
+  border-radius: 4px;
+}
+
+.jf-elsewhere-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .jf-shelf-poster-card {
   flex: 0 0 162px;
   width: 162px;
@@ -821,6 +877,12 @@ button,
   justify-content: flex-end;
   gap: 10px;
   margin-top: 18px;
+}
+
+.jf-taken-over-text {
+  color: #e6e6e6;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .jf-checkbox-row {
@@ -2909,6 +2971,15 @@ button,
   html,
   body {
     overflow-x: hidden;
+  }
+
+  .jf-elsewhere-card {
+    flex-basis: 100%;
+    gap: 12px;
+    padding: 12px;
+  }
+  .jf-elsewhere-card .jf-thumb-box {
+    flex-basis: 128px;
   }
 
   .jf-header {

@@ -238,6 +238,11 @@ pub async fn authenticate_by_name(
     Ok((refreshed, session))
 }
 
+/// The id that requests with the app's API key have as their session's, which isn't stored.
+pub fn api_key_session_id(app_name: &str) -> String {
+    format!("apikey-{app_name}")
+}
+
 pub async fn authenticate_token(
     db: &Db,
     token: &str,
@@ -270,7 +275,7 @@ pub async fn authenticate_token(
         let users = db.list_users().await?;
         if let Some(admin) = users.into_iter().find(|u| u.is_admin && !u.is_disabled) {
             let synthetic = SessionRow {
-                id: format!("apikey-{}", api_key.app_name),
+                id: api_key_session_id(&api_key.app_name),
                 // The key is never copied into the session: playlists and media URLs carry
                 // stream tokens, and a stored key could end up in a response or a log.
                 token: String::new(),
@@ -291,6 +296,7 @@ pub async fn authenticate_token(
                 playback_item_id: None,
                 playback_started_at: None,
                 stop_requested_at: None,
+                stop_taken_over_by: None,
                 uses_socket: false,
             };
             return Ok((admin, synthetic));
