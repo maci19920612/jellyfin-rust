@@ -677,3 +677,72 @@ async fn api_exposes_next_run_time_and_daily_time_of_day_ticks() {
         Some(utc(2026, 12, 30, 3, 0, 0).to_rfc3339().as_str())
     );
 }
+
+#[tokio::test]
+async fn panicking_task_is_marked_failed_and_releases_heavy_slot() {
+    let start = utc(2026, 12, 30, 4, 0, 0);
+    let clock = Arc::new(FakeClock::utc(start));
+    let mut h = TestHarness::new("scheduler_panic").await;
+    h.state = h
+        .state
+        .clone()
+        .with_task_clock(clock.clone())
+        .with_startup_grace(Duration::ZERO);
+
+    // Mark RefreshLibrary running and simulate a panic inside run_task_guarded.
+    assert!(h.state.tasks.mark_running("RefreshLibrary").await);
+    h.state
+        .run_task_guarded("RefreshLibrary", start.to_rfc3339(), async move {
+            panic!("simulated boom");
+        })
+        .await;
+
+    let refresh = h.state.tasks.get("RefreshLibrary").await.unwrap();
+    assert_eq!(refresh.state, "Idle", "panic must not leave task stuck Running");
+    let res = refresh.last_execution_result.unwrap();
+    assert_eq!(res.status, "Failed");
+    assert!(
+        res.error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Task panicked")),
+        "unexpected error_message: {:?}",
+        res.error_message
+    );
+    assert_eq!(
+        refresh.next_run_time_utc.as_deref(),
+        Some((start + chrono::Duration::hours(12)).to_rfc3339().as_str())
+    );
+
+    // Persisted in SQLite too.
+    let persisted = h
+        .state
+        .db
+        .get_scheduled_task_run("RefreshLibrary")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.status, "Failed");
+
+    // Heavy slot is free so another heavy task can run immediately without re-running RefreshLibrary.
+    let notify = Arc::new(Notify::new());
+    let runner = FakeRunner::new(h.state.tasks.clone(), (*clock).clone(), notify.clone());
+    runner.set_auto_finish(false);
+    let scheduler = TaskScheduler::new(
+        h.state.tasks.clone(),
+        clock.clone(),
+        Arc::new(runner),
+        notify,
+    )
+    .with_startup_at(start)
+    .with_startup_grace(Duration::ZERO);
+
+    let out = scheduler.tick().await;
+    assert!(
+        out.started.iter().any(|id| is_heavy_task(id)),
+        "expected another heavy task to start after panic released slot: {out:?}"
+    );
+    assert!(
+        !out.started.contains(&"RefreshLibrary".to_string()),
+        "panicked task must wait for its next interval instead of retrying immediately"
+    );
+}

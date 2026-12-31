@@ -2922,7 +2922,7 @@ button,
 }
 
 .jf-task-meta-item {
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .jf-task-status-completed {

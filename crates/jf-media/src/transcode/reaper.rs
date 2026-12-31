@@ -91,13 +91,13 @@ impl TranscodeManager {
                     continue;
                 };
                 if name.starts_with(".deleting-") {
-                    let is_recent = entry
+                    let is_old = entry
                         .metadata()
                         .and_then(|m| m.modified())
                         .ok()
                         .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age < deleting_grace);
-                    if is_recent {
+                        .is_some_and(|age| age >= deleting_grace);
+                    if !is_old {
                         continue;
                     }
                     if file_type.is_dir() {

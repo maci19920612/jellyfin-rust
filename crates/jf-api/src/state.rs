@@ -519,6 +519,31 @@ impl AppState {
         Ok(())
     }
 
+    /// Runs `work` inside an inner task so a panic cannot leave `task_id` stuck in `"Running"`
+    /// or permanently block other heavy tasks. Always logs failures, persists completion,
+    /// broadcasts `ScheduledTasksInfo`, and wakes the scheduler.
+    pub async fn run_task_guarded<F>(&self, task_id: &str, started: String, work: F)
+    where
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        let err = match tokio::spawn(work).await {
+            Ok(err) => err,
+            Err(join_err) => Some(format!("Task panicked: {join_err}")),
+        };
+        if let Some(ref msg) = err {
+            if msg.eq_ignore_ascii_case("cancelled") {
+                info!(task = %task_id, "scheduled task cancelled");
+            } else {
+                error!(task = %task_id, error = %msg, "scheduled task failed");
+            }
+        }
+        self.tasks.mark_finished(task_id, started, err).await;
+        let list = self.tasks.list().await;
+        self.ws_hub
+            .broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
+        self.notify_scheduler();
+    }
+
     /// Attempts to start a scheduled task immediately, returning `false` if it is already running
     /// or does not exist. Acquires the task's running lock before spawning so concurrent manual
     /// and scheduled triggers can never overlap.
@@ -530,55 +555,60 @@ impl AppState {
         let state = self.clone();
         let started = self.tasks.clock().now_utc().to_rfc3339();
         tokio::spawn(async move {
-            let err = match id.as_str() {
-                "RefreshLibrary" => {
-                    let scan_started = Utc::now();
-                    match jf_library::scan_all_libraries(&state.db, &state.media_dir).await {
-                        Ok(_) => {
-                            crate::segments::extract::spawn_after_scan(&state);
-                            crate::routes::metadata::pregenerate_missing_thumbnails(&state, None)
-                                .await;
-                            crate::trickplay::after_scan(&state, scan_started).await;
+            let work_state = state.clone();
+            let work_id = id.clone();
+            state
+                .run_task_guarded(&id, started, async move {
+                    match work_id.as_str() {
+                        "RefreshLibrary" => {
+                            let scan_started = Utc::now();
+                            match jf_library::scan_all_libraries(
+                                &work_state.db,
+                                &work_state.media_dir,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    crate::segments::extract::spawn_after_scan(&work_state);
+                                    crate::routes::metadata::pregenerate_missing_thumbnails(
+                                        &work_state,
+                                        None,
+                                    )
+                                    .await;
+                                    crate::trickplay::after_scan(&work_state, scan_started).await;
+                                    None
+                                }
+                                Err(e) => Some(e.to_string()),
+                            }
+                        }
+                        "TaskExtractMediaSegments" => {
+                            let (tasks, task_id) = (work_state.tasks.clone(), work_id.clone());
+                            let progress = move |percent: f64| {
+                                let (tasks, task_id) = (tasks.clone(), task_id.clone());
+                                tokio::spawn(
+                                    async move { tasks.set_progress(&task_id, percent).await },
+                                );
+                            };
+                            let ask = crate::segments::extract::AskPlugins::Always;
+                            crate::segments::extract::run_all(&work_state, ask, progress)
+                                .await
+                                .err()
+                                .map(|e| e.to_string())
+                        }
+                        "CleanTranscodeDirectory" => {
+                            work_state.transcode.cleanup_orphans().await;
                             None
                         }
-                        Err(e) => Some(e.to_string()),
+                        crate::trickplay::TASK_ID => {
+                            crate::trickplay::run_task(&work_state).await.err()
+                        }
+                        plugin_task if crate::tasks::is_plugin_task(plugin_task) => {
+                            work_state.run_plugin_task(plugin_task).await.err()
+                        }
+                        _ => Some(format!("Unknown task {work_id}")),
                     }
-                }
-                "TaskExtractMediaSegments" => {
-                    let (tasks, task_id) = (state.tasks.clone(), id.clone());
-                    let progress = move |percent: f64| {
-                        let (tasks, task_id) = (tasks.clone(), task_id.clone());
-                        tokio::spawn(async move { tasks.set_progress(&task_id, percent).await });
-                    };
-                    let ask = crate::segments::extract::AskPlugins::Always;
-                    crate::segments::extract::run_all(&state, ask, progress)
-                        .await
-                        .err()
-                        .map(|e| e.to_string())
-                }
-                "CleanTranscodeDirectory" => {
-                    state.transcode.cleanup_orphans().await;
-                    None
-                }
-                crate::trickplay::TASK_ID => crate::trickplay::run_task(&state).await.err(),
-                plugin_task if crate::tasks::is_plugin_task(plugin_task) => {
-                    state.run_plugin_task(plugin_task).await.err()
-                }
-                _ => Some(format!("Unknown task {id}")),
-            };
-            if let Some(ref msg) = err {
-                if msg.eq_ignore_ascii_case("cancelled") {
-                    info!(task = %id, "scheduled task cancelled");
-                } else {
-                    error!(task = %id, error = %msg, "scheduled task failed");
-                }
-            }
-            state.tasks.mark_finished(&id, started, err).await;
-            let list = state.tasks.list().await;
-            state
-                .ws_hub
-                .broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
-            state.notify_scheduler();
+                })
+                .await;
         });
         true
     }
