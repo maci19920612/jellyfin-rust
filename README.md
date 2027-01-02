@@ -54,6 +54,8 @@ A full Rust port of the [Jellyfin Media Server](https://github.com/jellyfin/jell
 docker compose up -d --build
 ```
 
+Docker keeps the downloaded crates and the compiled dependencies in BuildKit cache mounts, so a build after a source change compiles only the workspace's own crates again. Docker's default cleanup drops cache mounts that weren't used for about two days, once they outgrow a small size limit; the next build then compiles everything. `docker builder prune` frees the space at once. BuildKit is the default since Docker 23.
+
 The image has no `.git`, so to see the commit in the dashboard give it to the build: `JF_BUILD_COMMIT=$(git rev-parse --short HEAD) docker compose up -d --build` (add `JF_BUILD_DIRTY=true` for uncommitted changes).
 
 Customize host ports and volume paths via environment variables:
