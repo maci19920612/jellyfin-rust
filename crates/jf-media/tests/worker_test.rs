@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use jf_media::probe::probe_file_sync;
 use jf_media::worker::{set_worker_executable, WorkerRequest, WORKER_ARG};
 use jf_media::{
-    check_hwaccel, extract_embedded_subtitle_vtt, extract_keyframes, extract_thumbnail_jpeg,
-    probe_file, resize_image_jpeg, resolve_actual_start_secs, HlsParams, HwAccel,
-    TranscodeError, TranscodeLimits, TranscodeManager,
+    check_hwaccel, extract_embedded_subtitle, extract_embedded_subtitle_vtt, extract_keyframes,
+    extract_thumbnail_jpeg, probe_file, resize_image_jpeg, resolve_actual_start_secs, HlsParams,
+    HwAccel, SubtitleError, SubtitleFormat, TranscodeError, TranscodeLimits, TranscodeManager,
 };
 use tokio::sync::RwLock;
 
@@ -213,7 +213,19 @@ async fn worker_runs_every_result_job() {
 
     let vtt = extract_embedded_subtitle_vtt(&clip, 2).await.expect("subtitle");
     assert!(vtt.starts_with("WEBVTT") && vtt.contains("Worker subtitle"), "{vtt}");
-    assert!(extract_embedded_subtitle_vtt(&clip, 9).await.is_err());
+    let srt = extract_embedded_subtitle(&clip, 2, SubtitleFormat::Srt)
+        .await
+        .expect("srt subtitle");
+    assert!(srt.contains("00:00:00,500 --> 00:00:01,500"), "{srt}");
+    assert!(srt.contains("Worker subtitle"), "{srt}");
+    assert!(matches!(
+        extract_embedded_subtitle(&clip, 2, SubtitleFormat::Ass).await,
+        Err(SubtitleError::UnsupportedFormat(_))
+    ));
+    assert!(matches!(
+        extract_embedded_subtitle_vtt(&clip, 9).await,
+        Err(SubtitleError::NotFound)
+    ));
 
     // Seeking to 1.5 s lands on the keyframe at 1 s.
     let start = resolve_actual_start_secs(&clip, 1.5).await;
@@ -533,6 +545,7 @@ async fn sandbox_sets_core_and_nofile_limits() {
     let subtitle = sandboxed_limits(&WorkerRequest::ExtractSubtitle {
         path: media.clone(),
         stream_index: 2,
+        format: SubtitleFormat::Vtt,
     });
     assert_eq!(subtitle["cpu"], 120, "{subtitle}");
 
