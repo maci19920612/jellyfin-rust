@@ -254,6 +254,8 @@ async fn system_info(
         has_pending_restart: false,
         is_shutting_down: false,
         has_update_available: false,
+        build_commit: state.build_commit.clone(),
+        build_dirty: state.build_dirty,
     }))
 }
 

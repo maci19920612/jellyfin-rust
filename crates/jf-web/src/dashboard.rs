@@ -8,9 +8,28 @@ use web_sys::{HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement};
 use yew::prelude::*;
 
 use crate::api;
+use crate::build_info::web_build_commit;
 use crate::icons;
 use crate::models::*;
 use crate::router::Route;
+
+const WEB_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn format_build_commit(commit: &str, dirty: bool) -> String {
+    let c = commit.trim();
+    let base = if c.is_empty() { "unknown" } else { c };
+    if dirty {
+        format!("{base}-dirty")
+    } else {
+        base.to_string()
+    }
+}
+
+fn format_version_with_commit(version: &str, commit: &str, dirty: bool) -> String {
+    let v = version.trim();
+    let c = format_build_commit(commit, dirty);
+    format!("{v} ({c})")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -669,6 +688,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
     let api_keys = use_state(Vec::<Value>::new);
     let tasks = use_state(Vec::<Value>::new);
     let storage = use_state(|| json!({}));
+    let system_info = use_state(SystemInfo::default);
     let counts = use_state(CountsState::default);
     let general = use_state(|| ServerGeneralState {
         server_name: props.server_info.server_name.clone(),
@@ -722,6 +742,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
         let api_keys = api_keys.clone();
         let tasks = tasks.clone();
         let storage = storage.clone();
+        let system_info = system_info.clone();
         let counts = counts.clone();
         let general = general.clone();
         let branding = branding.clone();
@@ -777,6 +798,11 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                     api::get_json::<Value>("/System/Info/Storage", Some(&auth.token)).await
                 {
                     storage.set(st);
+                }
+                if let Ok(si) =
+                    api::get_json::<SystemInfo>("/System/Info", Some(&auth.token)).await
+                {
+                    system_info.set(si);
                 }
                 if let Ok(c) = api::get_json::<Value>("/Items/Counts", Some(&auth.token)).await {
                     counts.set(CountsState {
@@ -1121,6 +1147,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                         "dashboard" => render_overview(
                             &server_display_name,
                             &props.server_info.version,
+                            &system_info,
                             &counts,
                             &sessions,
                             &activity,
@@ -1208,6 +1235,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
                         _ => render_overview(
                             &server_display_name,
                             &props.server_info.version,
+                            &system_info,
                             &counts,
                             &sessions,
                             &activity,
@@ -1229,6 +1257,7 @@ pub fn admin_dashboard_view(props: &AdminDashboardProps) -> Html {
 fn render_overview(
     server_name: &str,
     version: &str,
+    system_info: &SystemInfo,
     counts: &CountsState,
     sessions: &[Value],
     activity: &[Value],
@@ -1238,6 +1267,17 @@ fn render_overview(
     on_shutdown: &Callback<MouseEvent>,
     switch_tab: &Callback<&'static str>,
 ) -> Html {
+    let server_ver = format_version_with_commit(
+        if system_info.version.trim().is_empty() {
+            version
+        } else {
+            &system_info.version
+        },
+        &system_info.build_commit,
+        system_info.build_dirty,
+    );
+    // The page's commit carries its own "-dirty" suffix.
+    let web_ver = format_version_with_commit(WEB_VERSION, &web_build_commit(), false);
     let path_rows: &[(&str, &str)] = &[
         ("Cache", "CacheFolder"),
         ("Image Cache", "ImageCacheFolder"),
@@ -1259,8 +1299,8 @@ fn render_overview(
                 </div>
                 <div class="jf-admin-card jf-server-info-card">
                     <div class="jf-kv-row"><span>{"Server name"}</span><span>{server_name}</span></div>
-                    <div class="jf-kv-row"><span>{"Server version"}</span><span>{version}</span></div>
-                    <div class="jf-kv-row"><span>{"Web version"}</span><span>{version}</span></div>
+                    <div class="jf-kv-row"><span>{"Server version"}</span><span>{server_ver}</span></div>
+                    <div class="jf-kv-row"><span>{"Web version"}</span><span>{web_ver}</span></div>
                     <div class="jf-kv-row"><span>{"Build version"}</span><span>{version}</span></div>
                 </div>
 
@@ -4009,6 +4049,143 @@ fn api_key_row(
     }
 }
 
+const TICKS_PER_SECOND: i64 = 10_000_000;
+
+fn format_task_timestamp(iso: &str) -> String {
+    let trimmed = iso.trim();
+    let Some((date, time_part)) = trimmed.split_once('T') else {
+        return trimmed.to_string();
+    };
+    if date.len() < 10 || time_part.len() < 5 {
+        return trimmed.to_string();
+    }
+    let hhmm = &time_part[..5];
+    let is_utc = time_part.ends_with('Z')
+        || time_part.ends_with('z')
+        || time_part.ends_with("+00:00")
+        || time_part.ends_with("-00:00");
+    if is_utc {
+        format!("{date} {hhmm} UTC")
+    } else if let Some(pos) = time_part.rfind(['+', '-']) {
+        if pos >= 5 {
+            let offset = &time_part[pos..];
+            format!("{date} {hhmm}{offset}")
+        } else {
+            format!("{date} {hhmm}")
+        }
+    } else {
+        format!("{date} {hhmm}")
+    }
+}
+
+fn format_task_schedule(task: &Value) -> Option<String> {
+    let triggers = task.get("Triggers")?.as_array()?;
+    let mut parts = Vec::new();
+    for tr in triggers {
+        match tr.get("Type").and_then(|v| v.as_str()).unwrap_or("") {
+            "IntervalTrigger" => {
+                if let Some(ticks) = tr.get("IntervalTicks").and_then(|v| v.as_i64())
+                    && ticks > 0
+                {
+                    let secs = (ticks / TICKS_PER_SECOND).max(1);
+                    let label = if secs % 3600 == 0 {
+                        let hours = secs / 3600;
+                        if hours == 1 {
+                            "Every 1 hour".to_string()
+                        } else {
+                            format!("Every {hours} hours")
+                        }
+                    } else if secs % 60 == 0 {
+                        let mins = secs / 60;
+                        if mins == 1 {
+                            "Every 1 minute".to_string()
+                        } else {
+                            format!("Every {mins} minutes")
+                        }
+                    } else {
+                        format!("Every {secs}s")
+                    };
+                    parts.push(label);
+                }
+            }
+            "DailyTrigger" => {
+                let ticks = tr
+                    .get("TimeOfDayTicks")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(3 * 3600 * TICKS_PER_SECOND);
+                let total_mins = (ticks / (60 * TICKS_PER_SECOND)).clamp(0, 24 * 60 - 1);
+                let hour = total_mins / 60;
+                let min = total_mins % 60;
+                parts.push(format!("Daily at {hour:02}:{min:02}"));
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn format_task_last_run(task: &Value) -> String {
+    let Some(res) = task.get("LastExecutionResult").filter(|v| !v.is_null()) else {
+        return "Last run: Never".to_string();
+    };
+    let status = res.get("Status").and_then(|v| v.as_str()).unwrap_or("Unknown");
+    let ts_raw = res
+        .get("EndTimeUtc")
+        .or_else(|| res.get("StartTimeUtc"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let when = if ts_raw.is_empty() {
+        "Unknown time".to_string()
+    } else {
+        format_task_timestamp(ts_raw)
+    };
+    let err = res
+        .get("ErrorMessage")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (status, err) {
+        ("Failed", Some(msg)) => format!("Last run: {when} · Failed: {msg}"),
+        _ => format!("Last run: {when} · {status}"),
+    }
+}
+
+fn format_task_next_run(task: &Value) -> String {
+    if task.get("State").and_then(|v| v.as_str()) == Some("Running") {
+        return match task
+            .get("CurrentProgressPercentage")
+            .and_then(|v| v.as_f64())
+        {
+            Some(pct) => format!("Running ({pct:.0}%)"),
+            None => "Running".to_string(),
+        };
+    }
+    match task.get("NextRunTimeUtc").and_then(|v| v.as_str()) {
+        Some(ts) if !ts.is_empty() => format!("Next run: {}", format_task_timestamp(ts)),
+        _ => "Next run: Not scheduled".to_string(),
+    }
+}
+
+fn task_status_class(task: &Value) -> &'static str {
+    if task.get("State").and_then(|v| v.as_str()) == Some("Running") {
+        return "jf-task-status-running";
+    }
+    match task
+        .get("LastExecutionResult")
+        .and_then(|r| r.get("Status"))
+        .and_then(|v| v.as_str())
+    {
+        Some("Completed") => "jf-task-status-completed",
+        Some("Failed") => "jf-task-status-failed",
+        Some("Cancelled") => "jf-task-status-cancelled",
+        _ => "jf-task-status-idle",
+    }
+}
+
 fn render_tasks(
     auth: &SessionAuth,
     tasks: &[Value],
@@ -4043,9 +4220,12 @@ fn render_tasks(
                                     for cat_tasks.iter().map(|t| {
                                         let id = t.get("Id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                         let name = t.get("Name").and_then(|v| v.as_str()).unwrap_or("Task").to_string();
-                                        let state = t.get("State").and_then(|v| v.as_str()).unwrap_or("Idle").to_string();
+                                        let is_running = t.get("State").and_then(|v| v.as_str()) == Some("Running");
                                         let desc = t.get("Description").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                        let subtitle = if desc.is_empty() { format!("State: {state}") } else { format!("{desc} · {state}") };
+                                        let schedule = format_task_schedule(t);
+                                        let last_run = format_task_last_run(t);
+                                        let next_run = format_task_next_run(t);
+                                        let status_class = task_status_class(t);
                                         let auth = auth.clone();
                                         let reload_tick = reload_tick.clone();
                                         let on_toast = on_toast.clone();
@@ -4055,12 +4235,30 @@ fn render_tasks(
                                                     <span class="jf-task-clock-badge">{icons::refresh(16)}</span>
                                                     <div>
                                                         <div class="jf-task-name">{name}</div>
-                                                        <div class="jf-task-sub">{subtitle}</div>
+                                                        {
+                                                            if !desc.is_empty() {
+                                                                html! { <div class="jf-task-sub">{desc}</div> }
+                                                            } else {
+                                                                html! {}
+                                                            }
+                                                        }
+                                                        <div class="jf-task-meta">
+                                                            {
+                                                                if let Some(sched) = schedule {
+                                                                    html! { <span class="jf-task-meta-item">{sched}</span> }
+                                                                } else {
+                                                                    html! {}
+                                                                }
+                                                            }
+                                                            <span class={classes!("jf-task-meta-item", status_class)}>{last_run}</span>
+                                                            <span class="jf-task-meta-item">{next_run}</span>
+                                                        </div>
                                                     </div>
                                                 </div>
                                                 <button
                                                     class="jf-icon-btn"
-                                                    title="Run task"
+                                                    disabled={is_running}
+                                                    title={if is_running { "Task is already running" } else { "Run task" }}
                                                     onclick={Callback::from(move |_| {
                                                         let auth = auth.clone();
                                                         let id = id.clone();
@@ -4153,5 +4351,124 @@ mod tests {
         assert_eq!(partial.min_resume_pct, 10);
         assert_eq!(partial.max_resume_pct, 90);
         assert_eq!(partial.ffmpeg_path, "Native libav (embedded)");
+    }
+
+    #[test]
+    fn format_build_commit_and_version_labels() {
+        assert_eq!(format_build_commit("0a77f56", false), "0a77f56");
+        assert_eq!(format_build_commit("0a77f56", true), "0a77f56-dirty");
+        assert_eq!(format_build_commit("unknown", false), "unknown");
+        assert_eq!(format_build_commit("", false), "unknown");
+        assert_eq!(format_build_commit("   ", false), "unknown");
+        assert_eq!(format_build_commit(" abc1234 ", true), "abc1234-dirty");
+
+        assert_eq!(
+            format_version_with_commit("12.4.0", "0a77f56", false),
+            "12.4.0 (0a77f56)"
+        );
+        assert_eq!(
+            format_version_with_commit("12.4.0", "0a77f56", true),
+            "12.4.0 (0a77f56-dirty)"
+        );
+        assert_eq!(
+            format_version_with_commit("12.4.0", "", false),
+            "12.4.0 (unknown)"
+        );
+        // As the page's meta tag gives it.
+        assert_eq!(
+            format_version_with_commit("12.4.0", "0a77f56-dirty", false),
+            "12.4.0 (0a77f56-dirty)"
+        );
+    }
+
+    #[test]
+    fn system_info_deserializes_with_and_without_build_commit() {
+        let full: SystemInfo = serde_json::from_str(
+            r#"{"Version":"12.4.0","BuildCommit":"0a77f56","BuildDirty":true}"#,
+        )
+        .unwrap();
+        assert_eq!(full.version, "12.4.0");
+        assert_eq!(full.build_commit, "0a77f56");
+        assert!(full.build_dirty);
+
+        let legacy: SystemInfo = serde_json::from_str(r#"{"Version":"12.4.0"}"#).unwrap();
+        assert_eq!(legacy.version, "12.4.0");
+        assert_eq!(legacy.build_commit, "");
+        assert!(!legacy.build_dirty);
+        assert_eq!(
+            format_version_with_commit(&legacy.version, &legacy.build_commit, legacy.build_dirty),
+            "12.4.0 (unknown)"
+        );
+    }
+
+    #[test]
+    fn task_formatting_helpers_show_schedule_last_run_status_and_next_run() {
+        assert_eq!(
+            format_task_timestamp("2026-12-30T19:26:49.123456Z"),
+            "2026-12-30 19:26 UTC"
+        );
+        assert_eq!(
+            format_task_timestamp("2026-12-30T19:26:49+00:00"),
+            "2026-12-30 19:26 UTC"
+        );
+        assert_eq!(
+            format_task_timestamp("2026-12-30T19:26:49+02:00"),
+            "2026-12-30 19:26+02:00"
+        );
+
+        let interval_task = json!({
+            "State": "Idle",
+            "Triggers": [{ "Type": "IntervalTrigger", "IntervalTicks": 12i64 * 3600 * 10_000_000 }],
+            "LastExecutionResult": {
+                "StartTimeUtc": "2026-12-30T07:00:00Z",
+                "EndTimeUtc": "2026-12-30T07:01:00Z",
+                "Status": "Completed",
+                "ErrorMessage": null
+            },
+            "NextRunTimeUtc": "2026-12-30T19:00:00Z"
+        });
+        assert_eq!(
+            format_task_schedule(&interval_task).as_deref(),
+            Some("Every 12 hours")
+        );
+        assert_eq!(
+            format_task_last_run(&interval_task),
+            "Last run: 2026-12-30 07:01 UTC · Completed"
+        );
+        assert_eq!(
+            format_task_next_run(&interval_task),
+            "Next run: 2026-12-30 19:00 UTC"
+        );
+        assert_eq!(task_status_class(&interval_task), "jf-task-status-completed");
+
+        let failed_daily = json!({
+            "State": "Idle",
+            "Triggers": [{ "Type": "DailyTrigger", "TimeOfDayTicks": 3i64 * 3600 * 10_000_000 }],
+            "LastExecutionResult": {
+                "EndTimeUtc": "2026-12-30T03:00:05Z",
+                "Status": "Failed",
+                "ErrorMessage": "permission denied"
+            },
+            "NextRunTimeUtc": "2026-12-31T03:00:00Z"
+        });
+        assert_eq!(
+            format_task_schedule(&failed_daily).as_deref(),
+            Some("Daily at 03:00")
+        );
+        assert_eq!(
+            format_task_last_run(&failed_daily),
+            "Last run: 2026-12-30 03:00 UTC · Failed: permission denied"
+        );
+        assert_eq!(task_status_class(&failed_daily), "jf-task-status-failed");
+
+        let never_run = json!({ "State": "Idle", "Triggers": [] });
+        assert_eq!(format_task_schedule(&never_run), None);
+        assert_eq!(format_task_last_run(&never_run), "Last run: Never");
+        assert_eq!(format_task_next_run(&never_run), "Next run: Not scheduled");
+        assert_eq!(task_status_class(&never_run), "jf-task-status-idle");
+
+        let running = json!({ "State": "Running", "CurrentProgressPercentage": 45.2 });
+        assert_eq!(format_task_next_run(&running), "Running (45%)");
+        assert_eq!(task_status_class(&running), "jf-task-status-running");
     }
 }

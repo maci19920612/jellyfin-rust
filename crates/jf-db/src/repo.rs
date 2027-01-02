@@ -329,7 +329,9 @@ impl Db {
              SET now_playing_item_id = ?, position_ticks = ?, is_paused = ?,
                  audio_stream_index = ?, subtitle_stream_index = ?, media_source_id = ?,
                  play_method = ?, playback_item_id = ?, playback_started_at = ?,
-                 stop_requested_at = ?, last_playback_check_in = ?, last_activity_date = ?
+                 stop_requested_at = ?,
+                 stop_taken_over_by = CASE WHEN ? THEN stop_taken_over_by END,
+                 last_playback_check_in = ?, last_activity_date = ?
              WHERE id = ?",
         )
         .bind(playback.item_id.as_deref().map(normalize_id))
@@ -342,6 +344,7 @@ impl Db {
         .bind(playback.playback_item_id.as_deref().map(normalize_id))
         .bind(&playback.playback_started_at)
         .bind(&playback.stop_requested_at)
+        .bind(playback.stop_requested_at.is_some())
         .bind(&now)
         .bind(&now)
         .bind(session_id)
@@ -350,16 +353,36 @@ impl Db {
         Ok(())
     }
 
-    /// Notes that the session was asked to stop, if it plays something.
-    pub async fn request_session_stop(&self, session_id: &str) -> Result<(), sqlx::Error> {
+    /// Notes that the session was asked to stop, if it plays something, and who took its playback
+    /// over, if that is why.
+    pub async fn request_session_stop(
+        &self,
+        session_id: &str,
+        taken_over_by: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "UPDATE sessions SET stop_requested_at = ?
+            "UPDATE sessions SET stop_requested_at = ?, stop_taken_over_by = ?
              WHERE id = ? AND now_playing_item_id IS NOT NULL",
         )
         .bind(Utc::now().to_rfc3339())
+        .bind(taken_over_by)
         .bind(session_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Stores a new name of the session's device.
+    pub async fn rename_session_device(
+        &self,
+        session_id: &str,
+        device_name: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE sessions SET device_name = ? WHERE id = ?")
+            .bind(device_name)
+            .bind(session_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1011,13 +1034,32 @@ impl Db {
         qb.build_query_as().fetch_all(&self.pool).await
     }
 
-    /// Deletes the library's items whose path is not in `present_paths`, except those under one
-    /// of `kept_roots`: library roots a scan skipped without finding them gone.
+    /// Whether the library has an item with a file or folder somewhere below `folder`.
+    pub async fn has_items_below(
+        &self,
+        library_id: &str,
+        folder: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let prefix = format!("{folder}{}", std::path::MAIN_SEPARATOR);
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM items
+             WHERE library_id = ? AND is_virtual = 0 AND substr(path, 1, length(?)) = ?)",
+        )
+        .bind(library_id)
+        .bind(&prefix)
+        .bind(&prefix)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// Deletes the library's items whose path is not in `present_paths`, except those at, under
+    /// or above one of `kept_paths`: what a scan could not look at. Above, so that a series
+    /// stays when the only folder with its episodes cannot be read.
     pub async fn delete_missing_paths(
         &self,
         library_id: &str,
         present_paths: &[String],
-        kept_roots: &[String],
+        kept_paths: &[String],
     ) -> Result<u64, sqlx::Error> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT id, path FROM items WHERE library_id = ? AND path IS NOT NULL AND is_virtual = 0")
@@ -1028,9 +1070,11 @@ impl Db {
             present_paths.iter().map(|s| s.as_str()).collect();
         let mut removed = 0u64;
         for (id, path) in rows {
-            let kept = kept_roots
-                .iter()
-                .any(|root| std::path::Path::new(&path).starts_with(root));
+            let item = std::path::Path::new(&path);
+            let kept = kept_paths.iter().any(|kept| {
+                let kept = std::path::Path::new(kept);
+                item.starts_with(kept) || kept.starts_with(item)
+            });
             if !present.contains(path.as_str()) && !kept {
                 sqlx::query("DELETE FROM items WHERE id = ?")
                     .bind(&id)
@@ -1526,6 +1570,37 @@ fn apply_filters(qb: &mut QueryBuilder<'_, Sqlite>, q: &ItemQuery) {
 mod tests {
     use crate::connect_in_memory;
     use crate::models::{ItemLocks, ItemRow};
+
+    /// Runs everywhere, unlike a scan of an unreadable folder, which root can read.
+    #[tokio::test]
+    async fn kept_paths_keep_what_is_at_under_and_above_them() {
+        let db = connect_in_memory().await.unwrap();
+        let lib = db.create_library("Shows", "tvshows", &["/shows".into()]).await.unwrap();
+        for (n, path) in [
+            "/shows/A",
+            "/shows/A/Season 01/e1.mkv",
+            "/shows/A/Season 02/e2.mkv",
+            "/shows/AB",
+            "/shows/B/e3.mkv",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut row = item(&format!("item{n}"), &lib.id, "Episode", None);
+            row.path = Some(path.to_string());
+            db.upsert_item(&row).await.unwrap();
+        }
+
+        let kept = ["/shows/A/Season 01".to_string()];
+        assert_eq!(db.delete_missing_paths(&lib.id, &[], &kept).await.unwrap(), 3);
+
+        let mut left: Vec<String> = sqlx::query_scalar("SELECT path FROM items")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        left.sort();
+        assert_eq!(left, ["/shows/A", "/shows/A/Season 01/e1.mkv"]);
+    }
 
     fn item(id: &str, library_id: &str, item_type: &str, parent: Option<&str>) -> ItemRow {
         ItemRow {

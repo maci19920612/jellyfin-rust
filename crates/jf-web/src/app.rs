@@ -9,9 +9,11 @@ use crate::api;
 use crate::dashboard::AdminDashboardView;
 use crate::icons;
 use crate::models::*;
+use crate::playback_transfer::{receive_handoff, ElsewhereOffers};
 use crate::player::VideoPlayer;
 use crate::router::{self, Route};
 use crate::settings::{self, QuickConnectView, SettingsView};
+use crate::taken_over::{TakenOver, TakenOverDialog};
 
 fn format_item_ends_at(runtime_ticks: Option<i64>) -> Option<String> {
     let rt = runtime_ticks?;
@@ -57,6 +59,8 @@ pub fn app() -> Html {
     let session = use_state(api::load_session);
     let route = use_state(router::current_route);
     let toast = use_state(|| Option::<String>::None);
+    // A playback of this tab that another device took over, until the user has seen it.
+    let taken_over = use_state(|| Option::<TakenOver>::None);
     let user_menu_open = use_state(|| false);
     let user_views = use_state(Vec::<BaseItemDto>::new);
     let views_reload_tick = use_state(|| 0u32);
@@ -95,6 +99,17 @@ pub fn app() -> Html {
         });
     }
 
+    // A new playback or a sign-out makes the word of the last one's takeover old.
+    {
+        let taken_over = taken_over.clone();
+        let plays = matches!(*route, Route::Video { .. });
+        use_effect_with((plays, session.is_some()), move |(plays, signed_in)| {
+            if *plays || !signed_in {
+                taken_over.set(None);
+            }
+        });
+    }
+
     // Load /System/Info/Public on startup
     {
         let public_info = public_info.clone();
@@ -126,6 +141,11 @@ pub fn app() -> Html {
                         if api::validate_session(&a).await.is_err() {
                             return;
                         }
+                        let auth = a.clone();
+                        spawn_local(async move {
+                            // It is known by its old name until the next time if this fails.
+                            let _ = api::name_session(&auth).await;
+                        });
                         let prefs = settings::fetch_user_prefs(&a).await;
                         if let Ok(mut fetched) = api::fetch_views(&a).await {
                             if !prefs.library_order.is_empty() {
@@ -275,6 +295,7 @@ pub fn app() -> Html {
                 audio_idx={audio_idx}
                 subtitle_idx={subtitle_idx}
                 restart={restart}
+                on_taken_over={Callback::from(move |by| taken_over.set(Some(by)))}
                 on_switch_item={on_switch_item}
             />
         };
@@ -489,6 +510,16 @@ pub fn app() -> Html {
                 </div>
             </header>
 
+            if let Some(taken) = (*taken_over).clone() {
+                <TakenOverDialog
+                    {taken}
+                    on_close={Callback::from({
+                        let taken_over = taken_over.clone();
+                        move |()| taken_over.set(None)
+                    })}
+                />
+            }
+
             {
                 if let Some(msg) = (*toast).clone() {
                     html! {
@@ -640,21 +671,28 @@ struct VideoRouteProps {
     audio_idx: Option<i32>,
     subtitle_idx: Option<i32>,
     restart: bool,
+    on_taken_over: Callback<TakenOver>,
     on_switch_item: Callback<String>,
 }
 
 #[function_component(VideoRouteView)]
 fn video_route_view(props: &VideoRouteProps) -> Html {
-    let item = use_state(|| Option::<BaseItemDto>::None);
+    // A playback taken over from another device brings its position, and mostly the item.
+    let handoff = use_state(|| receive_handoff(&props.item_id));
+    let item = use_state(|| (*handoff).as_ref().and_then(|h| h.item.clone()));
     let not_found = use_state(|| false);
 
     {
         let auth = props.auth.clone();
         let item_id = props.item_id.clone();
+        let loaded = item.as_ref().is_some_and(|i| i.id == item_id);
         let item = item.clone();
         let not_found = not_found.clone();
         use_effect_with(item_id.clone(), move |_| {
             not_found.set(false);
+            if loaded {
+                return;
+            }
             spawn_local(async move {
                 match api::fetch_item(&auth, &item_id).await {
                     Ok(fetched) => item.set(Some(fetched)),
@@ -665,7 +703,6 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
                     Err(_) => {}
                 }
             });
-            || ()
         });
     }
 
@@ -678,9 +715,11 @@ fn video_route_view(props: &VideoRouteProps) -> Html {
                 initial_audio_index={props.audio_idx}
                 initial_subtitle_index={props.subtitle_idx}
                 restart={props.restart}
+                start_secs={(*handoff).as_ref().filter(|h| h.item_id == props.item_id).map(|h| h.start_secs)}
                 on_close={Callback::from(move |_| {
                     router::navigate_back_or(Route::ItemDetail(fallback_detail_id.clone()));
                 })}
+                on_taken_over={props.on_taken_over.clone()}
                 on_switch_item={props.on_switch_item.clone()}
             />
         },
@@ -960,10 +999,14 @@ fn home_view(props: &HomeProps) -> Html {
         });
     }
 
+    // Shown at once: what plays elsewhere doesn't wait for the shelves.
+    let elsewhere = html! { <ElsewhereOffers auth={props.auth.clone()} on_play={props.on_play.clone()} /> };
+
     if *loading {
         return html! {
             <main class="jf-main">
-                {icons::page_spinner("Loading home")}
+                {elsewhere}
+                <div>{icons::page_spinner("Loading home")}</div>
             </main>
         };
     }
@@ -976,6 +1019,8 @@ fn home_view(props: &HomeProps) -> Html {
 
     html! {
         <main class="jf-main">
+            {elsewhere}
+            <div>
             <section class="jf-section">
                 <div class="jf-section-head">
                     <h2 class="jf-section-title">{"My Media"}</h2>
@@ -1175,6 +1220,7 @@ fn home_view(props: &HomeProps) -> Html {
                     html! {}
                 }
             }
+            </div>
         </main>
     }
 }

@@ -17,10 +17,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # Keep file and line numbers in backtraces, but leave out the rest of the debug info so
-  # the cached target directory stays small.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   server:
@@ -63,10 +59,15 @@ jobs:
           restore-keys: server-${{ steps.rust.outputs.version }}-
 
       - name: Build
+        env:
+          # Dropping .cargo/config.toml modifies the checkout; keep CI builds marked clean.
+          JF_BUILD_DIRTY: "false"
         run: cargo build --workspace --all-targets --locked
 
       # --no-fail-fast runs every test binary, so one run lists all the failures.
       - name: Test
+        env:
+          JF_BUILD_DIRTY: "false"
         run: cargo test --workspace --locked --no-fail-fast
 
   web:

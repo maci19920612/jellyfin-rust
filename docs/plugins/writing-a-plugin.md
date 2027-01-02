@@ -293,7 +293,7 @@ async fn answers_with_the_greeting() {
 
 **Against a running server**: install the plugin, then watch Dashboard → Plugins and the server log
 while you refresh an item. The repository's own tests also start both examples through the real
-plugin host, including the sandbox (`cargo test -p jf-plugins --test examples`).
+plugin host, including the sandbox (`cargo test -p jf-plugins --test integration examples::`).
 
 ## 7. Going further
 

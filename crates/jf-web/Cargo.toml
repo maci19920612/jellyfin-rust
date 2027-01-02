@@ -21,6 +21,7 @@ web-sys = { version = "0.3", features = [
     "Event",
     "EventTarget",
     "History",
+    "Headers",
     "HtmlElement",
     "HtmlInputElement",
     "HtmlMediaElement",
@@ -31,16 +32,25 @@ web-sys = { version = "0.3", features = [
     "KeyboardEvent",
     "Location",
     "MediaError",
+    "MessageEvent",
     "MouseEvent",
     "Node",
     "Navigator",
+    "RequestInit",
+    "Response",
     "TextTrack",
     "TextTrackList",
     "TextTrackMode",
     "TimeRanges",
+    "WebSocket",
     "Window",
 ] }
 yew = { version = "0.21", features = ["csr"] }
+
+# Line numbers in backtraces without the rest of the debug info, as in the workspace, which
+# this crate is not part of.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.release]
 opt-level = "z"

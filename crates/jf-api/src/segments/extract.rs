@@ -1,12 +1,11 @@
 //! The segment step: each library's segment providers (chapter names, then plugins with the
 //! `segments` capability) are asked about an item, and what each finds replaces what it stored
-//! before. Runs in the background after library scans, as a run of the "Media Segment Scan"
-//! task that asks plugins only about items they have not answered for yet; when an item is
-//! refreshed; and when an admin runs that task, which asks every provider again.
+//! before. Runs in the background after library scans, shown as the "Media Segment Scan" task
+//! running, asking plugins only about items they have not answered for yet; when an item is
+//! refreshed; and when that task runs (on its schedule or by an admin), which asks every
+//! provider again.
 
 use std::collections::{HashMap, HashSet};
-
-use chrono::Utc;
 
 use jf_db::{ItemRow, MediaSegmentDto};
 use jf_plugin_sdk::{Capability, ChapterMarker, ItemKind, SegmentsParams};
@@ -286,10 +285,11 @@ pub async fn after_scan(state: &AppState) {
 const WAIT_STEP: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 
-/// Starts [`after_scan`] in the background as a run of the Media Segment Scan task, so the scan
-/// does not wait for plugins and the dashboard shows the progress. When the task is already
-/// running (it may have passed this scan's new items), waits for it to finish first.
-pub fn spawn_after_scan(state: &AppState) {
+/// Starts [`after_scan`] in the background under the Media Segment Scan task, so the scan does
+/// not wait for plugins and the dashboard shows the progress. When the task is already running
+/// (it may have passed this scan's new items), waits for it to finish first. It is not recorded
+/// as a run of the task: the task's schedule counts from its own full runs.
+pub fn spawn_after_scan(state: &AppState) -> tokio::task::JoinHandle<()> {
     let state = state.clone();
     tokio::spawn(async move {
         let mut waited = std::time::Duration::ZERO;
@@ -301,17 +301,21 @@ pub fn spawn_after_scan(state: &AppState) {
             tokio::time::sleep(WAIT_STEP).await;
             waited += WAIT_STEP;
         }
-        let started = Utc::now().to_rfc3339();
-        let (tasks, id) = (state.tasks.clone(), TASK_ID);
-        let progress = move |percent: f64| {
-            let tasks = tasks.clone();
-            tokio::spawn(async move { tasks.set_progress(id, percent).await });
-        };
-        let err = run_all(&state, AskPlugins::IfNew, progress).await.err().map(|e| e.to_string());
-        state.tasks.mark_finished(TASK_ID, started, err).await;
-        let list = state.tasks.list().await;
-        state.ws_hub.broadcast("ScheduledTasksInfo", serde_json::to_value(list).ok());
-    });
+        let work_state = state.clone();
+        state
+            .run_task_unrecorded(TASK_ID, async move {
+                let (tasks, id) = (work_state.tasks.clone(), TASK_ID);
+                let progress = move |percent: f64| {
+                    let tasks = tasks.clone();
+                    tokio::spawn(async move { tasks.set_progress(id, percent).await });
+                };
+                run_all(&work_state, AskPlugins::IfNew, progress)
+                    .await
+                    .err()
+                    .map(|e| e.to_string())
+            })
+            .await;
+    })
 }
 
 #[cfg(test)]

@@ -91,6 +91,27 @@ echo "==> Volumes:"
 echo "    appData (rw): ${APP_DATA_DIR}"
 echo "    media   (ro): ${MEDIA_DIR}"
 
+# Resolve build commit unless explicitly provided, so uncommitted edits are reflected even
+# when Cargo skips re-running jf-server's build.rs because HEAD did not move.
+EXPLICIT_COMMIT="${JF_BUILD_COMMIT:-}"
+if [ -z "$EXPLICIT_COMMIT" ]; then
+  if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    JF_BUILD_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  else
+    JF_BUILD_COMMIT="unknown"
+  fi
+fi
+if [ -z "${JF_BUILD_DIRTY:-}" ]; then
+  if [ -z "$EXPLICIT_COMMIT" ] && [ "$JF_BUILD_COMMIT" != "unknown" ] \
+    && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    && [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    JF_BUILD_DIRTY="true"
+  else
+    JF_BUILD_DIRTY="false"
+  fi
+fi
+export JF_BUILD_COMMIT JF_BUILD_DIRTY
+
 echo "==> Building Rust WASM frontend (crates/jf-web)..."
 (cd "$ROOT_DIR/crates/jf-web" && trunk build --release)
 

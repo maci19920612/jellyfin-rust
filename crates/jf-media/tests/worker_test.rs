@@ -3,9 +3,11 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use jf_media::probe::probe_file_sync;
@@ -39,7 +41,19 @@ fn test_dir(name: &str) -> PathBuf {
 
 /// Writes `clip.mkv` into `dir`: H.264 (320x240, 25 fps, a keyframe every second) + AAC, and an
 /// SRT subtitle as stream 2.
+/// Each length is encoded once per test process; every test gets a file of its own with those
+/// bytes.
 fn make_clip(dir: &Path, seconds: u32) -> PathBuf {
+    type Clips = Mutex<HashMap<u32, Arc<OnceLock<Vec<u8>>>>>;
+    static CLIPS: LazyLock<Clips> = LazyLock::new(Default::default);
+    let cached = CLIPS.lock().unwrap().entry(seconds).or_default().clone();
+    let bytes = cached.get_or_init(|| std::fs::read(encode_clip(dir, seconds)).unwrap());
+    let clip = dir.join("clip.mkv");
+    std::fs::write(&clip, bytes).unwrap();
+    clip
+}
+
+fn encode_clip(dir: &Path, seconds: u32) -> PathBuf {
     let srt = dir.join("sub.srt");
     std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,500\nWorker subtitle\n").unwrap();
     let clip = dir.join("clip.mkv");
@@ -328,7 +342,12 @@ async fn worker_hls_follows_client_position() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Once it has written up to the client's allowance, it has a while to overrun it.
+    wait_for("the job to write its allowance", Duration::from_secs(20), || {
+        segment_count(&session) >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let written = segment_count(&session);
     assert!(written <= 3, "{written} segments written with no segment request");
     assert!(!hls_finished(&session));
