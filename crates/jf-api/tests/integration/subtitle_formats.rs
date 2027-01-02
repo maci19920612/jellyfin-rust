@@ -1,12 +1,10 @@
-mod common;
-
 use std::process::Command;
 
 use axum::body::Body;
 use http::{header, Request, StatusCode};
 use serde_json::json;
 
-use common::{ffmpeg_bin, ScratchDir, TestHarness};
+use crate::common::{ffmpeg_bin, ScratchDir, TestHarness};
 
 const SAMPLE_ASS: &str = "\
 [Script Info]
@@ -213,7 +211,7 @@ async fn sidecar_ass_preserves_format_styles_and_positions() {
     let ass = media.join("feature.eng.ass");
     assert!(generate_dummy_mp4(&video));
     std::fs::write(&ass, SAMPLE_ASS).unwrap();
-    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir, jf_library::ScanKind::Manual)
         .await
         .unwrap();
     let canonical = std::fs::canonicalize(&video).unwrap();
@@ -281,7 +279,7 @@ async fn sidecar_ssa_preserves_styles_and_positions() {
     let ssa = media.join("feature.eng.ssa");
     assert!(generate_dummy_mp4(&video));
     std::fs::write(&ssa, SAMPLE_SSA).unwrap();
-    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir, jf_library::ScanKind::Manual)
         .await
         .unwrap();
     let canonical = std::fs::canonicalize(&video).unwrap();
@@ -311,7 +309,7 @@ async fn embedded_ass_preserves_header_styles_and_positions() {
         generate_ass_mkv(&mkv, SAMPLE_ASS),
         "failed to generate embedded ASS MKV with ffmpeg"
     );
-    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir, jf_library::ScanKind::Manual)
         .await
         .unwrap();
     let canonical = std::fs::canonicalize(&mkv).unwrap();
@@ -379,7 +377,7 @@ async fn offset_shifts_timestamps_in_every_format() {
     let video = media.join("feature.mp4");
     assert!(generate_dummy_mp4(&video));
     std::fs::write(media.join("feature.eng.ass"), SAMPLE_ASS).unwrap();
-    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir, jf_library::ScanKind::Manual)
         .await
         .unwrap();
     let canonical = std::fs::canonicalize(&video).unwrap();
@@ -452,7 +450,7 @@ async fn unsupported_and_unconvertible_formats_return_4xx() {
     assert!(generate_dummy_mp4(&video));
     std::fs::write(media.join("feature.eng.srt"), SAMPLE_SRT).unwrap();
     std::fs::write(media.join("feature.fra.vtt"), SAMPLE_VTT).unwrap();
-    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir)
+    jf_library::scan_all_libraries(&h.state.db, &h.state.media_dir, jf_library::ScanKind::Manual)
         .await
         .unwrap();
     let canonical = std::fs::canonicalize(&video).unwrap();

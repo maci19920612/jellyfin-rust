@@ -34,6 +34,7 @@ mod security_users;
 mod security_ws;
 mod segment_providers;
 mod stream_progress;
+mod subtitle_formats;
 mod swagger;
 mod trickplay;
 mod trickplay_settings;
